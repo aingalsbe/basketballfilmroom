@@ -1,0 +1,863 @@
+"""Basketball Film Room Agent Swarm Orchestrator (Stages 0–4).
+
+Topology:
+  Stage 0 — Deterministic Prep (Tier1FFmpegVLMPipeline + active jersey roster + official GameStats leads)
+  Stage 1 — Parallel Video Watcher Agents (Gemini 2.5 Flash) per window
+  Stage 2 — Film Coordinator (overlap dedupe, strict roster Jersey & Confidence Gate, stat join)
+  Stage 3 — Parallel Specialist Grader Agents (Gemini 2.5 Pro): Segment Graders + Player Scouts
+  Stage 4 — Head Coach Synthesizer Agent (Gemini 2.5 Pro): cross-player calibration & Team Summary
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from app.config import settings
+from app.schemas import (
+    CategoryGrade,
+    LetterGrade,
+    ObservedEventSchema,
+    PlayerReportCardOutput,
+    PlayerSighting,
+    RosterGradeRollup,
+    SegmentGradeOutput,
+    TeamSummaryOutput,
+    TimestampedNote,
+    WatcherWindowOutput,
+)
+from app.services.gemini_client import GeminiClient
+from app.services.media_prep import VideoWindow, format_seconds_to_ts, parse_timestamp_to_seconds
+from app.services.perception import PerceptionPipeline, Tier1FFmpegVLMPipeline
+
+CALIBRATED_RUBRIC_PROMPT = """
+CALIBRATED A-F COACHING GRADING RUBRIC (DO NOT INFLATE GRADES):
+- A+ / A / A-: Standout film. Consistently executes coach criteria, strong motor, loud communication, elevates teammates.
+- B+ / B / B-: Solid varsity execution with only minor or isolated lapses; consistent effort and discipline.
+- C+ / C / C-: Baseline / inconsistent. Mix of good reps and clear recurring technical, spacing, or effort breakdowns.
+- D+ / D / D-: Below standard. Repeated breakdowns on core prompt criteria, slow reactions, or low engagement.
+- F: Severe, persistent breakdown or lack of effort across the film.
+- N/A: Insufficient verified reps or clear visibility on film to grade fairly. NEVER guess a grade without film evidence.
+
+EVIDENCE-FIRST RULE:
+- Every strength and growth area MUST cite exact video timestamps like [04:12].
+- Only attribute actions to players explicitly verified in the provided timeline.
+""".strip()
+
+
+@dataclass
+class RosterEntry:
+    player_id: str
+    full_name: str
+    jersey: str
+    position: str = ""
+    visual_notes: str = ""
+
+
+@dataclass
+class SwarmResult:
+    execution_mode: str
+    verified_events: list[ObservedEventSchema]
+    segment_grades: list[SegmentGradeOutput]
+    player_reports: list[PlayerReportCardOutput]
+    team_summary: TeamSummaryOutput
+
+
+ProgressCallback = Callable[[str, int, str], None]
+
+
+def build_visual_roster_prompt(roster: list[RosterEntry], session_type: str) -> str:
+    label = "PRACTICE" if session_type == "practice" else "GAME"
+    lines = [f"ACTIVE {label} ROSTER (Map visible jersey numbers strictly to these players):"]
+    for p in roster:
+        extra = f" | {p.position}" if p.position else ""
+        notes = f" | Visual cues: {p.visual_notes}" if p.visual_notes else ""
+        lines.append(f"- #{p.jersey}: {p.full_name} (player_id={p.player_id}){extra}{notes}")
+    lines.append(
+        "ATTRIBUTION SAFETY RULE: If a jersey number is blurry/occluded on the far sideline, set "
+        "confidence='low' and do NOT guess a player name."
+    )
+    return "\n".join(lines)
+
+
+def coordinate_and_verify_events(
+    raw_events: list[ObservedEventSchema],
+    roster: list[RosterEntry],
+) -> list[ObservedEventSchema]:
+    """Stage 2 Film Coordinator: deduplicate overlap windows & enforce strict Jersey + Confidence Gate."""
+    by_jersey = {p.jersey.lstrip("#").strip(): p for p in roster}
+    by_id = {p.player_id: p for p in roster}
+
+    gated: list[ObservedEventSchema] = []
+    for ev in raw_events:
+        try:
+            start_s = parse_timestamp_to_seconds(ev.start_ts) if ev.start_sec <= 0 else ev.start_sec
+            end_s = parse_timestamp_to_seconds(ev.end_ts) if ev.end_sec <= 0 else ev.end_sec
+        except ValueError:
+            start_s, end_s = ev.start_sec, ev.end_sec
+
+        verified_sightings: list[PlayerSighting] = []
+        for s in ev.players_involved:
+            cleaned_jersey = s.jersey_seen.lstrip("#").strip()
+            matched: RosterEntry | None = None
+            if s.player_id and s.player_id in by_id:
+                matched = by_id[s.player_id]
+            elif cleaned_jersey in by_jersey:
+                matched = by_jersey[cleaned_jersey]
+
+            # Confidence Gate: reject unknown jerseys and downgrade low-confidence attributions
+            if matched is None or s.confidence == "low":
+                verified_sightings.append(
+                    PlayerSighting(
+                        player_id=None,
+                        player_name="Team / Unconfirmed Player",
+                        jersey_seen=cleaned_jersey,
+                        confidence="low",
+                    )
+                )
+            else:
+                verified_sightings.append(
+                    PlayerSighting(
+                        player_id=matched.player_id,
+                        player_name=matched.full_name,
+                        jersey_seen=matched.jersey,
+                        confidence=s.confidence,
+                    )
+                )
+
+        ev_copy = ev.model_copy(
+            update={
+                "start_sec": start_s,
+                "end_sec": max(start_s, end_s),
+                "start_ts": format_seconds_to_ts(start_s),
+                "end_ts": format_seconds_to_ts(max(start_s, end_s)),
+                "players_involved": verified_sightings,
+            }
+        )
+        gated.append(ev_copy)
+
+    # Sort chronologically and deduplicate events inside 10s overlap windows
+    gated.sort(key=lambda e: (e.segment_id, e.start_sec))
+    deduped: list[ObservedEventSchema] = []
+    for ev in gated:
+        if deduped:
+            prev = deduped[-1]
+            same_seg = prev.segment_id == ev.segment_id
+            near_time = abs(ev.start_sec - prev.start_sec) <= 5.0
+            same_outcome = prev.outcome == ev.outcome and prev.category.lower() == ev.category.lower()
+            prev_words = set(prev.observation.lower().split())
+            curr_words = set(ev.observation.lower().split())
+            overlap_ratio = len(prev_words & curr_words) / max(1, len(prev_words | curr_words))
+            if same_seg and near_time and (same_outcome or overlap_ratio >= 0.45):
+                continue
+        deduped.append(ev)
+
+    return deduped
+
+
+class BasketballFilmSwarm:
+    """Orchestrates Stages 0–4 for both Game and Practice (including Scrimmage) sessions."""
+
+    def __init__(
+        self,
+        gemini: GeminiClient | None = None,
+        perception: PerceptionPipeline | None = None,
+    ) -> None:
+        self.gemini = gemini or GeminiClient()
+        self.perception = perception or Tier1FFmpegVLMPipeline()
+
+    async def run(
+        self,
+        session_type: str,
+        title: str,
+        roster: list[RosterEntry],
+        segments: list[dict],
+        video_path: Path | None,
+        work_dir: Path,
+        official_stats: dict | None = None,
+        drill_library_names: list[str] | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> SwarmResult:
+        def report(stage: str, pct: int, msg: str) -> None:
+            if on_progress:
+                on_progress(stage, pct, msg)
+
+        use_live = self.gemini.is_live and video_path is not None and video_path.exists()
+        mode = "live" if use_live else "demo"
+
+        # Stage 0 — Deterministic Media & Context Prep
+        report("slicing", 12, "Preparing video windows and resolving active roster jersey map...")
+        windows = await asyncio.to_thread(
+            self.perception.prepare_windows,
+            video_path if use_live else None,
+            segments,
+            session_type,
+            work_dir,
+        )
+
+        if not use_live:
+            return await self._run_demo_mode(
+                session_type=session_type,
+                title=title,
+                roster=roster,
+                segments=segments,
+                windows=windows,
+                official_stats=official_stats,
+                drill_library_names=drill_library_names or [],
+                report=report,
+            )
+
+        roster_prompt = build_visual_roster_prompt(roster, session_type)
+        leads = (official_stats or {}).get("investigation_leads", [])
+
+        # Stage 1 — Parallel Video Watchers (Gemini 2.5 Flash)
+        report(
+            "watching",
+            30,
+            f"Stage 1: Running {len(windows)} parallel {settings.gemini_flash_model} video+audio watchers...",
+        )
+        sem = asyncio.Semaphore(settings.max_parallel_watchers)
+
+        async def _watch_one(win: VideoWindow) -> list[ObservedEventSchema]:
+            async with sem:
+                prompt = self._build_watcher_prompt(win, session_type, roster_prompt, leads)
+                out = await self.gemini.analyze_video_window(
+                    video_path=win.clip_path,
+                    prompt=prompt,
+                    response_schema=WatcherWindowOutput,
+                    model=settings.gemini_flash_model,
+                )
+                adjusted: list[ObservedEventSchema] = []
+                for ev in out.events:
+                    # Convert window-local timestamps to absolute Hudl MP4 timestamps
+                    local_start = parse_timestamp_to_seconds(ev.start_ts)
+                    local_end = parse_timestamp_to_seconds(ev.end_ts)
+                    abs_start = win.start_sec + local_start if local_start < (win.end_sec - win.start_sec + 5) else local_start
+                    abs_end = win.start_sec + local_end if local_end < (win.end_sec - win.start_sec + 5) else local_end
+                    adjusted.append(
+                        ev.model_copy(
+                            update={
+                                "segment_id": win.segment_id,
+                                "segment_name": win.segment_name,
+                                "start_sec": abs_start,
+                                "end_sec": max(abs_start, abs_end),
+                                "start_ts": format_seconds_to_ts(abs_start),
+                                "end_ts": format_seconds_to_ts(max(abs_start, abs_end)),
+                            }
+                        )
+                    )
+                return adjusted
+
+        watcher_results = await asyncio.gather(*[_watch_one(w) for w in windows])
+        raw_events = [ev for group in watcher_results for ev in group]
+
+        # Stage 2 — Film Coordinator (Dedupe & Jersey/Confidence Gate)
+        report("verifying", 55, "Stage 2: Running Film Coordinator (deduplication & jersey confidence gate)...")
+        verified_events = coordinate_and_verify_events(raw_events, roster)
+
+        # Stage 3 — Parallel Specialist Graders (Gemini 2.5 Pro)
+        report("grading", 72, f"Stage 3: Grading {len(segments) or 1} segments & {len(roster)} players with {settings.gemini_pro_model}...")
+        scout_sem = asyncio.Semaphore(settings.max_parallel_scouts)
+
+        seg_defs = segments or [
+            {
+                "id": "full-game",
+                "drill_name": title,
+                "segment_type": "game_quarter" if session_type == "game" else "scrimmage",
+                "start_ts": "00:00",
+                "end_ts": format_seconds_to_ts(windows[-1].end_sec if windows else 1800),
+                "prompt": "",
+            }
+        ]
+
+        async def _grade_segment(seg: dict) -> SegmentGradeOutput:
+            async with scout_sem:
+                seg_events = [e.model_dump() for e in verified_events if e.segment_id == str(seg["id"])]
+                prompt = self._build_segment_grader_prompt(seg, seg_events, session_type)
+                return await self.gemini.generate_structured(prompt, SegmentGradeOutput, settings.gemini_pro_model)
+
+        stats_by_num = {
+            str(r.get("player_num", "")).lstrip("#"): r
+            for r in (official_stats or {}).get("players", [])
+        }
+        season_by_num = {
+            str(r.get("player_num", "")).lstrip("#"): r
+            for r in (official_stats or {}).get("season_averages", [])
+        }
+
+        async def _grade_player(player: RosterEntry) -> PlayerReportCardOutput:
+            async with scout_sem:
+                p_events = [
+                    e.model_dump()
+                    for e in verified_events
+                    if any(s.player_id == player.player_id for s in e.players_involved)
+                ]
+                p_box = stats_by_num.get(player.jersey)
+                p_season = season_by_num.get(player.jersey)
+                prompt = self._build_player_scout_prompt(
+                    player=player,
+                    session_type=session_type,
+                    segments=seg_defs,
+                    player_events=p_events,
+                    box_score=p_box,
+                    season_avg=p_season,
+                )
+                return await self.gemini.generate_structured(prompt, PlayerReportCardOutput, settings.gemini_pro_model)
+
+        segment_grades, player_reports = await asyncio.gather(
+            asyncio.gather(*[_grade_segment(s) for s in seg_defs]),
+            asyncio.gather(*[_grade_player(p) for p in roster]),
+        )
+
+        # Stage 4 — Head Coach Synthesizer (Calibration & Team Summary)
+        report("synthesizing", 90, "Stage 4: Head Coach Synthesizer calibrating grades & building Team Summary...")
+        hc_prompt = self._build_head_coach_prompt(
+            session_type=session_type,
+            title=title,
+            segment_grades=list(segment_grades),
+            player_reports=list(player_reports),
+            official_stats=official_stats,
+            drill_library_names=drill_library_names or [],
+        )
+        team_summary = await self.gemini.generate_structured(
+            hc_prompt, TeamSummaryOutput, settings.gemini_pro_model
+        )
+
+        report("ready", 100, "Swarm analysis complete.")
+        return SwarmResult(
+            execution_mode=mode,
+            verified_events=verified_events,
+            segment_grades=list(segment_grades),
+            player_reports=list(player_reports),
+            team_summary=team_summary,
+        )
+
+    def _build_watcher_prompt(
+        self,
+        win: VideoWindow,
+        session_type: str,
+        roster_prompt: str,
+        leads: list[dict],
+    ) -> str:
+        is_game_like = session_type == "game" or win.segment_type == "scrimmage"
+        mode_instruction = (
+            "Analyze this basketball game/scrimmage window possession by possession. Focus on shot quality, "
+            "defensive help rotations, box-outs, transition sprint-back, ball security, and vocal communication heard in audio."
+            if is_game_like
+            else (
+                f"Analyze this practice drill window for '{win.segment_name}'. Strictly evaluate every rep against "
+                f"the coach's grading prompt below, plus listen to audio for whistles, coach corrections, and player talk."
+            )
+        )
+        lead_block = ""
+        if leads and session_type == "game":
+            lead_lines = [f"- #{l.get('player_num')} {l.get('player_name')}: {l.get('focus_area')} ({l.get('reason')})" for l in leads]
+            lead_block = "\nOFFICIAL BOX-SCORE INVESTIGATION LEADS (look specifically for film showing WHY):\n" + "\n".join(lead_lines)
+
+        return f"""
+You are a high-school varsity basketball film analyst watching a Hudl sideline video clip.
+Clip window covers absolute video timestamps {format_seconds_to_ts(win.start_sec)} to {format_seconds_to_ts(win.end_sec)}.
+Report event timestamps relative to the start of THIS clip (00:00 to {format_seconds_to_ts(win.end_sec - win.start_sec)}).
+
+{mode_instruction}
+
+COACH PROMPT / WHAT TO LOOK FOR:
+{win.prompt or "Evaluate execution, defensive positioning, spacing, ball security, rebounding, and effort."}
+
+{roster_prompt}
+{lead_block}
+
+Return structured JSON matching WatcherWindowOutput. Be honest and concise; do not invent plays that are not clearly visible.
+""".strip()
+
+    def _build_segment_grader_prompt(self, seg: dict, seg_events: list[dict], session_type: str) -> str:
+        return f"""
+You are a Basketball Segment Grader Agent evaluating '{seg['drill_name']}' ({seg['start_ts']} - {seg['end_ts']}, type={seg.get('segment_type', 'drill')}, session={session_type}).
+Coach's rubric prompt: {seg.get('prompt') or 'Standard varsity execution, defense, spacing, and effort.'}
+
+{CALIBRATED_RUBRIC_PROMPT}
+
+VERIFIED FILM EVENTS FOR THIS SEGMENT:
+{json.dumps(seg_events, indent=2)}
+
+Return SegmentGradeOutput with segment_id='{seg['id']}', drill_name='{seg['drill_name']}', segment_type='{seg.get('segment_type', 'drill')}', time_range='{seg['start_ts']}–{seg['end_ts']}', calibrated team_grade (A+ through F), estimated success_rate_pct (for drills), timestamped strengths, timestamped weak_points, and concrete coaching_adjustments.
+""".strip()
+
+    def _build_player_scout_prompt(
+        self,
+        player: RosterEntry,
+        session_type: str,
+        segments: list[dict],
+        player_events: list[dict],
+        box_score: dict | None,
+        season_avg: dict | None,
+    ) -> str:
+        return f"""
+You are an Individual Basketball Player Scout Agent grading #{player.jersey} {player.full_name} (player_id={player.player_id}) for a {session_type.upper()} session.
+
+{CALIBRATED_RUBRIC_PROMPT}
+
+If verified film events for this player are fewer than 2 AND official stats show all zeros (possible DNP), set overall_grade='N/A' and visibility_confidence='insufficient'.
+
+SESSION SEGMENTS & COACH PROMPTS:
+{json.dumps([{'name': s['drill_name'], 'time': f"{s['start_ts']}-{s['end_ts']}", 'prompt': s.get('prompt', '')} for s in segments], indent=2)}
+
+OFFICIAL BOX SCORE FOR THIS GAME (Ground Truth — do NOT contradict):
+{json.dumps(box_score, indent=2) if box_score else "N/A (Practice session — evaluate drill execution and habits rather than exact box score)."}
+
+SEASON AVERAGES FOR COMPARISON:
+{json.dumps(season_avg, indent=2) if season_avg else "N/A"}
+
+VERIFIED FILM TIMELINE FOR #{player.jersey} {player.full_name}:
+{json.dumps(player_events, indent=2)}
+
+Return PlayerReportCardOutput with player_id='{player.player_id}', player_name='{player.full_name}', jersey_number='{player.jersey}', calibrated A-F overall_grade, 3-4 category_grades, timestamped strengths & growth_areas, stat_summary, drill_breakdown, and one clear next_step_focus.
+""".strip()
+
+    def _build_head_coach_prompt(
+        self,
+        session_type: str,
+        title: str,
+        segment_grades: list[SegmentGradeOutput],
+        player_reports: list[PlayerReportCardOutput],
+        official_stats: dict | None,
+        drill_library_names: list[str],
+    ) -> str:
+        return f"""
+You are the Head Coach Synthesizer Agent finalizing the '{title}' ({session_type.upper()}) Team Summary.
+
+{CALIBRATED_RUBRIC_PROMPT}
+
+TASK:
+1. Perform a cross-player calibration check so the team grade and individual player grades are internally consistent.
+2. Produce an executive summary, top 3 team strengths, top 3 priority weak points (all with exact timestamps), team statistical summary, roster grade rollup, and 3 concrete Next-Practice Recommendations referencing drills from the coach's Drill Library where relevant.
+
+AVAILABLE DRILL LIBRARY:
+{json.dumps(drill_library_names)}
+
+OFFICIAL GAME TEAM STATS (if Game):
+{json.dumps({k: v for k, v in (official_stats or {}).items() if k not in ('players', 'season_averages')}, indent=2) if official_stats else "N/A (Practice)"}
+
+SEGMENT GRADES:
+{json.dumps([s.model_dump() for s in segment_grades], indent=2)}
+
+PLAYER REPORT CARDS:
+{json.dumps([p.model_dump() for p in player_reports], indent=2)}
+
+Return TeamSummaryOutput.
+""".strip()
+
+    async def _run_demo_mode(
+        self,
+        session_type: str,
+        title: str,
+        roster: list[RosterEntry],
+        segments: list[dict],
+        windows: list[VideoWindow],
+        official_stats: dict | None,
+        drill_library_names: list[str],
+        report: ProgressCallback,
+    ) -> SwarmResult:
+        """Deterministic high-fidelity simulation when GEMINI_API_KEY is unset or no MP4 is attached.
+
+        Uses the user's real roster, real drill prompts, and real official GameStats.csv box scores
+        so coaches can validate the entire workflow, UI, and Google Docs output immediately.
+        """
+        report("watching", 32, "Demo Mode (no Gemini API key / video): simulating Stage 1 Flash video+audio watchers...")
+        await asyncio.sleep(0.25)
+
+        seg_defs = segments or [
+            {
+                "id": "full-game",
+                "drill_name": title,
+                "segment_type": "game_quarter" if session_type == "game" else "scrimmage",
+                "start_ts": "00:00",
+                "end_ts": "32:00",
+                "prompt": "Evaluate shot selection, defensive rotations, ball security, and rebounding effort.",
+            }
+        ]
+
+        stats_by_num = {
+            str(r.get("player_num", "")).lstrip("#"): r
+            for r in (official_stats or {}).get("players", [])
+        }
+        season_by_num = {
+            str(r.get("player_num", "")).lstrip("#"): r
+            for r in (official_stats or {}).get("season_averages", [])
+        }
+
+        raw_events: list[ObservedEventSchema] = []
+        for s_idx, seg in enumerate(seg_defs):
+            start_s = parse_timestamp_to_seconds(seg["start_ts"])
+            end_s = max(start_s + 120.0, parse_timestamp_to_seconds(seg["end_ts"]))
+            span = end_s - start_s
+            for p_idx, player in enumerate(roster):
+                t1 = start_s + span * ((p_idx * 0.07 + 0.12) % 0.78)
+                t2 = start_s + span * ((p_idx * 0.09 + 0.45) % 0.85)
+                box = stats_by_num.get(player.jersey)
+
+                if session_type == "game" and box:
+                    # Anchor realistic coaching observations directly to the real GameStats.csv row
+                    if box.get("points", 0) == 0 and box.get("fg_attempts", 0) == 0 and box.get("rebounds", 0) == 0 and box.get("turnovers", 0) == 0 and box.get("fouls", 0) == 0:
+                        continue  # Possible DNP -> will test N/A grade rule!
+                    if box.get("off_rebounds", 0) >= 2 or box.get("steals", 0) >= 2:
+                        raw_events.append(
+                            ObservedEventSchema(
+                                segment_id=str(seg["id"]),
+                                segment_name=seg["drill_name"],
+                                start_ts=format_seconds_to_ts(t1),
+                                end_ts=format_seconds_to_ts(t1 + 12),
+                                outcome="success",
+                                category="Hustle & Defense",
+                                observation=f"#{player.jersey} {player.full_name} crashed the glass / jumped passing lane with high motor and immediate transition push.",
+                                rubric_hits=["High motor", "Active hands"],
+                                players_involved=[PlayerSighting(player_id=player.player_id, player_name=player.full_name, jersey_seen=player.jersey, confidence="high")],
+                            )
+                        )
+                    if box.get("turnovers", 0) >= 2 or box.get("fouls", 0) >= 3:
+                        raw_events.append(
+                            ObservedEventSchema(
+                                segment_id=str(seg["id"]),
+                                segment_name=seg["drill_name"],
+                                start_ts=format_seconds_to_ts(t2),
+                                end_ts=format_seconds_to_ts(t2 + 14),
+                                outcome="failure",
+                                category="Decision-Making & Discipline",
+                                observation=f"#{player.jersey} {player.full_name} picked up dribble early against pressure / reached late on recovery rotation.",
+                                rubric_misses=["Ball security under pressure", "Disciplined closeout"],
+                                players_involved=[PlayerSighting(player_id=player.player_id, player_name=player.full_name, jersey_seen=player.jersey, confidence="high")],
+                            )
+                        )
+                    else:
+                        raw_events.append(
+                            ObservedEventSchema(
+                                segment_id=str(seg["id"]),
+                                segment_name=seg["drill_name"],
+                                start_ts=format_seconds_to_ts(t1 + 20),
+                                end_ts=format_seconds_to_ts(t1 + 32),
+                                outcome="mixed",
+                                category="Half-Court Execution",
+                                observation=f"#{player.jersey} {player.full_name} maintained floor spacing on the weak side and made the simple swing pass.",
+                                rubric_hits=["Floor spacing"],
+                                players_involved=[PlayerSighting(player_id=player.player_id, player_name=player.full_name, jersey_seen=player.jersey, confidence="medium")],
+                            )
+                        )
+                else:
+                    # Practice drill / Scrimmage observations anchored to the coach's prompt
+                    prompt_snippet = (seg.get("prompt") or "drill execution and communication").strip()
+                    short_focus = prompt_snippet[:90].rstrip(".")
+                    raw_events.append(
+                        ObservedEventSchema(
+                            segment_id=str(seg["id"]),
+                            segment_name=seg["drill_name"],
+                            start_ts=format_seconds_to_ts(t1),
+                            end_ts=format_seconds_to_ts(t1 + 11),
+                            outcome="success" if (p_idx + s_idx) % 3 != 0 else "mixed",
+                            category=seg["drill_name"],
+                            observation=f"#{player.jersey} {player.full_name} executed clean rep aligned with coach focus ({short_focus}); vocal on rotation.",
+                            rubric_hits=["Followed coach cue", "Active communication"],
+                            players_involved=[PlayerSighting(player_id=player.player_id, player_name=player.full_name, jersey_seen=player.jersey, confidence="high")],
+                            audio_note="Clear defensive callout heard before pass.",
+                        )
+                    )
+                    raw_events.append(
+                        ObservedEventSchema(
+                            segment_id=str(seg["id"]),
+                            segment_name=seg["drill_name"],
+                            start_ts=format_seconds_to_ts(t2),
+                            end_ts=format_seconds_to_ts(t2 + 13),
+                            outcome="failure" if (p_idx + s_idx) % 2 == 0 else "mixed",
+                            category=seg["drill_name"],
+                            observation=f"#{player.jersey} {player.full_name} late arriving on help-side / flat-footed on closeout during {seg['drill_name']}.",
+                            rubric_misses=["Late rotation", "High-hand closeout"],
+                            players_involved=[PlayerSighting(player_id=player.player_id, player_name=player.full_name, jersey_seen=player.jersey, confidence="high")],
+                        )
+                    )
+
+        report("verifying", 58, "Stage 2: Running Film Coordinator (deduplication & jersey confidence gate)...")
+        verified_events = coordinate_and_verify_events(raw_events, roster)
+
+        report("grading", 76, "Stage 3: Grading segments and generating calibrated A–F player report cards...")
+        await asyncio.sleep(0.2)
+
+        segment_grades: list[SegmentGradeOutput] = []
+        for idx, seg in enumerate(seg_defs):
+            seg_evs = [e for e in verified_events if e.segment_id == str(seg["id"])]
+            successes = sum(1 for e in seg_evs if e.outcome == "success")
+            total = max(1, len(seg_evs))
+            rate = int(round((successes / total) * 100))
+            seg_grade: LetterGrade = "B+" if rate >= 68 else "B-" if rate >= 50 else "C+" if rate >= 35 else "C"
+            segment_grades.append(
+                SegmentGradeOutput(
+                    segment_id=str(seg["id"]),
+                    drill_name=seg["drill_name"],
+                    segment_type=seg.get("segment_type", "drill"),
+                    time_range=f"{seg['start_ts']}–{seg['end_ts']}",
+                    team_grade=seg_grade,
+                    estimated_reps=max(8, len(seg_evs) * 2),
+                    success_rate_pct=rate if seg.get("segment_type") == "drill" else None,
+                    summary=(
+                        f"Team showed strong stretches early in {seg['drill_name']} with disciplined intent, "
+                        f"but execution slipped on late-window fatigue reps against coach criteria."
+                    ),
+                    strengths=[
+                        TimestampedNote(
+                            timestamp=e.start_ts,
+                            note=e.observation,
+                            segment=seg["drill_name"],
+                            sentiment="positive",
+                        )
+                        for e in seg_evs
+                        if e.outcome == "success"
+                    ][:3],
+                    weak_points=[
+                        TimestampedNote(
+                            timestamp=e.start_ts,
+                            note=e.observation,
+                            segment=seg["drill_name"],
+                            sentiment="growth",
+                        )
+                        for e in seg_evs
+                        if e.outcome == "failure"
+                    ][:3],
+                    coaching_adjustments=[
+                        f"Demand loud early callouts before the ball crosses midline in {seg['drill_name']}.",
+                        "Reset reps immediately when closeouts arrive upright or without a box-out seal.",
+                    ],
+                )
+            )
+
+        player_reports: list[PlayerReportCardOutput] = []
+        for p_idx, player in enumerate(roster):
+            p_evs = [e for e in verified_events if any(s.player_id == player.player_id for s in e.players_involved)]
+            box = stats_by_num.get(player.jersey)
+            season = season_by_num.get(player.jersey)
+
+            if not p_evs and (not box or (box.get("points", 0) == 0 and box.get("fg_attempts", 0) == 0 and box.get("rebounds", 0) == 0)):
+                player_reports.append(
+                    PlayerReportCardOutput(
+                        player_id=player.player_id,
+                        player_name=player.full_name,
+                        jersey_number=player.jersey,
+                        overall_grade="N/A",
+                        headline="Insufficient verified film reps / possible DNP.",
+                        visibility_confidence="insufficient",
+                        category_grades=[],
+                        strengths=[],
+                        growth_areas=[],
+                        stat_summary=box or {},
+                        next_step_focus="Verify playing time and capture live practice reps next session.",
+                    )
+                )
+                continue
+
+            grade = _compute_demo_player_grade(box, p_evs, p_idx)
+            strengths = [
+                TimestampedNote(timestamp=e.start_ts, note=e.observation, segment=e.segment_name, sentiment="positive")
+                for e in p_evs
+                if e.outcome in ("success", "mixed")
+            ][:3]
+            growth = [
+                TimestampedNote(timestamp=e.start_ts, note=e.observation, segment=e.segment_name, sentiment="growth")
+                for e in p_evs
+                if e.outcome == "failure"
+            ][:3]
+            if not growth and p_evs:
+                growth = [
+                    TimestampedNote(
+                        timestamp=p_evs[-1].start_ts,
+                        note="Maintain consistent defensive stance and vocal talk through full possession.",
+                        segment=p_evs[-1].segment_name,
+                        sentiment="growth",
+                    )
+                ]
+
+            stat_summary: dict = {}
+            if box:
+                stat_summary = {
+                    "PTS": box.get("points", 0),
+                    "FG": f"{box.get('fg_made', 0)}/{box.get('fg_attempts', 0)}",
+                    "3PT": f"{box.get('threes_made', 0)}/{box.get('three_attempts', 0)}",
+                    "FT": f"{box.get('ft_made', 0)}/{box.get('ft_attempts', 0)}",
+                    "REB": f"{box.get('rebounds', 0)} ({box.get('off_rebounds', 0)} OREB)",
+                    "AST": box.get("assists", 0),
+                    "STL": box.get("steals", 0),
+                    "BLK": box.get("blocks", 0),
+                    "TO": box.get("turnovers", 0),
+                    "PF": box.get("fouls", 0),
+                    "+/-": box.get("plus_minus", 0),
+                }
+                if season:
+                    stat_summary["Season Avg"] = f"{season.get('ppg', 0)} PPG / {season.get('rpg', 0)} RPG / {season.get('topg', 0)} TO"
+            else:
+                stat_summary = {
+                    "Verified Reps Logged": len(p_evs),
+                    "Positive / Clean Reps": sum(1 for e in p_evs if e.outcome == "success"),
+                    "Breakdown Reps": sum(1 for e in p_evs if e.outcome == "failure"),
+                }
+
+            cat_grades = [
+                CategoryGrade(
+                    category="Execution & Coach Criteria" if session_type == "practice" else "Offensive Decision-Making",
+                    grade=grade,
+                    rationale="Anchored to verified reps and official stat line." if box else "Evaluated directly against coach drill prompts.",
+                ),
+                CategoryGrade(
+                    category="Defensive Positioning & Discipline",
+                    grade="C+" if (box and box.get("fouls", 0) >= 3) else "B",
+                    rationale="Avoid reaching on recovery; maintain verticality and strong box-out contact.",
+                ),
+                CategoryGrade(
+                    category="Effort, Motor & Communication",
+                    grade="A-" if (box and (box.get("off_rebounds", 0) >= 3 or box.get("steals", 0) >= 2)) else "B+",
+                    rationale="Consistent sprint effort and active engagement across segments.",
+                ),
+            ]
+
+            headline = _build_demo_headline(player.full_name, box, session_type, grade)
+            player_reports.append(
+                PlayerReportCardOutput(
+                    player_id=player.player_id,
+                    player_name=player.full_name,
+                    jersey_number=player.jersey,
+                    overall_grade=grade,
+                    headline=headline,
+                    visibility_confidence="high",
+                    category_grades=cat_grades,
+                    strengths=strengths,
+                    growth_areas=growth,
+                    stat_summary=stat_summary,
+                    drill_breakdown=[
+                        {
+                            "drill": s.drill_name,
+                            "time": s.time_range,
+                            "team_grade": s.team_grade,
+                        }
+                        for s in segment_grades
+                    ],
+                    next_step_focus=(
+                        "Prioritize two-hand ball security and clean shot selection under pressure."
+                        if (box and box.get("turnovers", 0) >= 3)
+                        else "Arrive early to help-side spots with vocal calls and finish every possession with a box-out."
+                    ),
+                )
+            )
+
+        report("synthesizing", 92, "Stage 4: Head Coach Synthesizer calibrating team & player grades...")
+        await asyncio.sleep(0.15)
+
+        team_grade: LetterGrade = "C+" if session_type == "game" else (segment_grades[0].team_grade if segment_grades else "B-")
+        team_stats_breakdown = (
+            {
+                "Points": official_stats.get("team_points", 0),
+                "FG": official_stats.get("team_fg", "0/0"),
+                "3PT": official_stats.get("team_threes", "0/0"),
+                "FT": official_stats.get("team_ft", "0/0"),
+                "Rebounds": f"{official_stats.get('team_rebounds', 0)} ({official_stats.get('team_off_rebounds', 0)} OREB)",
+                "Assists": official_stats.get("team_assists", 0),
+                "Turnovers": official_stats.get("team_turnovers", 0),
+                "Steals / Blocks": f"{official_stats.get('team_steals', 0)} STL / {official_stats.get('team_blocks', 0)} BLK",
+                "Team Fouls": official_stats.get("team_fouls", 0),
+            }
+            if official_stats
+            else {
+                "Segments Graded": len(segment_grades),
+                "Verified Events Logged": len(verified_events),
+                "Avg Drill Success Rate": f"{int(sum((s.success_rate_pct or 60) for s in segment_grades) / max(1, len(segment_grades)))}%",
+            }
+        )
+
+        rec_drills = drill_library_names[:3] or ["4-on-4 Shell Drill", "Full-Court Press Break", "Closeout & Box-Out Competition"]
+        team_summary = TeamSummaryOutput(
+            overall_team_grade=team_grade,
+            executive_summary=(
+                f"Film & stat synthesis for {title} ({session_type.upper()}). "
+                + (
+                    f"Team recorded {official_stats.get('team_points', 0)} pts ({official_stats.get('team_fg', '')} FG, "
+                    f"{official_stats.get('team_turnovers', 0)} TO, {official_stats.get('team_off_rebounds', 0)} OREB). "
+                    "Competitive glass effort created second-chance opportunities, while live-ball turnovers and foul trouble "
+                    "limited half-court rhythm."
+                    if official_stats
+                    else f"Evaluated {len(segment_grades)} timestamped practice segments against coach criteria. "
+                    "Initial reps showed strong energy and attention to detail, with late-segment fatigue exposing help-side rotation and closeout consistency."
+                )
+            ),
+            segment_grades=segment_grades,
+            team_stats_breakdown=team_stats_breakdown,
+            top_strengths=[n for s in segment_grades for n in s.strengths][:3],
+            top_weak_points=[n for s in segment_grades for n in s.weak_points][:3],
+            roster_rollup=[
+                RosterGradeRollup(
+                    player_id=p.player_id,
+                    player_name=p.player_name,
+                    jersey_number=p.jersey_number,
+                    overall_grade=p.overall_grade,
+                    headline=p.headline,
+                )
+                for p in player_reports
+            ],
+            next_practice_plan=[
+                f"Run {rec_drills[0]} (12 min): emphasize early help-side positioning and loud talk before the pass arrives.",
+                f"Run {rec_drills[min(1, len(rec_drills)-1)]} (10 min): stress ball security vs. traps and eyes-up middle flashes.",
+                f"Finish with {rec_drills[min(2, len(rec_drills)-1)]} (8 min): require physical box-out contact on every shot.",
+            ],
+            calibration_notes=(
+                "Demo mode simulation calibrated against active roster & real GameStats.csv box scores. "
+                "Add GEMINI_API_KEY in .env and attach a Hudl MP4 to run live native video+audio grading."
+            ),
+        )
+
+        report("ready", 100, "Swarm analysis complete (Demo Mode).")
+        return SwarmResult(
+            execution_mode="demo",
+            verified_events=verified_events,
+            segment_grades=segment_grades,
+            player_reports=player_reports,
+            team_summary=team_summary,
+        )
+
+
+def _compute_demo_player_grade(box: dict | None, events: list[ObservedEventSchema], idx: int) -> LetterGrade:
+    if box:
+        score = 78
+        score += min(12, box.get("points", 0) * 1.1)
+        score += box.get("off_rebounds", 0) * 2.5 + box.get("steals", 0) * 3 + box.get("assists", 0) * 2.5 + box.get("blocks", 0) * 2
+        score -= box.get("turnovers", 0) * 4.5 + max(0, box.get("fouls", 0) - 2) * 3.5
+        if box.get("fg_attempts", 0) >= 6 and (box.get("fg_made", 0) / box["fg_attempts"]) <= 0.25:
+            score -= 8
+        if score >= 93:
+            return "A"
+        if score >= 89:
+            return "A-"
+        if score >= 85:
+            return "B+"
+        if score >= 81:
+            return "B"
+        if score >= 77:
+            return "B-"
+        if score >= 73:
+            return "C+"
+        if score >= 68:
+            return "C"
+        return "C-"
+    ladder: list[LetterGrade] = ["B+", "B", "A-", "B-", "C+", "B"]
+    return ladder[idx % len(ladder)]
+
+
+def _build_demo_headline(name: str, box: dict | None, session_type: str, grade: str) -> str:
+    if box:
+        pts = box.get("points", 0)
+        reb = box.get("rebounds", 0)
+        to = box.get("turnovers", 0)
+        pf = box.get("fouls", 0)
+        if pts >= 10:
+            return f"Attacked offensively ({pts} pts, {reb} reb); tighten shot discipline to elevate efficiency."
+        if to >= 3:
+            return f"Active effort ({pts} pts, {reb} reb), but {to} turnovers slowed possessions."
+        if pf >= 4:
+            return f"Physical presence ({pts} pts, {reb} reb); {pf} fouls limited defensive aggressiveness."
+        return f"Steady minutes ({pts} pts, {reb} reb, {to} TO); continue sharpening defensive rotations."
+    return f"Graded {grade} across practice segments; strong initial tempo with room to tighten late-rep discipline."

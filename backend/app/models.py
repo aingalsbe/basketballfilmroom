@@ -1,0 +1,175 @@
+"""SQLAlchemy ORM models for Roster, Drill Library, Sessions, Segments, and Reports."""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def _uuid() -> str:
+    return str(uuid.uuid4())
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class AppSetting(Base):
+    """Key-value team/app settings editable from the Settings UI."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class Player(Base):
+    """Canonical player profile supporting separate game vs. practice jersey numbers."""
+
+    __tablename__ = "players"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    full_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    position: Mapped[str] = mapped_column(String(32), default="")
+    grad_year: Mapped[str] = mapped_column(String(16), default="")
+    game_jersey: Mapped[str] = mapped_column(String(12), nullable=False)
+    practice_jersey: Mapped[str] = mapped_column(String(12), default="")
+    visual_notes: Mapped[str] = mapped_column(Text, default="")
+    player_email: Mapped[str] = mapped_column(String(160), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    def jersey_for_session(self, session_type: str) -> str:
+        if session_type == "practice" and self.practice_jersey.strip():
+            return self.practice_jersey.strip()
+        return self.game_jersey.strip()
+
+
+class DrillTemplate(Base):
+    """Reusable, versioned Drill Library entry for practices and scrimmages."""
+
+    __tablename__ = "drill_templates"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    name: Mapped[str] = mapped_column(String(140), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), default="Defense")  # Defense | Offense | Transition | Shooting | Scrimmage | Special
+    segment_type: Mapped[str] = mapped_column(String(24), default="drill")  # drill | scrimmage
+    default_prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    default_court_zone: Mapped[str] = mapped_column(String(24), default="full")  # full | left_half | right_half
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    usage_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class FilmSession(Base):
+    """A single Hudl game or practice video analysis session."""
+
+    __tablename__ = "film_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    session_type: Mapped[str] = mapped_column(String(24), nullable=False)  # game | practice
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    session_date: Mapped[str] = mapped_column(String(32), nullable=False)
+    opponent: Mapped[str] = mapped_column(String(160), default="")
+    coach_email: Mapped[str] = mapped_column(String(160), default="")
+
+    # Media metadata
+    video_filename: Mapped[str] = mapped_column(String(255), default="")
+    video_path: Mapped[str] = mapped_column(Text, default="")
+    duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
+
+    # Game official stats snapshot (parsed from GameStats.csv / Sheet)
+    official_stats_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # Swarm execution status
+    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | slicing | watching | verifying | grading | synthesizing | ready | failed
+    progress_pct: Mapped[int] = mapped_column(Integer, default=0)
+    status_message: Mapped[str] = mapped_column(Text, default="")
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+
+    # Stage 2/4 artifacts
+    verified_events_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    team_summary_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # Stage 5 Google Drive delivery links
+    drive_folder_id: Mapped[str] = mapped_column(String(120), default="")
+    drive_folder_url: Mapped[str] = mapped_column(Text, default="")
+    team_summary_doc_url: Mapped[str] = mapped_column(Text, default="")
+    email_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    segments: Mapped[list[SessionSegment]] = relationship(
+        "SessionSegment", back_populates="session", cascade="all, delete-orphan", order_by="SessionSegment.sort_order"
+    )
+    report_cards: Mapped[list[PlayerReportCard]] = relationship(
+        "PlayerReportCard", back_populates="session", cascade="all, delete-orphan"
+    )
+
+
+class SessionSegment(Base):
+    """Timestamped drill, scrimmage, or quarter block within a session."""
+
+    __tablename__ = "session_segments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    session_id: Mapped[str] = mapped_column(ForeignKey("film_sessions.id", ondelete="CASCADE"), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    start_ts: Mapped[str] = mapped_column(String(16), nullable=False)  # e.g. "01:30" or "00:01:30"
+    end_ts: Mapped[str] = mapped_column(String(16), nullable=False)    # e.g. "15:30"
+    segment_type: Mapped[str] = mapped_column(String(24), default="drill")  # drill | scrimmage | game_quarter
+    drill_template_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    drill_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    prompt: Mapped[str] = mapped_column(Text, default="")
+    court_zone: Mapped[str] = mapped_column(String(24), default="full")  # full | left_half | right_half
+    scrimmage_teams_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # Stage 3 Segment Grader output
+    grade_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    session: Mapped[FilmSession] = relationship("FilmSession", back_populates="segments")
+
+
+class PlayerReportCard(Base):
+    """Individual player report card with A–F grades, timestamps, stats, and Coach's Notes."""
+
+    __tablename__ = "player_report_cards"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    session_id: Mapped[str] = mapped_column(ForeignKey("film_sessions.id", ondelete="CASCADE"), nullable=False)
+    player_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    player_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    jersey_number: Mapped[str] = mapped_column(String(12), nullable=False)
+    overall_grade: Mapped[str] = mapped_column(String(16), default="N/A")
+
+    report_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    coach_notes: Mapped[str] = mapped_column(Text, default="")
+
+    # Stage 5 Google Doc reference
+    google_doc_id: Mapped[str] = mapped_column(String(120), default="")
+    google_doc_url: Mapped[str] = mapped_column(Text, default="")
+
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+    session: Mapped[FilmSession] = relationship("FilmSession", back_populates="report_cards")

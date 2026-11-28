@@ -1,0 +1,434 @@
+"""Film Session lifecycle, Hudl MP4 upload, async Swarm runner, Coach's Notes editing, and Google Drive publisher."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import shutil
+from pathlib import Path
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.db import SessionLocal, get_db
+from app.models import AppSetting, DrillTemplate, FilmSession, Player, PlayerReportCard, SessionSegment
+from app.schemas import (
+    CoachNotesUpdate,
+    ReportCardOut,
+    SessionCreate,
+    SessionDetailOut,
+    SessionListItem,
+)
+from app.services.google_workspace import GoogleWorkspacePublisher
+from app.services.mailer import build_coach_email_html, send_coach_email
+from app.services.media_prep import estimate_tier1_cost, parse_timestamp_to_seconds, probe_video_metadata
+from app.services.swarm import BasketballFilmSwarm, RosterEntry
+
+router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+
+
+def _load_app_settings(db: Session) -> dict[str, str]:
+    rows = db.query(AppSetting).all()
+    data = {r.key: r.value for r in rows}
+    data.setdefault("team_name", "Varsity Basketball")
+    data.setdefault("coach_email", settings.coach_default_email)
+    data.setdefault("drive_root_folder", settings.google_drive_root_folder)
+    data.setdefault("drive_game_folder", settings.google_drive_game_reports_folder)
+    data.setdefault("drive_practice_folder", settings.google_drive_practice_reports_folder)
+    data.setdefault("email_provider", settings.email_provider)
+    return data
+
+
+@router.get("", response_model=list[SessionListItem])
+def list_sessions(db: Session = Depends(get_db)):
+    rows = db.query(FilmSession).order_by(FilmSession.created_at.desc()).all()
+    result: list[SessionListItem] = []
+    for s in rows:
+        grade = ""
+        if isinstance(s.team_summary_json, dict):
+            grade = str(s.team_summary_json.get("overall_team_grade", ""))
+        result.append(
+            SessionListItem(
+                id=s.id,
+                session_type=s.session_type,
+                title=s.title,
+                session_date=s.session_date,
+                opponent=s.opponent,
+                status=s.status,
+                progress_pct=s.progress_pct,
+                execution_mode=s.execution_mode,
+                estimated_cost_usd=s.estimated_cost_usd,
+                overall_team_grade=grade,
+                drive_folder_url=s.drive_folder_url,
+                created_at=s.created_at,
+            )
+        )
+    return result
+
+
+@router.post("", response_model=SessionDetailOut, status_code=201)
+def create_session(payload: SessionCreate, db: Session = Depends(get_db)):
+    app_cfg = _load_app_settings(db)
+    active_players = db.query(Player).filter(Player.active == True).count() or 12  # noqa: E712
+
+    # Compute total active minutes for pre-flight cost estimate
+    total_sec = 0.0
+    for seg in payload.segments:
+        try:
+            s_sec = parse_timestamp_to_seconds(seg.start_ts)
+            e_sec = parse_timestamp_to_seconds(seg.end_ts)
+            if e_sec > s_sec:
+                total_sec += e_sec - s_sec
+        except ValueError:
+            pass
+    active_min = (total_sec / 60.0) if total_sec > 0 else (45.0 if payload.session_type == "game" else 30.0)
+    est = estimate_tier1_cost(payload.session_type, active_min, active_players)
+
+    session = FilmSession(
+        session_type=payload.session_type,
+        title=payload.title.strip(),
+        session_date=payload.session_date.strip(),
+        opponent=payload.opponent.strip(),
+        coach_email=(payload.coach_email.strip() or app_cfg["coach_email"]),
+        official_stats_json=payload.official_stats,
+        status="draft",
+        progress_pct=0,
+        status_message="Ready for Hudl MP4 upload or Swarm analysis.",
+        estimated_cost_usd=est["estimated_total_usd"],
+        execution_mode="live" if settings.has_gemini_key else "demo",
+    )
+    db.add(session)
+    db.flush()
+
+    for idx, seg in enumerate(payload.segments):
+        tpl_id = seg.drill_template_id
+        # Save or refine prompt into the reusable Drill Library if requested
+        if seg.save_to_library and seg.prompt.strip():
+            if tpl_id:
+                existing = db.get(DrillTemplate, tpl_id)
+                if existing:
+                    if existing.default_prompt != seg.prompt.strip():
+                        existing.default_prompt = seg.prompt.strip()
+                        existing.version += 1
+                    existing.default_court_zone = seg.court_zone
+                    existing.usage_count += 1
+            else:
+                new_tpl = DrillTemplate(
+                    name=seg.drill_name.strip(),
+                    category=seg.drill_category or ("Scrimmage" if seg.segment_type == "scrimmage" else "Defense"),
+                    segment_type="scrimmage" if seg.segment_type == "scrimmage" else "drill",
+                    default_prompt=seg.prompt.strip(),
+                    default_court_zone=seg.court_zone,
+                    version=1,
+                    usage_count=1,
+                )
+                db.add(new_tpl)
+                db.flush()
+                tpl_id = new_tpl.id
+        elif tpl_id:
+            existing = db.get(DrillTemplate, tpl_id)
+            if existing:
+                existing.usage_count += 1
+
+        db.add(
+            SessionSegment(
+                session_id=session.id,
+                sort_order=idx,
+                start_ts=seg.start_ts.strip(),
+                end_ts=seg.end_ts.strip(),
+                segment_type=seg.segment_type,
+                drill_template_id=tpl_id,
+                drill_name=seg.drill_name.strip(),
+                prompt=seg.prompt.strip(),
+                court_zone=seg.court_zone,
+                scrimmage_teams_json=seg.scrimmage_teams,
+            )
+        )
+
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+@router.post("/{session_id}/upload-video", response_model=SessionDetailOut)
+async def upload_session_video(
+    session_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    dest_dir = settings.storage_path / "sessions" / session_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(file.filename or "hudl_film.mp4").name
+    dest_path = dest_dir / safe_name
+
+    with dest_path.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    meta = probe_video_metadata(dest_path)
+    session.video_filename = safe_name
+    session.video_path = str(dest_path)
+    session.duration_sec = meta.get("duration_sec", 0.0)
+    if session.duration_sec > 0 and session.session_type == "game":
+        est = estimate_tier1_cost("game", session.duration_sec / 60.0)
+        session.estimated_cost_usd = est["estimated_total_usd"]
+    session.status_message = f"Uploaded {safe_name} ({round(session.duration_sec / 60.0, 1)} min)."
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+async def _execute_swarm_job(session_id: str) -> None:
+    """Background worker executing Stages 0–4 and persisting grades/report cards."""
+    with SessionLocal() as db:
+        session = db.get(FilmSession, session_id)
+        if not session:
+            return
+        try:
+            players = db.query(Player).filter(Player.active == True).all()  # noqa: E712
+            roster = [
+                RosterEntry(
+                    player_id=p.id,
+                    full_name=p.full_name,
+                    jersey=p.jersey_for_session(session.session_type),
+                    position=p.position,
+                    visual_notes=p.visual_notes,
+                )
+                for p in players
+            ]
+            # If roster table is still empty on a game run, auto-derive roster from official_stats_json
+            if not roster and isinstance(session.official_stats_json, dict):
+                for row in session.official_stats_json.get("players", []):
+                    roster.append(
+                        RosterEntry(
+                            player_id=f"csv-{row.get('player_num', '0')}",
+                            full_name=row.get("player_name", "Player"),
+                            jersey=str(row.get("player_num", "0")),
+                        )
+                    )
+
+            segments = [
+                {
+                    "id": seg.id,
+                    "start_ts": seg.start_ts,
+                    "end_ts": seg.end_ts,
+                    "segment_type": seg.segment_type,
+                    "drill_name": seg.drill_name,
+                    "prompt": seg.prompt,
+                    "court_zone": seg.court_zone,
+                }
+                for seg in session.segments
+            ]
+            drill_names = [d.name for d in db.query(DrillTemplate).all()]
+
+            def _on_progress(stage: str, pct: int, msg: str) -> None:
+                with SessionLocal() as p_db:
+                    s_row = p_db.get(FilmSession, session_id)
+                    if s_row:
+                        s_row.status = stage
+                        s_row.progress_pct = pct
+                        s_row.status_message = msg
+                        p_db.commit()
+
+            swarm = BasketballFilmSwarm()
+            work_dir = settings.storage_path / "sessions" / session_id / "work"
+            video_path = Path(session.video_path) if session.video_path else None
+
+            result = await swarm.run(
+                session_type=session.session_type,
+                title=session.title,
+                roster=roster,
+                segments=segments,
+                video_path=video_path,
+                work_dir=work_dir,
+                official_stats=session.official_stats_json,
+                drill_library_names=drill_names,
+                on_progress=_on_progress,
+            )
+
+            # Persist segment grades, verified events, team summary, and player report cards
+            seg_grade_map = {sg.segment_id: sg.model_dump() for sg in result.segment_grades}
+            for seg in session.segments:
+                if seg.id in seg_grade_map:
+                    seg.grade_json = seg_grade_map[seg.id]
+
+            # Clear old report cards on re-run
+            db.query(PlayerReportCard).filter(PlayerReportCard.session_id == session.id).delete()
+            for pr in result.player_reports:
+                db.add(
+                    PlayerReportCard(
+                        session_id=session.id,
+                        player_id=pr.player_id,
+                        player_name=pr.player_name,
+                        jersey_number=pr.jersey_number,
+                        overall_grade=pr.overall_grade,
+                        report_json=pr.model_dump(),
+                        coach_notes="",
+                    )
+                )
+
+            session.execution_mode = result.execution_mode
+            session.verified_events_json = [e.model_dump() for e in result.verified_events]
+            session.team_summary_json = result.team_summary.model_dump()
+            session.status = "ready"
+            session.progress_pct = 100
+            session.status_message = (
+                "Swarm analysis complete (Live Gemini)."
+                if result.execution_mode == "live"
+                else "Swarm analysis complete (Demo Mode — add GEMINI_API_KEY + MP4 for live video grading)."
+            )
+            session.error_message = ""
+            db.commit()
+        except Exception as exc:
+            session.status = "failed"
+            session.error_message = str(exc)
+            session.status_message = "Swarm pipeline failed."
+            db.commit()
+
+
+def _run_swarm_sync_wrapper(session_id: str) -> None:
+    asyncio.run(_execute_swarm_job(session_id))
+
+
+@router.post("/{session_id}/run", response_model=SessionDetailOut)
+def run_session_swarm(
+    session_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    session.status = "queued"
+    session.progress_pct = 5
+    session.status_message = "Queued for Basketball Film Room Swarm..."
+    session.error_message = ""
+    db.commit()
+    db.refresh(session)
+    background_tasks.add_task(_run_swarm_sync_wrapper, session_id)
+    return session
+
+
+@router.get("/{session_id}", response_model=SessionDetailOut)
+def get_session_detail(session_id: str, db: Session = Depends(get_db)):
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return session
+
+
+@router.patch("/{session_id}/reports/{report_id}", response_model=ReportCardOut)
+def update_coach_notes(
+    session_id: str,
+    report_id: str,
+    payload: CoachNotesUpdate,
+    db: Session = Depends(get_db),
+):
+    card = db.get(PlayerReportCard, report_id)
+    if not card or card.session_id != session_id:
+        raise HTTPException(status_code=404, detail="Player report card not found.")
+    card.coach_notes = payload.coach_notes
+    if payload.overall_grade:
+        card.overall_grade = payload.overall_grade
+        rep = dict(card.report_json or {})
+        rep["overall_grade"] = payload.overall_grade
+        card.report_json = rep
+    db.commit()
+    db.refresh(card)
+    return card
+
+
+@router.post("/{session_id}/publish-drive")
+def publish_to_google_drive_and_email(
+    session_id: str,
+    send_email: bool = True,
+    db: Session = Depends(get_db),
+):
+    """Stage 5: Publish formatted Google Docs into Basketball/<Game|Practice> Film Reports & email Coach."""
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if not session.team_summary_json:
+        raise HTTPException(status_code=400, detail="Run the Swarm analysis before publishing reports.")
+
+    app_cfg = _load_app_settings(db)
+    publisher = GoogleWorkspacePublisher()
+    export_dir = settings.storage_path / "exports" / session.id
+
+    cards_payload = [
+        {
+            "id": c.id,
+            "player_name": c.player_name,
+            "jersey_number": c.jersey_number,
+            "report_json": c.report_json,
+            "coach_notes": c.coach_notes,
+        }
+        for c in session.report_cards
+    ]
+
+    pub_result = publisher.publish_session_packet(
+        team_name=app_cfg["team_name"],
+        session_type=session.session_type,
+        session_date=session.session_date,
+        session_title=session.title,
+        opponent=session.opponent,
+        team_summary=session.team_summary_json,
+        player_cards=cards_payload,
+        root_folder=app_cfg["drive_root_folder"],
+        game_folder=app_cfg["drive_game_folder"],
+        practice_folder=app_cfg["drive_practice_folder"],
+        local_export_dir=export_dir,
+    )
+
+    if pub_result.get("published_to_drive"):
+        session.drive_folder_id = pub_result["folder_id"]
+        session.drive_folder_url = pub_result["folder_url"]
+        session.team_summary_doc_url = pub_result["team_summary_doc_url"]
+        doc_map = {d["report_card_id"]: d for d in pub_result["player_docs"]}
+        for card in session.report_cards:
+            if card.id in doc_map:
+                card.google_doc_id = doc_map[card.id]["doc_id"]
+                card.google_doc_url = doc_map[card.id]["doc_url"]
+
+    email_result = None
+    if send_email:
+        to_addr = session.coach_email or app_cfg["coach_email"]
+        subject, html_body = build_coach_email_html(
+            team_name=app_cfg["team_name"],
+            session_title=session.title,
+            session_date=session.session_date,
+            session_type=session.session_type,
+            team_summary=session.team_summary_json,
+            drive_folder_url=pub_result.get("folder_url", ""),
+            summary_doc_url=pub_result.get("team_summary_doc_url", ""),
+            target_path=pub_result["target_path"],
+        )
+        creds = publisher._load_credentials() if app_cfg.get("email_provider") == "gmail" else None
+        email_result = send_coach_email(
+            to_email=to_addr,
+            subject=subject,
+            html_body=html_body,
+            provider=app_cfg.get("email_provider"),
+            gmail_credentials=creds,
+        )
+        if email_result.get("sent"):
+            session.email_sent_at = dt.datetime.now(dt.timezone.utc)
+
+    db.commit()
+    return {
+        "drive": pub_result,
+        "email": email_result,
+    }
+
+
+@router.delete("/{session_id}", status_code=204)
+def delete_session(session_id: str, db: Session = Depends(get_db)):
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    db.delete(session)
+    db.commit()

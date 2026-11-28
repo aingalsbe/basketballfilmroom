@@ -1,0 +1,245 @@
+"""Stage 0 deterministic FFmpeg video preprocessing, window slicing, half-court cropping, and cost estimation."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.config import settings
+
+
+def parse_timestamp_to_seconds(ts: str) -> float:
+    """Parse MM:SS or HH:MM:SS (or raw seconds) into float seconds."""
+    cleaned = ts.strip()
+    if not cleaned:
+        return 0.0
+    parts = cleaned.split(":")
+    try:
+        if len(parts) == 1:
+            return max(0.0, float(parts[0]))
+        if len(parts) == 2:
+            return max(0.0, int(parts[0]) * 60 + float(parts[1]))
+        if len(parts) == 3:
+            return max(0.0, int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2]))
+    except ValueError as exc:
+        raise ValueError(f"Invalid timestamp format: '{ts}'. Use MM:SS or HH:MM:SS.") from exc
+    raise ValueError(f"Invalid timestamp format: '{ts}'. Use MM:SS or HH:MM:SS.")
+
+
+def format_seconds_to_ts(seconds: float) -> str:
+    """Format seconds cleanly as MM:SS (or H:MM:SS if >= 1 hour)."""
+    total = max(0, int(round(seconds)))
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+@dataclass
+class VideoWindow:
+    window_index: int
+    segment_id: str
+    segment_name: str
+    segment_type: str
+    start_sec: float
+    end_sec: float
+    court_zone: str
+    prompt: str
+    clip_path: Path | None = None
+
+
+def probe_video_metadata(video_path: Path) -> dict:
+    """Probe MP4 duration, resolution, fps, and audio stream presence via ffprobe."""
+    if not video_path.exists():
+        return {"duration_sec": 0.0, "width": 0, "height": 0, "has_audio": False}
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(video_path),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if result.returncode != 0 or not result.stdout.strip():
+        return {"duration_sec": 0.0, "width": 0, "height": 0, "has_audio": False}
+
+    data = json.loads(result.stdout)
+    duration = float(data.get("format", {}).get("duration", 0.0) or 0.0)
+    width = 0
+    height = 0
+    has_audio = False
+    for stream in data.get("streams", []):
+        if stream.get("codec_type") == "video" and width == 0:
+            width = int(stream.get("width", 0) or 0)
+            height = int(stream.get("height", 0) or 0)
+        elif stream.get("codec_type") == "audio":
+            has_audio = True
+    return {"duration_sec": duration, "width": width, "height": height, "has_audio": has_audio}
+
+
+def build_analysis_windows(
+    segments: list[dict],
+    session_type: str,
+    total_duration_sec: float = 0.0,
+) -> list[VideoWindow]:
+    """Subdivide coach segments (or full game video) into overlapping windows for parallel Flash watchers."""
+    max_win = (
+        settings.game_window_seconds
+        if session_type == "game"
+        else settings.practice_window_seconds
+    )
+    overlap = settings.window_overlap_seconds
+    step = max(30, max_win - overlap)
+
+    effective_segments = list(segments)
+    if not effective_segments:
+        end_sec = total_duration_sec if total_duration_sec > 0 else 1800.0
+        effective_segments = [
+            {
+                "id": "full-game",
+                "drill_name": "Full Game Film" if session_type == "game" else "Full Practice",
+                "segment_type": "game_quarter" if session_type == "game" else "scrimmage",
+                "start_ts": "00:00",
+                "end_ts": format_seconds_to_ts(end_sec),
+                "court_zone": "full",
+                "prompt": "",
+            }
+        ]
+
+    windows: list[VideoWindow] = []
+    w_idx = 0
+    for seg in effective_segments:
+        start_s = parse_timestamp_to_seconds(seg["start_ts"])
+        end_s = parse_timestamp_to_seconds(seg["end_ts"])
+        if total_duration_sec > 0:
+            end_s = min(end_s, total_duration_sec)
+        if end_s <= start_s:
+            end_s = start_s + 60.0
+
+        cursor = start_s
+        while cursor < end_s:
+            win_end = min(end_s, cursor + max_win)
+            windows.append(
+                VideoWindow(
+                    window_index=w_idx,
+                    segment_id=str(seg["id"]),
+                    segment_name=seg["drill_name"],
+                    segment_type=seg.get("segment_type", "drill"),
+                    start_sec=cursor,
+                    end_sec=win_end,
+                    court_zone=seg.get("court_zone", "full"),
+                    prompt=seg.get("prompt", ""),
+                )
+            )
+            w_idx += 1
+            if win_end >= end_s:
+                break
+            cursor += step
+
+    return windows
+
+
+def slice_window_with_ffmpeg(
+    source_video: Path,
+    window: VideoWindow,
+    output_dir: Path,
+) -> Path:
+    """Slice a specific time window from Hudl MP4, preserving audio and applying optional half-court crop.
+
+    Static half-court crop (`left_half` / `right_half`) uses 58% of frame width so the paint/midcourt
+    seam stays visible while effectively boosting jersey pixel resolution for the VLM.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = output_dir / f"win_{window.window_index:03d}_{window.segment_id[:8]}.mp4"
+    duration = max(1.0, window.end_sec - window.start_sec)
+
+    vf_filters: list[str] = []
+    if window.court_zone == "left_half":
+        vf_filters.append("crop=iw*0.58:ih:0:0")
+    elif window.court_zone == "right_half":
+        vf_filters.append("crop=iw*0.58:ih:iw*0.42:0")
+
+    # Cap at 720p for fast Gemini Files upload while keeping crisp jersey edges and audio intact
+    vf_filters.append("scale='min(1280,iw)':-2")
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{window.start_sec:.2f}",
+        "-i",
+        str(source_video),
+        "-t",
+        f"{duration:.2f}",
+        "-vf",
+        ",".join(vf_filters),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "24",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg slice failed for window {window.window_index}: {res.stderr[-400:]}")
+    window.clip_path = out_path
+    return out_path
+
+
+def estimate_tier1_cost(
+    session_type: str,
+    total_active_minutes: float,
+    active_player_count: int = 12,
+) -> dict:
+    """Pre-flight Gemini Tier 1 token cost estimator.
+
+    Approximates ~263 video+audio tokens/sec at 1 FPS for Gemini 2.5 Flash watching,
+    plus Gemini 2.5 Pro text synthesis across segment graders, player scouts, and Head Coach.
+    """
+    minutes = max(1.0, float(total_active_minutes))
+    seconds = minutes * 60.0
+    max_win = (
+        settings.game_window_seconds
+        if session_type == "game"
+        else settings.practice_window_seconds
+    )
+    window_count = max(1, math.ceil(seconds / max(30, max_win - settings.window_overlap_seconds)))
+
+    # Gemini 2.5 Flash video input (~$0.30 / 1M input tokens, ~$2.50 / 1M output tokens)
+    flash_input_tokens = seconds * 265 + window_count * 1200
+    flash_output_tokens = window_count * 1800
+    flash_usd = (flash_input_tokens / 1_000_000) * 0.30 + (flash_output_tokens / 1_000_000) * 2.50
+
+    # Gemini 2.5 Pro grading & synthesis (~$1.25 / 1M input tokens, ~$10.00 / 1M output tokens)
+    scout_calls = max(1, active_player_count) + max(1, window_count // 2) + 1
+    pro_input_tokens = scout_calls * 8500
+    pro_output_tokens = scout_calls * 1800
+    pro_usd = (pro_input_tokens / 1_000_000) * 1.25 + (pro_output_tokens / 1_000_000) * 10.00
+
+    total_usd = round(flash_usd + pro_usd, 2)
+    return {
+        "active_minutes": round(minutes, 1),
+        "estimated_flash_usd": round(flash_usd, 2),
+        "estimated_pro_usd": round(pro_usd, 2),
+        "estimated_total_usd": total_usd,
+        "window_count": window_count,
+        "notes": (
+            f"Tier 1 Pure VLM estimate ({window_count} overlapping video windows via {settings.gemini_flash_model} "
+            f"+ {scout_calls} specialist grading passes via {settings.gemini_pro_model}; $0 GPU idle)."
+        ),
+    }

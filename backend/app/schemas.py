@@ -1,0 +1,395 @@
+"""Pydantic v2 schemas for API endpoints, GameStats validation, and Gemini Swarm structured outputs."""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Literal
+from pydantic import BaseModel, Field
+
+LetterGrade = Literal["A+", "A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D+", "D", "D-", "F", "N/A"]
+SessionType = Literal["game", "practice"]
+SegmentType = Literal["drill", "scrimmage", "game_quarter"]
+CourtZone = Literal["full", "left_half", "right_half"]
+ConfidenceLevel = Literal["high", "medium", "low"]
+
+
+# ---------------------------------------------------------------------------
+# Roster Schemas
+# ---------------------------------------------------------------------------
+
+class PlayerCreate(BaseModel):
+    full_name: str = Field(..., min_length=1, max_length=120)
+    position: str = ""
+    grad_year: str = ""
+    game_jersey: str = Field(..., min_length=1, max_length=12)
+    practice_jersey: str = ""
+    visual_notes: str = ""
+    player_email: str = ""
+    active: bool = True
+
+
+class PlayerUpdate(BaseModel):
+    full_name: str | None = None
+    position: str | None = None
+    grad_year: str | None = None
+    game_jersey: str | None = None
+    practice_jersey: str | None = None
+    visual_notes: str | None = None
+    player_email: str | None = None
+    active: bool | None = None
+
+
+class PlayerOut(BaseModel):
+    id: str
+    full_name: str
+    position: str
+    grad_year: str
+    game_jersey: str
+    practice_jersey: str
+    visual_notes: str
+    player_email: str
+    active: bool
+
+    model_config = {"from_attributes": True}
+
+
+# ---------------------------------------------------------------------------
+# Drill Library Schemas
+# ---------------------------------------------------------------------------
+
+class DrillCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=140)
+    category: str = "Defense"
+    segment_type: Literal["drill", "scrimmage"] = "drill"
+    default_prompt: str = Field(..., min_length=1)
+    default_court_zone: CourtZone = "full"
+
+
+class DrillUpdate(BaseModel):
+    name: str | None = None
+    category: str | None = None
+    segment_type: Literal["drill", "scrimmage"] | None = None
+    default_prompt: str | None = None
+    default_court_zone: CourtZone | None = None
+
+
+class DrillOut(BaseModel):
+    id: str
+    name: str
+    category: str
+    segment_type: str
+    default_prompt: str
+    default_court_zone: str
+    version: int
+    usage_count: int
+    updated_at: dt.datetime
+
+    model_config = {"from_attributes": True}
+
+
+# ---------------------------------------------------------------------------
+# Official GameStats CSV / Sheet Schemas
+# ---------------------------------------------------------------------------
+
+class StatValidationIssue(BaseModel):
+    row_number: int
+    player_name: str
+    game_key: str
+    severity: Literal["warning", "error"]
+    code: str
+    message: str
+
+
+class PlayerGameStatRow(BaseModel):
+    player_num: str
+    player_name: str
+    minutes: int = 0
+    points: int = 0
+    fouls: int = 0
+    fg_made: int = 0
+    fg_attempts: int = 0
+    threes_made: int = 0
+    three_attempts: int = 0
+    ft_made: int = 0
+    ft_attempts: int = 0
+    turnovers: int = 0
+    off_rebounds: int = 0
+    def_rebounds: int = 0
+    rebounds: int = 0
+    assists: int = 0
+    steals: int = 0
+    blocks: int = 0
+    plus_minus: int = 0
+    date: str = ""
+    opponent: str = ""
+    raw_row_number: int = 0
+    has_anomaly: bool = False
+    anomaly_notes: list[str] = Field(default_factory=list)
+
+
+class PlayerSeasonAverage(BaseModel):
+    player_num: str
+    player_name: str
+    games_played: int
+    ppg: float
+    rpg: float
+    apg: float
+    topg: float
+    spg: float
+    bpg: float
+    fpg: float
+    fg_pct: float | None = None
+    three_pct: float | None = None
+    ft_pct: float | None = None
+    avg_plus_minus: float
+
+
+class FilmInvestigationLead(BaseModel):
+    player_num: str
+    player_name: str
+    focus_area: str
+    reason: str
+
+
+class GameLedgerEntry(BaseModel):
+    game_key: str
+    date: str
+    opponent: str
+    player_count: int
+    team_points: int
+    team_fg: str
+    team_threes: str
+    team_ft: str
+    team_rebounds: int
+    team_off_rebounds: int
+    team_turnovers: int
+    team_assists: int
+    team_steals: int
+    team_blocks: int
+    team_fouls: int
+    players: list[PlayerGameStatRow]
+    investigation_leads: list[FilmInvestigationLead]
+    issues: list[StatValidationIssue]
+
+
+class ParsedStatsLedger(BaseModel):
+    total_rows: int
+    games: list[GameLedgerEntry]
+    season_averages: list[PlayerSeasonAverage]
+    roster_candidates: list[dict[str, str]]
+    issues: list[StatValidationIssue]
+
+
+# ---------------------------------------------------------------------------
+# Swarm Internal Structured Output Schemas (Stages 1–4)
+# ---------------------------------------------------------------------------
+
+class PlayerSighting(BaseModel):
+    player_id: str | None = None
+    player_name: str = "Unconfirmed"
+    jersey_seen: str = ""
+    confidence: ConfidenceLevel = "medium"
+
+
+class ObservedEventSchema(BaseModel):
+    segment_id: str = ""
+    segment_name: str = ""
+    start_ts: str
+    end_ts: str
+    start_sec: float = 0.0
+    end_sec: float = 0.0
+    outcome: Literal["success", "failure", "mixed", "neutral"] = "neutral"
+    category: str = "Execution"
+    observation: str
+    rubric_hits: list[str] = Field(default_factory=list)
+    rubric_misses: list[str] = Field(default_factory=list)
+    players_involved: list[PlayerSighting] = Field(default_factory=list)
+    audio_note: str = ""
+
+
+class WatcherWindowOutput(BaseModel):
+    events: list[ObservedEventSchema] = Field(default_factory=list)
+    tempo_notes: str = ""
+    communication_notes: str = ""
+    recurring_breakdowns: list[str] = Field(default_factory=list)
+
+
+class TimestampedNote(BaseModel):
+    timestamp: str  # e.g. "04:12" or "04:12-04:26"
+    note: str
+    segment: str = ""
+    sentiment: Literal["positive", "growth", "neutral"] = "neutral"
+
+
+class CategoryGrade(BaseModel):
+    category: str
+    grade: LetterGrade
+    rationale: str
+
+
+class SegmentGradeOutput(BaseModel):
+    segment_id: str
+    drill_name: str
+    segment_type: str
+    time_range: str
+    team_grade: LetterGrade
+    estimated_reps: int = 0
+    success_rate_pct: int | None = None
+    summary: str
+    strengths: list[TimestampedNote] = Field(default_factory=list)
+    weak_points: list[TimestampedNote] = Field(default_factory=list)
+    coaching_adjustments: list[str] = Field(default_factory=list)
+
+
+class PlayerReportCardOutput(BaseModel):
+    player_id: str
+    player_name: str
+    jersey_number: str
+    overall_grade: LetterGrade
+    headline: str
+    visibility_confidence: Literal["high", "medium", "low", "insufficient"] = "medium"
+    category_grades: list[CategoryGrade] = Field(default_factory=list)
+    strengths: list[TimestampedNote] = Field(default_factory=list)
+    growth_areas: list[TimestampedNote] = Field(default_factory=list)
+    stat_summary: dict = Field(default_factory=dict)
+    drill_breakdown: list[dict] = Field(default_factory=list)
+    next_step_focus: str = ""
+
+
+class RosterGradeRollup(BaseModel):
+    player_id: str
+    player_name: str
+    jersey_number: str
+    overall_grade: LetterGrade
+    headline: str
+
+
+class TeamSummaryOutput(BaseModel):
+    overall_team_grade: LetterGrade
+    executive_summary: str
+    segment_grades: list[SegmentGradeOutput] = Field(default_factory=list)
+    team_stats_breakdown: dict = Field(default_factory=dict)
+    top_strengths: list[TimestampedNote] = Field(default_factory=list)
+    top_weak_points: list[TimestampedNote] = Field(default_factory=list)
+    roster_rollup: list[RosterGradeRollup] = Field(default_factory=list)
+    next_practice_plan: list[str] = Field(default_factory=list)
+    calibration_notes: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Session & Segment API Schemas
+# ---------------------------------------------------------------------------
+
+class SegmentInput(BaseModel):
+    start_ts: str
+    end_ts: str
+    segment_type: SegmentType = "drill"
+    drill_template_id: str | None = None
+    drill_name: str
+    prompt: str = ""
+    court_zone: CourtZone = "full"
+    save_to_library: bool = False
+    drill_category: str = "Defense"
+    scrimmage_teams: dict | None = None
+
+
+class SessionCreate(BaseModel):
+    session_type: SessionType
+    title: str
+    session_date: str
+    opponent: str = ""
+    coach_email: str = ""
+    segments: list[SegmentInput] = Field(default_factory=list)
+    official_stats: dict | None = None
+
+
+class SegmentOut(BaseModel):
+    id: str
+    sort_order: int
+    start_ts: str
+    end_ts: str
+    segment_type: str
+    drill_template_id: str | None
+    drill_name: str
+    prompt: str
+    court_zone: str
+    grade_json: dict | None
+
+    model_config = {"from_attributes": True}
+
+
+class ReportCardOut(BaseModel):
+    id: str
+    player_id: str
+    player_name: str
+    jersey_number: str
+    overall_grade: str
+    report_json: dict
+    coach_notes: str
+    google_doc_id: str
+    google_doc_url: str
+
+    model_config = {"from_attributes": True}
+
+
+class SessionListItem(BaseModel):
+    id: str
+    session_type: str
+    title: str
+    session_date: str
+    opponent: str
+    status: str
+    progress_pct: int
+    execution_mode: str
+    estimated_cost_usd: float
+    overall_team_grade: str = ""
+    drive_folder_url: str = ""
+    created_at: dt.datetime
+
+
+class SessionDetailOut(BaseModel):
+    id: str
+    session_type: str
+    title: str
+    session_date: str
+    opponent: str
+    coach_email: str
+    video_filename: str
+    duration_sec: float
+    status: str
+    progress_pct: int
+    status_message: str
+    error_message: str
+    execution_mode: str
+    estimated_cost_usd: float
+    official_stats_json: dict | None
+    team_summary_json: dict | None
+    drive_folder_id: str
+    drive_folder_url: str
+    team_summary_doc_url: str
+    email_sent_at: dt.datetime | None
+    created_at: dt.datetime
+    segments: list[SegmentOut] = Field(default_factory=list)
+    report_cards: list[ReportCardOut] = Field(default_factory=list)
+
+    model_config = {"from_attributes": True}
+
+
+class CoachNotesUpdate(BaseModel):
+    coach_notes: str
+    overall_grade: LetterGrade | None = None
+
+
+class CostEstimateRequest(BaseModel):
+    session_type: SessionType
+    total_active_minutes: float
+    active_player_count: int = 12
+
+
+class CostEstimateResponse(BaseModel):
+    active_minutes: float
+    estimated_flash_usd: float
+    estimated_pro_usd: float
+    estimated_total_usd: float
+    window_count: int
+    notes: str

@@ -1,0 +1,35 @@
+# Environment & secrets (NEVER commit)
+.env
+.env.local
+.env.*.local
+google_token.json
+
+# Runtime data, SQLite DBs & uploaded Hudl MP4s
+data/
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+*.mp4
+*.mov
+
+# Python
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+*.log
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

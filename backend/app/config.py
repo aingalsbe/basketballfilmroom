@@ -1,0 +1,82 @@
+"""Application configuration for CourtIQ Basketball Film Room Agent Swarm."""
+
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Gemini API
+    gemini_api_key: str = ""
+    gemini_flash_model: str = "gemini-2.5-flash"
+    gemini_pro_model: str = "gemini-2.5-pro"
+
+    # Database & Storage
+    database_url: str = "sqlite:///./data/courtiq.db"
+    storage_dir: str = "./data/storage"
+
+    # Google Drive Folder Structure (under Basketball/)
+    google_drive_root_folder: str = "Basketball"
+    google_drive_game_reports_folder: str = "Game Film Reports"
+    google_drive_practice_reports_folder: str = "Practice Film Reports"
+
+    # Google Workspace OAuth 2.0
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = "http://localhost:8000/api/settings/google/callback"
+    google_token_file: str = "./data/google_token.json"
+
+    # Coach Email Delivery
+    email_provider: str = "console"  # gmail | smtp | resend | console
+    coach_default_email: str = "coach@example.com"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "courtiq@example.com"
+    resend_api_key: str = ""
+
+    # Frontend / CORS (supports local dev, Docker port 8080, and DigitalOcean custom domain)
+    frontend_url: str = "http://localhost:8080"
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080"
+
+    # Swarm / Media Tuning
+    practice_window_seconds: int = 150  # 2.5 min chunks for practice drills
+    game_window_seconds: int = 180      # 3.0 min chunks for games/scrimmages
+    window_overlap_seconds: int = 10    # 10s overlap so reps crossing boundaries aren't missed
+    max_parallel_watchers: int = 4
+    max_parallel_scouts: int = 6
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        if self.frontend_url.strip() and self.frontend_url.strip() not in origins:
+            origins.append(self.frontend_url.strip())
+        return origins
+
+    @property
+    def storage_path(self) -> Path:
+        path = Path(self.storage_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def has_gemini_key(self) -> bool:
+        return bool(self.gemini_api_key and self.gemini_api_key.strip())
+
+    def target_drive_folder_path(self, session_type: str) -> list[str]:
+        """Return the Google Drive folder hierarchy for a session type."""
+        sub = (
+            self.google_drive_game_reports_folder
+            if session_type == "game"
+            else self.google_drive_practice_reports_folder
+        )
+        return [self.google_drive_root_folder, sub]
+
+
+settings = Settings()

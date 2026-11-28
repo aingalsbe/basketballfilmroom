@@ -1,0 +1,240 @@
+export type SessionType = 'game' | 'practice';
+export type SegmentType = 'drill' | 'scrimmage' | 'game_quarter';
+export type CourtZone = 'full' | 'left_half' | 'right_half';
+
+export interface Player {
+  id: string;
+  full_name: string;
+  position: string;
+  grad_year: string;
+  game_jersey: string;
+  practice_jersey: string;
+  visual_notes: string;
+  player_email: string;
+  active: boolean;
+}
+
+export interface DrillTemplate {
+  id: string;
+  name: string;
+  category: string;
+  segment_type: 'drill' | 'scrimmage';
+  default_prompt: string;
+  default_court_zone: CourtZone;
+  version: number;
+  usage_count: number;
+  updated_at: string;
+}
+
+export interface StatValidationIssue {
+  row_number: number;
+  player_name: string;
+  game_key: string;
+  severity: 'warning' | 'error';
+  code: string;
+  message: string;
+}
+
+export interface PlayerGameStatRow {
+  player_num: string;
+  player_name: string;
+  minutes: number;
+  points: number;
+  fouls: number;
+  fg_made: number;
+  fg_attempts: number;
+  threes_made: number;
+  three_attempts: number;
+  ft_made: number;
+  ft_attempts: number;
+  turnovers: number;
+  off_rebounds: number;
+  def_rebounds: number;
+  rebounds: number;
+  assists: number;
+  steals: number;
+  blocks: number;
+  plus_minus: number;
+  date: string;
+  opponent: string;
+  raw_row_number: number;
+  has_anomaly: boolean;
+  anomaly_notes: string[];
+}
+
+export interface GameLedgerEntry {
+  game_key: string;
+  date: string;
+  opponent: string;
+  player_count: number;
+  team_points: number;
+  team_fg: string;
+  team_threes: string;
+  team_ft: string;
+  team_rebounds: number;
+  team_off_rebounds: number;
+  team_turnovers: number;
+  team_assists: number;
+  team_steals: number;
+  team_blocks: number;
+  team_fouls: number;
+  players: PlayerGameStatRow[];
+  investigation_leads: {
+    player_num: string;
+    player_name: string;
+    focus_area: string;
+    reason: string;
+  }[];
+  issues: StatValidationIssue[];
+}
+
+export interface ParsedStatsLedger {
+  total_rows: number;
+  games: GameLedgerEntry[];
+  season_averages: Record<string, unknown>[];
+  roster_candidates: { game_jersey: string; full_name: string }[];
+  issues: StatValidationIssue[];
+}
+
+export interface TimestampedNote {
+  timestamp: string;
+  note: string;
+  segment?: string;
+  sentiment?: 'positive' | 'growth' | 'neutral';
+}
+
+export interface SegmentGrade {
+  segment_id: string;
+  drill_name: string;
+  segment_type: string;
+  time_range: string;
+  team_grade: string;
+  estimated_reps: number;
+  success_rate_pct: number | null;
+  summary: string;
+  strengths: TimestampedNote[];
+  weak_points: TimestampedNote[];
+  coaching_adjustments: string[];
+}
+
+export interface TeamSummary {
+  overall_team_grade: string;
+  executive_summary: string;
+  segment_grades: SegmentGrade[];
+  team_stats_breakdown: Record<string, string | number>;
+  top_strengths: TimestampedNote[];
+  top_weak_points: TimestampedNote[];
+  roster_rollup: {
+    player_id: string;
+    player_name: string;
+    jersey_number: string;
+    overall_grade: string;
+    headline: string;
+  }[];
+  next_practice_plan: string[];
+  calibration_notes: string;
+}
+
+export interface ReportCard {
+  id: string;
+  player_id: string;
+  player_name: string;
+  jersey_number: string;
+  overall_grade: string;
+  report_json: {
+    headline?: string;
+    visibility_confidence?: string;
+    category_grades?: { category: string; grade: string; rationale: string }[];
+    strengths?: TimestampedNote[];
+    growth_areas?: TimestampedNote[];
+    stat_summary?: Record<string, string | number>;
+    next_step_focus?: string;
+  };
+  coach_notes: string;
+  google_doc_id: string;
+  google_doc_url: string;
+}
+
+export interface SessionListItem {
+  id: string;
+  session_type: SessionType;
+  title: string;
+  session_date: string;
+  opponent: string;
+  status: string;
+  progress_pct: number;
+  execution_mode: string;
+  estimated_cost_usd: number;
+  overall_team_grade: string;
+  drive_folder_url: string;
+  created_at: string;
+}
+
+export interface SessionDetail {
+  id: string;
+  session_type: SessionType;
+  title: string;
+  session_date: string;
+  opponent: string;
+  coach_email: string;
+  video_filename: string;
+  duration_sec: number;
+  status: string;
+  progress_pct: number;
+  status_message: string;
+  error_message: string;
+  execution_mode: string;
+  estimated_cost_usd: number;
+  official_stats_json: Record<string, unknown> | null;
+  team_summary_json: TeamSummary | null;
+  drive_folder_id: string;
+  drive_folder_url: string;
+  team_summary_doc_url: string;
+  email_sent_at: string | null;
+  created_at: string;
+  segments: {
+    id: string;
+    sort_order: number;
+    start_ts: string;
+    end_ts: string;
+    segment_type: SegmentType;
+    drill_template_id: string | null;
+    drill_name: string;
+    prompt: string;
+    court_zone: CourtZone;
+    grade_json: SegmentGrade | null;
+  }[];
+  report_cards: ReportCard[];
+}
+
+export interface AppSettings {
+  team_name: string;
+  coach_email: string;
+  drive_root_folder: string;
+  drive_game_folder: string;
+  drive_practice_folder: string;
+  email_provider: string;
+  gemini_configured: boolean;
+  gemini_flash_model: string;
+  gemini_pro_model: string;
+  google_oauth_configured: boolean;
+  google_connected: boolean;
+}
+
+export interface CostEstimate {
+  active_minutes: number;
+  estimated_flash_usd: number;
+  estimated_pro_usd: number;
+  estimated_total_usd: number;
+  window_count: number;
+  notes: string;
+}
+
+export function gradeClass(grade: string): string {
+  const g = (grade || '').toUpperCase().trim();
+  if (g.startsWith('A')) return 'grade-a';
+  if (g.startsWith('B')) return 'grade-b';
+  if (g.startsWith('C')) return 'grade-c';
+  if (g.startsWith('D') || g === 'F') return 'grade-df';
+  return 'grade-na';
+}

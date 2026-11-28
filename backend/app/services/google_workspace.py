@@ -1,0 +1,427 @@
+"""Stage 5 Google Drive Folder Router & Native Google Docs Report Card Publisher.
+
+Routes generated session folders cleanly into the user's Drive structure:
+  - Games     -> Basketball / Game Film Reports / <YYYY-MM-DD - Game vs Opponent>
+  - Practices -> Basketball / Practice Film Reports / <YYYY-MM-DD - Practice Title>
+
+Inside each session folder, creates formatted native Google Docs:
+  - 00 - Head Coach Team Summary
+  - #<jersey> <PlayerName> - Report Card  (with a prominent editable "Coach's Notes" box)
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from app.config import settings
+
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/documents",
+    "https://www.googleapis.com/auth/spreadsheets.readonly",
+    "https://www.googleapis.com/auth/gmail.send",
+]
+
+
+def resolve_session_folder_name(session_type: str, session_date: str, title: str, opponent: str) -> str:
+    """Build a clean, chronologically sortable Drive folder name."""
+    safe_date = (session_date or "Undated").strip()
+    if session_type == "game" and opponent.strip():
+        raw = f"{safe_date} - Game vs {opponent.strip()}"
+    else:
+        raw = f"{safe_date} - {title.strip() or session_type.title()}"
+    return re.sub(r'[\\/:*?"<>|]+', "-", raw).strip()
+
+
+def resolve_drive_destination(
+    session_type: str,
+    root_folder: str | None = None,
+    game_folder: str | None = None,
+    practice_folder: str | None = None,
+) -> list[str]:
+    """Return exact parent folder chain: ['Basketball', 'Game Film Reports'] or ['Basketball', 'Practice Film Reports']."""
+    root = (root_folder or settings.google_drive_root_folder).strip() or "Basketball"
+    sub = (
+        (game_folder or settings.google_drive_game_reports_folder).strip()
+        if session_type == "game"
+        else (practice_folder or settings.google_drive_practice_reports_folder).strip()
+    )
+    return [root, sub]
+
+
+def build_player_report_doc_requests(
+    team_name: str,
+    session_title: str,
+    session_date: str,
+    session_type: str,
+    report: dict[str, Any],
+    coach_notes: str = "",
+) -> tuple[str, list[dict]]:
+    """Build deterministic Google Docs API batchUpdate requests + plain-text mirror for a Player Report Card."""
+    player_name = report.get("player_name", "Player")
+    jersey = report.get("jersey_number", "?")
+    grade = report.get("overall_grade", "N/A")
+    headline = report.get("headline", "")
+    next_focus = report.get("next_step_focus", "")
+
+    lines: list[tuple[str, str]] = [
+        (f"#{jersey} {player_name} — Player Report Card\n", "HEADING_1"),
+        (f"{team_name}  |  {session_title} ({session_type.upper()})  |  {session_date}\n\n", "SUBTITLE"),
+        (f"OVERALL GRADE: {grade}\n", "HEADING_2"),
+        (f"{headline}\n\n", "NORMAL_TEXT"),
+        ("COACH'S NOTES (Add personal notes here before sharing with player)\n", "HEADING_2"),
+        (
+            f"{coach_notes.strip() if coach_notes.strip() else '[ Coach: type your personal observations, encouragement, and next-practice goals here... ]'}\n\n",
+            "COACH_BOX",
+        ),
+    ]
+
+    cat_grades = report.get("category_grades") or []
+    if cat_grades:
+        lines.append(("CATEGORY GRADES\n", "HEADING_2"))
+        for cg in cat_grades:
+            lines.append((f"• {cg.get('category', 'Category')}: {cg.get('grade', 'N/A')} — {cg.get('rationale', '')}\n", "NORMAL_TEXT"))
+        lines.append(("\n", "NORMAL_TEXT"))
+
+    stat_summary = report.get("stat_summary") or {}
+    if stat_summary:
+        header = "OFFICIAL GAME STATS\n" if session_type == "game" else "PRACTICE PARTICIPATION & REP SUMMARY\n"
+        lines.append((header, "HEADING_2"))
+        stat_pairs = [f"{k}: {v}" for k, v in stat_summary.items()]
+        lines.append(("  |  ".join(stat_pairs) + "\n\n", "NORMAL_TEXT"))
+
+    strengths = report.get("strengths") or []
+    lines.append(("FILM-BACKED STRENGTHS\n", "HEADING_2"))
+    if strengths:
+        for item in strengths:
+            seg_tag = f" ({item.get('segment')})" if item.get("segment") else ""
+            lines.append((f"• [{item.get('timestamp', '00:00')}]{seg_tag} {item.get('note', '')}\n", "NORMAL_TEXT"))
+    else:
+        lines.append(("• No highlighted positive reps verified on film.\n", "NORMAL_TEXT"))
+    lines.append(("\n", "NORMAL_TEXT"))
+
+    growth = report.get("growth_areas") or []
+    lines.append(("PRIORITY GROWTH AREAS\n", "HEADING_2"))
+    if growth:
+        for item in growth:
+            seg_tag = f" ({item.get('segment')})" if item.get("segment") else ""
+            lines.append((f"• [{item.get('timestamp', '00:00')}]{seg_tag} {item.get('note', '')}\n", "NORMAL_TEXT"))
+    else:
+        lines.append(("• No major breakdowns flagged.\n", "NORMAL_TEXT"))
+    lines.append(("\n", "NORMAL_TEXT"))
+
+    if next_focus:
+        lines.append(("NEXT-STEP FOCUS\n", "HEADING_2"))
+        lines.append((f"{next_focus}\n", "NORMAL_TEXT"))
+
+    return _compile_docs_requests(lines)
+
+
+def build_team_summary_doc_requests(
+    team_name: str,
+    session_title: str,
+    session_date: str,
+    session_type: str,
+    summary: dict[str, Any],
+) -> tuple[str, list[dict]]:
+    """Build Google Docs API batchUpdate requests + plain-text mirror for 00 - Head Coach Team Summary."""
+    grade = summary.get("overall_team_grade", "N/A")
+    exec_sum = summary.get("executive_summary", "")
+
+    lines: list[tuple[str, str]] = [
+        (f"Head Coach Team Summary — {session_title}\n", "HEADING_1"),
+        (f"{team_name}  |  {session_type.upper()}  |  {session_date}\n\n", "SUBTITLE"),
+        (f"OVERALL TEAM GRADE: {grade}\n", "HEADING_2"),
+        (f"{exec_sum}\n\n", "NORMAL_TEXT"),
+    ]
+
+    stats = summary.get("team_stats_breakdown") or {}
+    if stats:
+        lines.append(("TEAM STATISTICAL BREAKDOWN\n", "HEADING_2"))
+        for k, v in stats.items():
+            lines.append((f"• {k}: {v}\n", "NORMAL_TEXT"))
+        lines.append(("\n", "NORMAL_TEXT"))
+
+    segments = summary.get("segment_grades") or []
+    if segments:
+        lines.append(("SEGMENT / DRILL BREAKDOWN\n", "HEADING_2"))
+        for seg in segments:
+            rate = f" | Est. Success: {seg['success_rate_pct']}%" if seg.get("success_rate_pct") is not None else ""
+            lines.append(
+                (f"{seg.get('drill_name', 'Segment')} ({seg.get('time_range', '')}) — Grade: {seg.get('team_grade', 'N/A')}{rate}\n", "HEADING_3")
+            )
+            lines.append((f"{seg.get('summary', '')}\n", "NORMAL_TEXT"))
+            for wp in seg.get("weak_points") or []:
+                lines.append((f"  - Weak Point [{wp.get('timestamp', '00:00')}]: {wp.get('note', '')}\n", "NORMAL_TEXT"))
+            lines.append(("\n", "NORMAL_TEXT"))
+
+    strengths = summary.get("top_strengths") or []
+    if strengths:
+        lines.append(("TOP TEAM STRENGTHS\n", "HEADING_2"))
+        for s in strengths:
+            lines.append((f"• [{s.get('timestamp', '00:00')}] {s.get('note', '')}\n", "NORMAL_TEXT"))
+        lines.append(("\n", "NORMAL_TEXT"))
+
+    weak_pts = summary.get("top_weak_points") or []
+    if weak_pts:
+        lines.append(("TOP PRIORITY WEAK POINTS\n", "HEADING_2"))
+        for w in weak_pts:
+            lines.append((f"• [{w.get('timestamp', '00:00')}] {w.get('note', '')}\n", "NORMAL_TEXT"))
+        lines.append(("\n", "NORMAL_TEXT"))
+
+    rollup = summary.get("roster_rollup") or []
+    if rollup:
+        lines.append(("ROSTER GRADE ROLLUP\n", "HEADING_2"))
+        for r in rollup:
+            lines.append(
+                (f"• #{r.get('jersey_number', '?')} {r.get('player_name', '')} — [{r.get('overall_grade', 'N/A')}] {r.get('headline', '')}\n", "NORMAL_TEXT")
+            )
+        lines.append(("\n", "NORMAL_TEXT"))
+
+    next_plan = summary.get("next_practice_plan") or []
+    if next_plan:
+        lines.append(("SUGGESTED NEXT-PRACTICE FOCUS\n", "HEADING_2"))
+        for idx, item in enumerate(next_plan, start=1):
+            lines.append((f"{idx}. {item}\n", "NORMAL_TEXT"))
+
+    return _compile_docs_requests(lines)
+
+
+def _compile_docs_requests(lines: list[tuple[str, str]]) -> tuple[str, list[dict]]:
+    """Compile styled segments into Google Docs API batchUpdate requests with shaded Coach's Notes callout."""
+    full_text = "".join(text for text, _ in lines)
+    requests: list[dict] = [{"insertText": {"location": {"index": 1}, "text": full_text}}]
+
+    cursor = 1
+    for text, style in lines:
+        end_idx = cursor + len(text)
+        if style in ("HEADING_1", "HEADING_2", "HEADING_3", "SUBTITLE"):
+            requests.append(
+                {
+                    "updateParagraphStyle": {
+                        "range": {"startIndex": cursor, "endIndex": max(cursor + 1, end_idx - 1)},
+                        "paragraphStyle": {"namedStyleType": style},
+                        "fields": "namedStyleType",
+                    }
+                }
+            )
+        elif style == "COACH_BOX":
+            requests.append(
+                {
+                    "updateParagraphStyle": {
+                        "range": {"startIndex": cursor, "endIndex": max(cursor + 1, end_idx - 1)},
+                        "paragraphStyle": {
+                            "shading": {"backgroundColor": {"color": {"rgbColor": {"red": 0.99, "green": 0.96, "blue": 0.91}}}},
+                            "indentStart": {"magnitude": 14, "unit": "PT"},
+                            "indentEnd": {"magnitude": 14, "unit": "PT"},
+                            "borderLeft": {
+                                "color": {"color": {"rgbColor": {"red": 0.85, "green": 0.42, "blue": 0.12}}},
+                                "width": {"magnitude": 3, "unit": "PT"},
+                                "padding": {"magnitude": 10, "unit": "PT"},
+                                "dashStyle": "SOLID",
+                            },
+                        },
+                        "fields": "shading,indentStart,indentEnd,borderLeft",
+                    }
+                }
+            )
+        cursor = end_idx
+
+    return full_text, requests
+
+
+class GoogleWorkspacePublisher:
+    """Publishes Head Coach Summary + Player Report Cards as native Google Docs inside Basketball/<Game|Practice> Film Reports."""
+
+    def __init__(self, token_file: str | None = None) -> None:
+        self.token_path = Path(token_file or settings.google_token_file)
+
+    def is_connected(self) -> bool:
+        return self.token_path.exists()
+
+    def _load_credentials(self):
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
+
+        if not self.token_path.exists():
+            return None
+        creds = Credentials.from_authorized_user_file(str(self.token_path), GOOGLE_SCOPES)
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            self.token_path.write_text(creds.to_json(), encoding="utf-8")
+        return creds
+
+    def _find_or_create_folder(self, drive_svc, name: str, parent_id: str | None = None) -> dict:
+        safe_name = name.replace("'", "\\'")
+        q = f"mimeType='application/vnd.google-apps.folder' and name='{safe_name}' and trashed=false"
+        if parent_id:
+            q += f" and '{parent_id}' in parents"
+        resp = drive_svc.files().list(q=q, spaces="drive", fields="files(id, name, webViewLink)", pageSize=5).execute()
+        files = resp.get("files", [])
+        if files:
+            return files[0]
+        body: dict[str, Any] = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
+        if parent_id:
+            body["parents"] = [parent_id]
+        return drive_svc.files().create(body=body, fields="id, name, webViewLink").execute()
+
+    def _create_google_doc(self, drive_svc, docs_svc, title: str, parent_id: str, requests: list[dict]) -> dict:
+        doc_file = (
+            drive_svc.files()
+            .create(
+                body={
+                    "name": title,
+                    "mimeType": "application/vnd.google-apps.document",
+                    "parents": [parent_id],
+                },
+                fields="id, name, webViewLink",
+            )
+            .execute()
+        )
+        if requests:
+            docs_svc.documents().batchUpdate(
+                documentId=doc_file["id"],
+                body={"requests": requests},
+            ).execute()
+        return doc_file
+
+    def publish_session_packet(
+        self,
+        team_name: str,
+        session_type: str,
+        session_date: str,
+        session_title: str,
+        opponent: str,
+        team_summary: dict[str, Any],
+        player_cards: list[dict[str, Any]],
+        root_folder: str | None = None,
+        game_folder: str | None = None,
+        practice_folder: str | None = None,
+        local_export_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Create the session folder under Basketball/<Game|Practice> Film Reports and populate Google Docs.
+
+        If Google OAuth is not yet connected locally, cleanly writes formatted Markdown/text mirrors into
+        local_export_dir matching the exact Drive folder layout and returns preview metadata.
+        """
+        parent_chain = resolve_drive_destination(session_type, root_folder, game_folder, practice_folder)
+        session_folder_name = resolve_session_folder_name(session_type, session_date, session_title, opponent)
+        summary_text, summary_reqs = build_team_summary_doc_requests(
+            team_name=team_name,
+            session_title=session_title,
+            session_date=session_date,
+            session_type=session_type,
+            summary=team_summary,
+        )
+
+        # Always save a local readable mirror for audit/offline preview
+        if local_export_dir:
+            mirror_dir = local_export_dir / parent_chain[0] / parent_chain[1] / session_folder_name
+            mirror_dir.mkdir(parents=True, exist_ok=True)
+            (mirror_dir / "00 - Head Coach Team Summary.txt").write_text(summary_text, encoding="utf-8")
+
+        creds = self._load_credentials()
+        if creds is None:
+            player_links = []
+            for card in player_cards:
+                rep = card["report_json"]
+                p_text, _ = build_player_report_doc_requests(
+                    team_name=team_name,
+                    session_title=session_title,
+                    session_date=session_date,
+                    session_type=session_type,
+                    report=rep,
+                    coach_notes=card.get("coach_notes", ""),
+                )
+                doc_name = f"#{card['jersey_number'].zfill(2)} {card['player_name']} - Report Card"
+                if local_export_dir:
+                    (local_export_dir / parent_chain[0] / parent_chain[1] / session_folder_name / f"{doc_name}.txt").write_text(
+                        p_text, encoding="utf-8"
+                    )
+                player_links.append(
+                    {
+                        "report_card_id": card["id"],
+                        "player_name": card["player_name"],
+                        "doc_name": doc_name,
+                        "doc_id": "",
+                        "doc_url": "",
+                    }
+                )
+            return {
+                "published_to_drive": False,
+                "target_path": f"{parent_chain[0]}/{parent_chain[1]}/{session_folder_name}",
+                "folder_id": "",
+                "folder_url": "",
+                "team_summary_doc_url": "",
+                "player_docs": player_links,
+                "message": (
+                    f"Google OAuth not connected yet — saved formatted document mirrors locally under "
+                    f"'{parent_chain[0]}/{parent_chain[1]}/{session_folder_name}'. Connect Google in Settings to create live Google Docs."
+                ),
+            }
+
+        from googleapiclient.discovery import build
+
+        drive_svc = build("drive", "v3", credentials=creds)
+        docs_svc = build("docs", "v1", credentials=creds)
+
+        # Navigate/create: Basketball -> (Game Film Reports | Practice Film Reports) -> <Session Folder>
+        parent_id = None
+        for folder_name in parent_chain:
+            folder_obj = self._find_or_create_folder(drive_svc, folder_name, parent_id=parent_id)
+            parent_id = folder_obj["id"]
+
+        session_folder = self._find_or_create_folder(drive_svc, session_folder_name, parent_id=parent_id)
+        summary_doc = self._create_google_doc(
+            drive_svc, docs_svc, "00 - Head Coach Team Summary", session_folder["id"], summary_reqs
+        )
+
+        player_links = []
+        for card in player_cards:
+            rep = card["report_json"]
+            _, p_reqs = build_player_report_doc_requests(
+                team_name=team_name,
+                session_title=session_title,
+                session_date=session_date,
+                session_type=session_type,
+                report=rep,
+                coach_notes=card.get("coach_notes", ""),
+            )
+            doc_name = f"#{card['jersey_number'].zfill(2)} {card['player_name']} - Report Card"
+            p_doc = self._create_google_doc(drive_svc, docs_svc, doc_name, session_folder["id"], p_reqs)
+            player_links.append(
+                {
+                    "report_card_id": card["id"],
+                    "player_name": card["player_name"],
+                    "doc_name": doc_name,
+                    "doc_id": p_doc["id"],
+                    "doc_url": p_doc.get("webViewLink", f"https://docs.google.com/document/d/{p_doc['id']}/edit"),
+                }
+            )
+
+        return {
+            "published_to_drive": True,
+            "target_path": f"{parent_chain[0]}/{parent_chain[1]}/{session_folder_name}",
+            "folder_id": session_folder["id"],
+            "folder_url": session_folder.get("webViewLink", f"https://drive.google.com/drive/folders/{session_folder['id']}"),
+            "team_summary_doc_url": summary_doc.get("webViewLink", f"https://docs.google.com/document/d/{summary_doc['id']}/edit"),
+            "player_docs": player_links,
+            "message": f"Published {len(player_links) + 1} Google Docs to {parent_chain[0]}/{parent_chain[1]}/{session_folder_name}.",
+        }
+
+    def fetch_google_sheet_as_csv(self, sheet_url_or_id: str) -> str:
+        """Fetch a Google Sheet by URL or ID as CSV text via authenticated Drive export."""
+        match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", sheet_url_or_id)
+        file_id = match.group(1) if match else sheet_url_or_id.strip()
+        creds = self._load_credentials()
+        if creds is None:
+            raise RuntimeError("Connect Google Workspace in Settings before importing directly from a Google Sheet URL.")
+        from googleapiclient.discovery import build
+
+        drive_svc = build("drive", "v3", credentials=creds)
+        raw = drive_svc.files().export(fileId=file_id, mimeType="text/csv").execute()
+        return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)

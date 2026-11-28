@@ -1,0 +1,171 @@
+import { useEffect, useState } from 'react';
+import { CheckCircle2, ExternalLink, Folder, Save } from 'lucide-react';
+import { api } from '../api/client';
+import type { AppSettings } from '../types';
+
+interface Props {
+  settings: AppSettings | null;
+  onRefresh: () => void;
+}
+
+export function SettingsView({ settings, onRefresh }: Props) {
+  const [teamName, setTeamName] = useState('');
+  const [coachEmail, setCoachEmail] = useState('');
+  const [driveRoot, setDriveRoot] = useState('Basketball');
+  const [driveGame, setDriveGame] = useState('Game Film Reports');
+  const [drivePractice, setDrivePractice] = useState('Practice Film Reports');
+  const [emailProvider, setEmailProvider] = useState('console');
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [oauthError, setOauthError] = useState('');
+
+  useEffect(() => {
+    if (!settings) return;
+    setTeamName(settings.team_name);
+    setCoachEmail(settings.coach_email);
+    setDriveRoot(settings.drive_root_folder);
+    setDriveGame(settings.drive_game_folder);
+    setDrivePractice(settings.drive_practice_folder);
+    setEmailProvider(settings.email_provider);
+  }, [settings]);
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setNotice('');
+    try {
+      await api.updateSettings({
+        team_name: teamName,
+        coach_email: coachEmail,
+        drive_root_folder: driveRoot,
+        drive_game_folder: driveGame,
+        drive_practice_folder: drivePractice,
+        email_provider: emailProvider,
+      });
+      setNotice('Settings saved.');
+      onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function connectGoogle() {
+    setOauthError('');
+    try {
+      const { auth_url } = await api.getGoogleAuthUrl();
+      window.location.href = auth_url;
+    } catch (e) {
+      setOauthError(e instanceof Error ? e.message : 'Unable to start Google OAuth flow.');
+    }
+  }
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1>Team &amp; Google Drive Settings</h1>
+          <p>Configure Google Drive folder routing, Gemini API status, and Coach email delivery.</p>
+        </div>
+      </div>
+
+      {notice && (
+        <div className="callout callout-success" style={{ marginBottom: 16 }}>
+          <CheckCircle2 size={17} />
+          <span>{notice}</span>
+        </div>
+      )}
+
+      <form onSubmit={save}>
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Google Drive Folder Routing</h2>
+              <p className="panel-subtitle">Generated session folders &amp; Google Docs are automatically sorted by session type.</p>
+            </div>
+            <Folder size={18} color="var(--accent)" />
+          </div>
+
+          <div className="form-grid" style={{ marginBottom: 16 }}>
+            <div className="field">
+              <label>Team Name</label>
+              <input className="input" value={teamName} onChange={(e) => setTeamName(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Head Coach Email</label>
+              <input className="input" type="email" value={coachEmail} onChange={(e) => setCoachEmail(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Email Dispatch Provider</label>
+              <select className="select" value={emailProvider} onChange={(e) => setEmailProvider(e.target.value)}>
+                <option value="console">Preview Only (Local)</option>
+                <option value="gmail">Gmail API (Google OAuth)</option>
+                <option value="resend">Resend API</option>
+                <option value="smtp">Custom SMTP</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="form-grid" style={{ marginBottom: 18 }}>
+            <div className="field">
+              <label>Root Drive Folder</label>
+              <input className="input mono" value={driveRoot} onChange={(e) => setDriveRoot(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Game Reports Subfolder</label>
+              <input className="input mono" value={driveGame} onChange={(e) => setDriveGame(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Practice Reports Subfolder</label>
+              <input className="input mono" value={drivePractice} onChange={(e) => setDrivePractice(e.target.value)} />
+            </div>
+          </div>
+
+          <div className="callout" style={{ marginBottom: 18 }}>
+            <div className="mono" style={{ fontSize: 12.5, lineHeight: 1.7 }}>
+              <div>Games → <strong>{driveRoot}/{driveGame}/&lt;Date - Game vs Opponent&gt;/</strong></div>
+              <div>Practices → <strong>{driveRoot}/{drivePractice}/&lt;Date - Practice Title&gt;/</strong></div>
+            </div>
+          </div>
+
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            <Save size={15} /> {saving ? 'Saving…' : 'Save Settings'}
+          </button>
+        </section>
+      </form>
+
+      <section className="panel" style={{ marginTop: 18 }}>
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">API &amp; Workspace Connections</h2>
+            <p className="panel-subtitle">Gemini powers Tier-1 video+audio analysis; Google OAuth publishes native Google Docs to Drive.</p>
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <div className="stat-cell" style={{ padding: 16 }}>
+            <div className="stat-cell-label">Gemini API</div>
+            <div style={{ marginTop: 6, fontWeight: 700, fontSize: 15 }}>
+              {settings?.gemini_configured ? 'Connected (Live Video Mode)' : 'Demo Mode (GEMINI_API_KEY unset)'}
+            </div>
+            <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
+              Watchers: {settings?.gemini_flash_model} • Graders: {settings?.gemini_pro_model}
+            </div>
+          </div>
+
+          <div className="stat-cell" style={{ padding: 16 }}>
+            <div className="stat-cell-label">Google Workspace (Drive / Docs / Sheets / Gmail)</div>
+            <div style={{ marginTop: 6, fontWeight: 700, fontSize: 15 }}>
+              {settings?.google_connected ? 'Connected' : 'Not Connected (Local Text Mirrors Active)'}
+            </div>
+            <div style={{ marginTop: 10 }}>
+              <button type="button" className="btn btn-dark btn-sm" onClick={connectGoogle}>
+                <ExternalLink size={14} /> {settings?.google_connected ? 'Reconnect Google' : 'Connect Google Workspace'}
+              </button>
+            </div>
+            {oauthError && <p style={{ color: 'var(--danger-text)', fontSize: 12.5, margin: '8px 0 0' }}>{oauthError}</p>}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
