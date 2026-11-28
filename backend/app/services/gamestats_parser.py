@@ -64,10 +64,35 @@ def _format_split(made: int, attempts: int) -> str:
     return f"{made}/{attempts} ({pct:.1f}%)" if pct is not None else f"{made}/{attempts}"
 
 
+def _normalize_header(name: str) -> str:
+    return "".join(ch for ch in name.lstrip("\ufeff").strip().lower() if ch.isalnum() or ch == "#")
+
+
 def parse_gamestats_csv(csv_text: str) -> ParsedStatsLedger:
-    """Parse a multi-game GameStats CSV string with defensive hygiene and season analytics."""
+    """Parse a multi-game GameStats CSV (or roster CSV) with defensive hygiene and flexible header aliases."""
     cleaned_text = csv_text.lstrip("\ufeff").strip()
-    reader = csv.reader(io.StringIO(cleaned_text))
+    if not cleaned_text:
+        return ParsedStatsLedger(
+            total_rows=0,
+            games=[],
+            season_averages=[],
+            roster_candidates=[],
+            issues=[
+                StatValidationIssue(
+                    row_number=1,
+                    player_name="File",
+                    game_key="N/A",
+                    severity="error",
+                    code="EMPTY_FILE",
+                    message="CSV file is empty.",
+                )
+            ],
+        )
+
+    # Support standard comma CSV and tab-separated exports (e.g. copy-paste from Google Sheets)
+    first_line = cleaned_text.splitlines()[0]
+    delimiter = "\t" if ("\t" in first_line and "," not in first_line) else ","
+    reader = csv.reader(io.StringIO(cleaned_text), delimiter=delimiter)
     rows = [r for r in reader if any(cell.strip() for cell in r)]
     if not rows:
         return ParsedStatsLedger(
@@ -89,7 +114,7 @@ def parse_gamestats_csv(csv_text: str) -> ParsedStatsLedger:
 
     header = [h.lstrip("\ufeff").strip() for h in rows[0]]
     expected_len = len(header)
-    col_idx = {name.lower(): idx for idx, name in enumerate(header)}
+    col_idx = {_normalize_header(name): idx for idx, name in enumerate(header)}
 
     all_issues: list[StatValidationIssue] = []
     parsed_rows: list[PlayerGameStatRow] = []
@@ -126,14 +151,15 @@ def parse_gamestats_csv(csv_text: str) -> ParsedStatsLedger:
             else:
                 working = working + ["0"] * (expected_len - len(working))
 
-        def get(name: str, default: str = "0") -> str:
-            idx = col_idx.get(name.lower())
-            if idx is None or idx >= len(working):
-                return default
-            return working[idx]
+        def get(name: str, default: str = "0", aliases: tuple[str, ...] = ()) -> str:
+            for candidate in (name, *aliases):
+                idx = col_idx.get(_normalize_header(candidate))
+                if idx is not None and idx < len(working):
+                    return working[idx]
+            return default
 
-        p_num = get("PlayerNum", "").lstrip("#")
-        p_name = get("PlayerName", "Unknown")
+        p_num = get("PlayerNum", "", aliases=("Number", "Num", "Jersey", "GameJersey", "Game#", "#")).lstrip("#")
+        p_name = get("PlayerName", "", aliases=("Name", "Player", "FullName")) or "Unknown"
         date_val = get("Date", "")
         opp_val = get("Opponent", "Unknown Opponent")
         game_key = f"{date_val} | {opp_val}"

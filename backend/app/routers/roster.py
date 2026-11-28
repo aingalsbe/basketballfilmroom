@@ -74,7 +74,18 @@ def delete_player(player_id: str, db: Session = Depends(get_db)):
 async def import_roster_from_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """One-click roster seeding from GameStats.csv (preserves existing practice jersey numbers)."""
     raw = await file.read()
-    ledger = parse_gamestats_csv(raw.decode("utf-8-sig", errors="replace"))
+    text = raw.decode("utf-8-sig", errors="replace")
+    ledger = parse_gamestats_csv(text)
+    if not ledger.roster_candidates or all(c["full_name"] == "Unknown" for c in ledger.roster_candidates):
+        first_line = text.strip().splitlines()[0] if text.strip() else "(empty file)"
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Could not find PlayerName / PlayerNum columns in '{file.filename}'. "
+                f"Detected header: {first_line[:180]}"
+            ),
+        )
+
     existing = {p.full_name.lower(): p for p in db.query(Player).all()}
 
     created = 0
@@ -82,7 +93,7 @@ async def import_roster_from_csv(file: UploadFile = File(...), db: Session = Dep
     for cand in ledger.roster_candidates:
         name = cand["full_name"].strip()
         g_num = cand["game_jersey"].lstrip("#").strip()
-        if not name:
+        if not name or name == "Unknown":
             continue
         if name.lower() in existing:
             p = existing[name.lower()]

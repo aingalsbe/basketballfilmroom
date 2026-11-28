@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CheckCircle2, Plus, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Plus, Trash2, Upload } from 'lucide-react';
 import { api } from '../api/client';
 import type { Player } from '../types';
 
@@ -15,11 +15,14 @@ export function RosterView({ players, onRefresh }: Props) {
   const [position, setPosition] = useState('');
   const [visualNotes, setVisualNotes] = useState('');
   const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [importing, setImporting] = useState(false);
   const [adding, setAdding] = useState(false);
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
     if (!fullName.trim() || !gameJersey.trim()) return;
+    setError('');
     setAdding(true);
     try {
       await api.createPlayer({
@@ -38,20 +41,38 @@ export function RosterView({ players, onRefresh }: Props) {
       setPosition('');
       setVisualNotes('');
       onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add player.');
     } finally {
       setAdding(false);
     }
   }
 
   async function handleImportCsv(file: File) {
-    const res = await api.importRosterCsv(file);
-    setNotice(`Imported ${res.imported} new players and updated ${res.updated} from GameStats.csv. Add practice jersey numbers inline below.`);
-    onRefresh();
+    setError('');
+    setNotice('');
+    setImporting(true);
+    try {
+      const res = await api.importRosterCsv(file);
+      setNotice(
+        `Imported ${res.imported} new players and updated ${res.updated} (${res.total_candidates} found in ${file.name}). Add practice jersey numbers inline below.`,
+      );
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to import roster CSV.');
+    } finally {
+      setImporting(false);
+    }
   }
 
   async function inlinePatch(id: string, patch: Partial<Player>) {
-    await api.updatePlayer(id, patch);
-    onRefresh();
+    setError('');
+    try {
+      await api.updatePlayer(id, patch);
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update player.');
+    }
   }
 
   return (
@@ -64,20 +85,29 @@ export function RosterView({ players, onRefresh }: Props) {
             <span className="mono">#45</span> in practice and <span className="mono">#24</span> in games).
           </p>
         </div>
-        <label className="btn btn-dark" style={{ cursor: 'pointer' }}>
-          <Upload size={15} /> Import Roster from GameStats.csv
+        <label className="btn btn-dark" style={{ cursor: 'pointer', opacity: importing ? 0.65 : 1 }}>
+          <Upload size={15} /> {importing ? 'Importing CSV…' : 'Import Roster from GameStats.csv'}
           <input
             id="input-roster-import-csv"
             type="file"
-            accept=".csv,text/csv"
+            accept=".csv,text/csv,.tsv,.txt"
             style={{ display: 'none' }}
+            disabled={importing}
             onChange={(e) => {
               const f = e.target.files?.[0];
+              e.target.value = '';
               if (f) handleImportCsv(f);
             }}
           />
         </label>
       </div>
+
+      {error && (
+        <div className="callout callout-danger" style={{ marginBottom: 16 }}>
+          <AlertTriangle size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+          <span>{error}</span>
+        </div>
+      )}
 
       {notice && (
         <div className="callout callout-success" style={{ marginBottom: 16 }}>
