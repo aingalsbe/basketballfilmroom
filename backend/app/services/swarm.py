@@ -192,12 +192,18 @@ class BasketballFilmSwarm:
 
         # Stage 0 — Deterministic Media & Context Prep
         report("slicing", 12, "Preparing video windows and resolving active roster jersey map...")
+
+        def _on_slice_progress(done: int, total: int, msg: str) -> None:
+            pct = 12 + int((done / max(1, total)) * 17)  # 12% -> 29%
+            report("slicing", pct, msg)
+
         windows = await asyncio.to_thread(
             self.perception.prepare_windows,
             video_path if use_live else None,
             segments,
             session_type,
             work_dir,
+            _on_slice_progress,
         )
 
         if not use_live:
@@ -216,14 +222,17 @@ class BasketballFilmSwarm:
         leads = (official_stats or {}).get("investigation_leads", [])
 
         # Stage 1 — Parallel Video Watchers (Gemini 2.5 Flash)
+        total_windows = len(windows)
+        watched_done = 0
         report(
             "watching",
             30,
-            f"Stage 1: Running {len(windows)} parallel {settings.gemini_flash_model} video+audio watchers...",
+            f"Stage 1: Running {total_windows} {settings.gemini_flash_model} video+audio watchers...",
         )
         sem = asyncio.Semaphore(settings.max_parallel_watchers)
 
         async def _watch_one(win: VideoWindow) -> list[ObservedEventSchema]:
+            nonlocal watched_done
             async with sem:
                 prompt = self._build_watcher_prompt(win, session_type, roster_prompt, leads)
                 out = await self.gemini.analyze_video_window(
@@ -251,17 +260,23 @@ class BasketballFilmSwarm:
                             }
                         )
                     )
+                watched_done += 1
+                pct = 30 + int((watched_done / max(1, total_windows)) * 24)  # 30% -> 54%
+                report(
+                    "watching",
+                    pct,
+                    f"Stage 1: Analyzed {watched_done}/{total_windows} video windows ({win.segment_name})...",
+                )
                 return adjusted
 
         watcher_results = await asyncio.gather(*[_watch_one(w) for w in windows])
         raw_events = [ev for group in watcher_results for ev in group]
 
         # Stage 2 — Film Coordinator (Dedupe & Jersey/Confidence Gate)
-        report("verifying", 55, "Stage 2: Running Film Coordinator (deduplication & jersey confidence gate)...")
+        report("verifying", 56, f"Stage 2: Film Coordinator verifying {len(raw_events)} observed events...")
         verified_events = coordinate_and_verify_events(raw_events, roster)
 
         # Stage 3 — Parallel Specialist Graders (Gemini 2.5 Pro)
-        report("grading", 72, f"Stage 3: Grading {len(segments) or 1} segments & {len(roster)} players with {settings.gemini_pro_model}...")
         scout_sem = asyncio.Semaphore(settings.max_parallel_scouts)
 
         seg_defs = segments or [
@@ -274,12 +289,20 @@ class BasketballFilmSwarm:
                 "prompt": "",
             }
         ]
+        total_graders = len(seg_defs) + len(roster)
+        graders_done = 0
+        report("grading", 60, f"Stage 3: Grading {len(seg_defs)} segments & {len(roster)} players with {settings.gemini_pro_model}...")
 
         async def _grade_segment(seg: dict) -> SegmentGradeOutput:
+            nonlocal graders_done
             async with scout_sem:
                 seg_events = [e.model_dump() for e in verified_events if e.segment_id == str(seg["id"])]
                 prompt = self._build_segment_grader_prompt(seg, seg_events, session_type)
-                return await self.gemini.generate_structured(prompt, SegmentGradeOutput, settings.gemini_pro_model)
+                res = await self.gemini.generate_structured(prompt, SegmentGradeOutput, settings.gemini_pro_model)
+                graders_done += 1
+                pct = 60 + int((graders_done / max(1, total_graders)) * 29)  # 60% -> 89%
+                report("grading", pct, f"Stage 3: Completed {graders_done}/{total_graders} grades ({seg['drill_name']})...")
+                return res
 
         stats_by_num = {
             str(r.get("player_num", "")).lstrip("#"): r
@@ -291,6 +314,7 @@ class BasketballFilmSwarm:
         }
 
         async def _grade_player(player: RosterEntry) -> PlayerReportCardOutput:
+            nonlocal graders_done
             async with scout_sem:
                 p_events = [
                     e.model_dump()
@@ -307,7 +331,11 @@ class BasketballFilmSwarm:
                     box_score=p_box,
                     season_avg=p_season,
                 )
-                return await self.gemini.generate_structured(prompt, PlayerReportCardOutput, settings.gemini_pro_model)
+                res = await self.gemini.generate_structured(prompt, PlayerReportCardOutput, settings.gemini_pro_model)
+                graders_done += 1
+                pct = 60 + int((graders_done / max(1, total_graders)) * 29)
+                report("grading", pct, f"Stage 3: Completed {graders_done}/{total_graders} grades (#{player.jersey} {player.full_name})...")
+                return res
 
         segment_grades, player_reports = await asyncio.gather(
             asyncio.gather(*[_grade_segment(s) for s in seg_defs]),
@@ -315,7 +343,7 @@ class BasketballFilmSwarm:
         )
 
         # Stage 4 — Head Coach Synthesizer (Calibration & Team Summary)
-        report("synthesizing", 90, "Stage 4: Head Coach Synthesizer calibrating grades & building Team Summary...")
+        report("synthesizing", 91, "Stage 4: Head Coach Synthesizer calibrating grades & building Team Summary...")
         hc_prompt = self._build_head_coach_prompt(
             session_type=session_type,
             title=title,
