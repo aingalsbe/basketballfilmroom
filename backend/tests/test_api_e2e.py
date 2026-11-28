@@ -94,3 +94,66 @@ def test_full_coach_workflow_e2e():
         client.delete(f"/api/sessions/{prac_id}")
         custom_drill = next(d for d in drills_after if d["name"] == "Baseline Help & Recover")
         client.delete(f"/api/drills/{custom_drill['id']}")
+
+
+def test_chunked_binary_video_upload_and_delete(tmp_path: Path):
+    import subprocess
+
+    sample_mp4 = tmp_path / "chunk_test.mp4"
+    res = subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(sample_mp4),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    raw_bytes = sample_mp4.read_bytes()
+    mid = len(raw_bytes) // 2
+
+    init_db()
+    with TestClient(app) as client:
+        s_resp = client.post(
+            "/api/sessions",
+            json={
+                "session_type": "practice",
+                "title": "Chunk Upload Smoke Test",
+                "session_date": "2026-02-20",
+                "opponent": "",
+                "coach_email": "coach@example.com",
+                "segments": [],
+                "official_stats": None,
+            },
+        )
+        assert s_resp.status_code == 201
+        sid = s_resp.json()["id"]
+
+        # Upload in two raw binary chunks + idempotent retry of chunk 1
+        r0 = client.post(
+            f"/api/sessions/{sid}/upload-chunk?filename=Nov_20_2026.mp4&chunk_index=0&offset=0",
+            content=raw_bytes[:mid],
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert r0.status_code == 200
+        for _ in range(2):
+            r1 = client.post(
+                f"/api/sessions/{sid}/upload-chunk?filename=Nov_20_2026.mp4&chunk_index=1&offset={mid}",
+                content=raw_bytes[mid:],
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert r1.status_code == 200
+
+        done = client.post(f"/api/sessions/{sid}/upload-complete?filename=Nov_20_2026.mp4")
+        assert done.status_code == 200
+        assert done.json()["video_filename"] == "Nov_20_2026.mp4"
+        assert done.json()["duration_sec"] >= 1.5
+
+        # Delete source MP4 and verify metadata cleared
+        del_v = client.delete(f"/api/sessions/{sid}/video")
+        assert del_v.status_code == 200
+        assert del_v.json()["video_filename"] == ""
+
+        client.delete(f"/api/sessions/{sid}")

@@ -151,55 +151,70 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  uploadSessionVideo: (
+  uploadSessionVideo: async (
     sessionId: string,
     file: File,
     onProgress?: (pct: number, loadedBytes: number, totalBytes: number) => void,
-  ) =>
-    new Promise<SessionDetail>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      const url = `/api/sessions/${sessionId}/upload-video`;
-      xhr.open('POST', url);
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && onProgress) {
-          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-          onProgress(pct, ev.loaded, ev.total);
-        }
-      };
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            resolve(JSON.parse(xhr.responseText));
-          } catch {
-            reject(new Error(`Invalid JSON response from POST ${url}`));
-          }
-        } else {
-          let detail = `Video upload failed (HTTP ${xhr.status})`;
-          try {
-            const parsed = JSON.parse(xhr.responseText);
-            if (parsed.detail) detail = parsed.detail;
-          } catch {
-            if (xhr.status === 413) {
-              detail = 'Video file exceeded proxy upload size limit (HTTP 413).';
+  ): Promise<SessionDetail> => {
+    const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB raw binary chunks — zero /tmp spooling, immune to proxy limits
+    const totalSize = file.size;
+    const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+    const encodedName = encodeURIComponent(file.name || 'hudl_film.mp4');
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const start = chunkIndex * CHUNK_SIZE;
+      const end = Math.min(totalSize, start + CHUNK_SIZE);
+      const blob = file.slice(start, end);
+      const url = `/api/sessions/${sessionId}/upload-chunk?filename=${encodedName}&chunk_index=${chunkIndex}&offset=${start}`;
+
+      let lastErr: Error | null = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: blob,
+          });
+          if (!res.ok) {
+            let msg = `Chunk ${chunkIndex + 1}/${totalChunks} failed (HTTP ${res.status})`;
+            try {
+              const j = await res.json();
+              if (j.detail) msg = j.detail;
+            } catch {
+              // keep status message
             }
+            throw new Error(msg);
           }
-          reject(new Error(detail));
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+          if (attempt < 3) {
+            await new Promise((r) => setTimeout(r, 800 * attempt));
+          }
         }
-      };
-      xhr.onerror = () => {
-        reject(
-          new Error(
-            `Network connection dropped while uploading "${file.name}" to POST ${url}. Check backend container logs ("docker compose logs backend") and available disk space.`,
-          ),
+      }
+      if (lastErr) {
+        throw new Error(
+          `Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks} for "${file.name}": ${lastErr.message}`,
         );
-      };
-      xhr.ontimeout = () => {
-        reject(new Error(`Upload timed out for "${file.name}".`));
-      };
-      const fd = new FormData();
-      fd.append('file', file);
-      xhr.send(fd);
-    }),
+      }
+
+      if (onProgress) {
+        const pct = Math.min(99, Math.round((end / Math.max(1, totalSize)) * 100));
+        onProgress(pct, end, totalSize);
+      }
+    }
+
+    const finalized = await request<SessionDetail>(
+      `/api/sessions/${sessionId}/upload-complete?filename=${encodedName}`,
+      { method: 'POST' },
+    );
+    if (onProgress) onProgress(100, totalSize, totalSize);
+    return finalized;
+  },
+  deleteSessionVideo: (sessionId: string) =>
+    request<SessionDetail>(`/api/sessions/${sessionId}/video`, { method: 'DELETE' }),
   runSessionSwarm: (sessionId: string) =>
     request<SessionDetail>(`/api/sessions/${sessionId}/run`, { method: 'POST' }),
   updateCoachNotes: (sessionId: string, reportId: string, coach_notes: string, overall_grade?: string) =>

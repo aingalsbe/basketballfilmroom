@@ -125,6 +125,12 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
     await load();
   }
 
+  async function handleDeleteVideo() {
+    if (!session) return;
+    const updated = await api.deleteSessionVideo(session.id);
+    setSession(updated);
+  }
+
   if (!session) {
     return <div className="panel">{error || 'Loading film session…'}</div>;
   }
@@ -163,6 +169,11 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
             <span className={`grade-badge lg ${gradeClass(summary.overall_team_grade)}`}>
               {summary.overall_team_grade}
             </span>
+          )}
+          {session.video_filename && !isRunning && (
+            <button type="button" className="btn btn-danger-ghost btn-sm" onClick={handleDeleteVideo}>
+              Delete MP4 (Free Disk)
+            </button>
           )}
           <button type="button" className="btn btn-secondary" onClick={handleRerun} disabled={isRunning}>
             <RefreshCw size={15} /> Re-Run Swarm

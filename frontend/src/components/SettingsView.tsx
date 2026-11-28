@@ -15,6 +15,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
   const [driveGame, setDriveGame] = useState('Game Film Reports');
   const [drivePractice, setDrivePractice] = useState('Practice Film Reports');
   const [emailProvider, setEmailProvider] = useState('console');
+  const [autoDeleteVideo, setAutoDeleteVideo] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [oauthError, setOauthError] = useState('');
@@ -27,6 +28,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
     setDriveGame(settings.drive_game_folder);
     setDrivePractice(settings.drive_practice_folder);
     setEmailProvider(settings.email_provider);
+    setAutoDeleteVideo(Boolean(settings.auto_delete_video));
   }, [settings]);
 
   async function save(e: React.FormEvent) {
@@ -41,6 +43,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
         drive_game_folder: driveGame,
         drive_practice_folder: drivePractice,
         email_provider: emailProvider,
+        auto_delete_video: autoDeleteVideo,
       });
       setNotice('Settings saved.');
       onRefresh();
@@ -64,7 +67,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
       <div className="page-header">
         <div>
           <h1>Team &amp; Google Drive Settings</h1>
-          <p>Configure Google Drive folder routing, Gemini API status, and Coach email delivery.</p>
+          <p>Configure Google Drive folder routing, disk cleanup, Gemini API status, and Coach email delivery.</p>
         </div>
       </div>
 
@@ -79,7 +82,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2 className="panel-title">Google Drive Folder Routing</h2>
+              <h2 className="panel-title">Google Drive Folder Routing &amp; Storage</h2>
               <p className="panel-subtitle">Generated session folders &amp; Google Docs are automatically sorted by session type.</p>
             </div>
             <Folder size={18} color="var(--accent)" />
@@ -120,12 +123,28 @@ export function SettingsView({ settings, onRefresh }: Props) {
             </div>
           </div>
 
-          <div className="callout" style={{ marginBottom: 18 }}>
+          <div className="callout" style={{ marginBottom: 16 }}>
             <div className="mono" style={{ fontSize: 12.5, lineHeight: 1.7 }}>
               <div>Games → <strong>{driveRoot}/{driveGame}/&lt;Date - Game vs Opponent&gt;/</strong></div>
               <div>Practices → <strong>{driveRoot}/{drivePractice}/&lt;Date - Practice Title&gt;/</strong></div>
             </div>
           </div>
+
+          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginBottom: 18, cursor: 'pointer', fontSize: 13.5 }}>
+            <input
+              id="toggle-auto-delete-video"
+              type="checkbox"
+              checked={autoDeleteVideo}
+              onChange={(e) => setAutoDeleteVideo(e.target.checked)}
+              style={{ marginTop: 3 }}
+            />
+            <span>
+              <strong>Auto-delete source Hudl MP4 after analysis succeeds</strong>
+              <span style={{ display: 'block', fontSize: 12.5, color: 'var(--text-muted)' }}>
+                Recommended for DigitalOcean droplets to keep disk usage tiny (temporary FFmpeg chunks and Gemini cloud uploads are always deleted automatically).
+              </span>
+            </span>
+          </label>
 
           <button type="submit" className="btn btn-primary" disabled={saving}>
             <Save size={15} /> {saving ? 'Saving…' : 'Save Settings'}

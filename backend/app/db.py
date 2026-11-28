@@ -109,6 +109,7 @@ def init_db() -> None:
             "drive_game_folder": settings.google_drive_game_reports_folder,
             "drive_practice_folder": settings.google_drive_practice_reports_folder,
             "email_provider": settings.email_provider,
+            "auto_delete_video": "false",
         }
         for key, value in defaults.items():
             if not db.get(AppSetting, key):

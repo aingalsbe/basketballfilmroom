@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import shutil
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -150,12 +151,87 @@ def create_session(payload: SessionCreate, db: Session = Depends(get_db)):
     return session
 
 
+def _finalize_uploaded_video(session: FilmSession, dest_path: Path, safe_name: str, db: Session) -> FilmSession:
+    meta = probe_video_metadata(dest_path)
+    session.video_filename = safe_name
+    session.video_path = str(dest_path)
+    session.duration_sec = meta.get("duration_sec", 0.0)
+    if session.duration_sec > 0 and session.session_type == "game":
+        est = estimate_tier1_cost("game", session.duration_sec / 60.0)
+        session.estimated_cost_usd = est["estimated_total_usd"]
+    session.status_message = f"Uploaded {safe_name} ({round(session.duration_sec / 60.0, 1)} min)."
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+@router.post("/{session_id}/upload-chunk")
+async def upload_video_chunk(
+    session_id: str,
+    request: Request,
+    filename: str = Query(..., min_length=1),
+    chunk_index: int = Query(..., ge=0),
+    offset: int = Query(..., ge=0),
+    db: Session = Depends(get_db),
+):
+    """Accept raw binary video chunks (e.g. 16 MB) directly into /app/data with zero /tmp spooling.
+
+    Writing at explicit byte offset makes automatic chunk retries 100% idempotent.
+    """
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    dest_dir = settings.storage_path / "sessions" / session_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename).name or "hudl_film.mp4"
+    dest_path = dest_dir / safe_name
+
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty upload chunk.")
+
+    def _write_at_offset() -> int:
+        mode = "wb" if chunk_index == 0 and offset == 0 else ("r+b" if dest_path.exists() else "wb")
+        with dest_path.open(mode) as fh:
+            fh.seek(offset)
+            fh.write(body)
+        return len(body)
+
+    try:
+        written = await asyncio.to_thread(_write_at_offset)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Disk write error on chunk {chunk_index}: {exc}") from exc
+
+    return {"chunk_index": chunk_index, "bytes_written": written}
+
+
+@router.post("/{session_id}/upload-complete", response_model=SessionDetailOut)
+async def complete_video_upload(
+    session_id: str,
+    filename: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+):
+    """Finalize a chunked video upload by probing duration/audio metadata via ffprobe."""
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    safe_name = Path(filename).name or "hudl_film.mp4"
+    dest_path = settings.storage_path / "sessions" / session_id / safe_name
+    if not dest_path.exists():
+        raise HTTPException(status_code=404, detail=f"Uploaded video file '{safe_name}' not found on disk.")
+
+    return await asyncio.to_thread(_finalize_uploaded_video, session, dest_path, safe_name, db)
+
+
 @router.post("/{session_id}/upload-video", response_model=SessionDetailOut)
 async def upload_session_video(
     session_id: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
+    """Legacy single-request multipart upload endpoint (kept for small clips & curl compatibility)."""
     session = db.get(FilmSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -165,7 +241,7 @@ async def upload_session_video(
     safe_name = Path(file.filename or "hudl_film.mp4").name
     dest_path = dest_dir / safe_name
 
-    chunk_size = 4 * 1024 * 1024  # 4 MB chunks to keep memory flat on multi-GB Hudl MP4s
+    chunk_size = 4 * 1024 * 1024
     try:
         with dest_path.open("wb") as out:
             while True:
@@ -178,14 +254,26 @@ async def upload_session_video(
     finally:
         await file.close()
 
-    meta = await asyncio.to_thread(probe_video_metadata, dest_path)
-    session.video_filename = safe_name
-    session.video_path = str(dest_path)
-    session.duration_sec = meta.get("duration_sec", 0.0)
-    if session.duration_sec > 0 and session.session_type == "game":
-        est = estimate_tier1_cost("game", session.duration_sec / 60.0)
-        session.estimated_cost_usd = est["estimated_total_usd"]
-    session.status_message = f"Uploaded {safe_name} ({round(session.duration_sec / 60.0, 1)} min)."
+    return await asyncio.to_thread(_finalize_uploaded_video, session, dest_path, safe_name, db)
+
+
+@router.delete("/{session_id}/video", response_model=SessionDetailOut)
+def delete_session_video(session_id: str, db: Session = Depends(get_db)):
+    """Delete the stored source MP4 to free disk space while preserving all grades, notes, and Google Docs."""
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.video_path:
+        p = Path(session.video_path)
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    work_dir = settings.storage_path / "sessions" / session_id / "work"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    session.video_path = ""
+    session.video_filename = ""
     db.commit()
     db.refresh(session)
     return session
@@ -291,6 +379,20 @@ async def _execute_swarm_job(session_id: str) -> None:
                 else "Swarm analysis complete (Demo Mode — add GEMINI_API_KEY + MP4 for live video grading)."
             )
             session.error_message = ""
+
+            # Optional disk-saver: auto-delete source MP4 after successful analysis if enabled in Settings
+            app_cfg = _load_app_settings(db)
+            if app_cfg.get("auto_delete_video", "false").lower() == "true" and session.video_path:
+                src = Path(session.video_path)
+                if src.exists():
+                    try:
+                        src.unlink()
+                        session.video_path = ""
+                        session.video_filename = ""
+                        session.status_message += " Source MP4 auto-deleted to save disk space."
+                    except OSError:
+                        pass
+
             db.commit()
         except Exception as exc:
             import logging
@@ -300,6 +402,9 @@ async def _execute_swarm_job(session_id: str) -> None:
             session.error_message = f"{type(exc).__name__}: {exc}"
             session.status_message = "Swarm pipeline failed."
             db.commit()
+        finally:
+            # Always clean up temporary FFmpeg sliced chunks to keep disk usage lean
+            shutil.rmtree(settings.storage_path / "sessions" / session_id / "work", ignore_errors=True)
 
 
 def _run_swarm_sync_wrapper(session_id: str) -> None:
@@ -444,3 +549,5 @@ def delete_session(session_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Session not found.")
     db.delete(session)
     db.commit()
+    shutil.rmtree(settings.storage_path / "sessions" / session_id, ignore_errors=True)
+    shutil.rmtree(settings.storage_path / "exports" / session_id, ignore_errors=True)

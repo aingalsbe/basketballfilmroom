@@ -25,6 +25,7 @@ class SettingsUpdate(BaseModel):
     drive_game_folder: str | None = None
     drive_practice_folder: str | None = None
     email_provider: str | None = None
+    auto_delete_video: bool | None = None
 
 
 def _get_all_settings(db: Session) -> dict[str, str]:
@@ -36,6 +37,7 @@ def _get_all_settings(db: Session) -> dict[str, str]:
     data.setdefault("drive_game_folder", settings.google_drive_game_reports_folder)
     data.setdefault("drive_practice_folder", settings.google_drive_practice_reports_folder)
     data.setdefault("email_provider", settings.email_provider)
+    data.setdefault("auto_delete_video", "false")
     return data
 
 
@@ -45,6 +47,7 @@ def get_settings(db: Session = Depends(get_db)):
     pub = GoogleWorkspacePublisher()
     return {
         **data,
+        "auto_delete_video": data.get("auto_delete_video", "false").lower() == "true",
         "gemini_configured": settings.has_gemini_key,
         "gemini_flash_model": settings.gemini_flash_model,
         "gemini_pro_model": settings.gemini_pro_model,
@@ -59,11 +62,12 @@ def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
     for k, v in updates.items():
         if v is None:
             continue
+        str_val = ("true" if v else "false") if isinstance(v, bool) else str(v).strip()
         row = db.get(AppSetting, k)
         if row:
-            row.value = v.strip()
+            row.value = str_val
         else:
-            db.add(AppSetting(key=k, value=v.strip()))
+            db.add(AppSetting(key=k, value=str_val))
     db.commit()
     return get_settings(db)
 
