@@ -29,7 +29,7 @@ class SettingsUpdate(BaseModel):
 
 def _get_all_settings(db: Session) -> dict[str, str]:
     rows = db.query(AppSetting).all()
-    data = {r.key: r.value for r in rows}
+    data = {r.key: r.value for r in rows if not r.key.startswith("oauth_pkce:")}
     data.setdefault("team_name", "Varsity Basketball")
     data.setdefault("coach_email", settings.coach_default_email)
     data.setdefault("drive_root_folder", settings.google_drive_root_folder)
@@ -77,8 +77,20 @@ def estimate_cost(payload: CostEstimateRequest):
     )
 
 
+def _google_client_config() -> dict:
+    return {
+        "web": {
+            "client_id": settings.google_client_id,
+            "client_secret": settings.google_client_secret,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "redirect_uris": [settings.google_redirect_uri],
+        }
+    }
+
+
 @router.get("/google/auth-url")
-def get_google_auth_url():
+def get_google_auth_url(db: Session = Depends(get_db)):
     if not settings.google_client_id or not settings.google_client_secret:
         raise HTTPException(
             status_code=400,
@@ -86,37 +98,72 @@ def get_google_auth_url():
         )
     from google_auth_oauthlib.flow import Flow
 
-    client_config = {
-        "web": {
-            "client_id": settings.google_client_id,
-            "client_secret": settings.google_client_secret,
-            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-            "token_uri": "https://oauth2.googleapis.com/token",
-            "redirect_uris": [settings.google_redirect_uri],
-        }
-    }
-    flow = Flow.from_client_config(client_config, scopes=GOOGLE_SCOPES, redirect_uri=settings.google_redirect_uri)
-    auth_url, _ = flow.authorization_url(access_type="offline", include_granted_scopes="true", prompt="consent")
+    flow = Flow.from_client_config(
+        _google_client_config(),
+        scopes=GOOGLE_SCOPES,
+        redirect_uri=settings.google_redirect_uri,
+        autogenerate_code_verifier=True,
+    )
+    auth_url, state = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent",
+    )
+
+    # Persist PKCE code_verifier keyed by OAuth state so /google/callback can exchange the code cleanly
+    state_key = f"oauth_pkce:{state}"
+    existing = db.get(AppSetting, state_key)
+    verifier = flow.code_verifier or ""
+    if existing:
+        existing.value = verifier
+    else:
+        db.add(AppSetting(key=state_key, value=verifier))
+    db.commit()
+
     return {"auth_url": auth_url}
 
 
 @router.get("/google/callback")
-def google_oauth_callback(code: str = Query(...)):
+def google_oauth_callback(
+    code: str = Query(...),
+    state: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    import logging
+    import os
     from google_auth_oauthlib.flow import Flow
 
-    client_config = {
-        "web": {
-            "client_id": settings.google_client_id,
-            "client_secret": settings.google_client_secret,
-            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-            "token_uri": "https://oauth2.googleapis.com/token",
-            "redirect_uris": [settings.google_redirect_uri],
-        }
-    }
-    flow = Flow.from_client_config(client_config, scopes=GOOGLE_SCOPES, redirect_uri=settings.google_redirect_uri)
-    flow.fetch_token(code=code)
-    token_path = Path(settings.google_token_file)
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(flow.credentials.to_json(), encoding="utf-8")
+    # Google frequently returns granted scopes in a different order than requested
+    os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+    if settings.google_redirect_uri.startswith("http://localhost") or settings.google_redirect_uri.startswith("http://127.0.0.1"):
+        os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
+
+    state_key = f"oauth_pkce:{state}" if state else ""
+    verifier_row = db.get(AppSetting, state_key) if state_key else None
+    code_verifier = verifier_row.value if verifier_row else None
+
+    try:
+        flow = Flow.from_client_config(
+            _google_client_config(),
+            scopes=GOOGLE_SCOPES,
+            redirect_uri=settings.google_redirect_uri,
+            code_verifier=code_verifier,
+            autogenerate_code_verifier=False,
+        )
+        flow.fetch_token(code=code)
+        token_path = Path(settings.google_token_file)
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(flow.credentials.to_json(), encoding="utf-8")
+
+        if verifier_row:
+            db.delete(verifier_row)
+            db.commit()
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Google OAuth token exchange failed")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Google OAuth callback failed ({type(exc).__name__}: {exc}). Please retry Connect Google Workspace from Settings.",
+        ) from exc
+
     target = settings.frontend_url.rstrip("/")
     return RedirectResponse(url=f"{target}/?google=connected")
