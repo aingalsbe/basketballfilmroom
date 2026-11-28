@@ -102,7 +102,6 @@ class GeminiClient:
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=response_schema,
-                        temperature=0.2,
                     ),
                 )
 
@@ -135,7 +134,6 @@ class GeminiClient:
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=response_schema,
-                    temperature=0.25,
                 ),
             )
 
