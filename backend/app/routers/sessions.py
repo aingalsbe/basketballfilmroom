@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
@@ -166,10 +165,20 @@ async def upload_session_video(
     safe_name = Path(file.filename or "hudl_film.mp4").name
     dest_path = dest_dir / safe_name
 
-    with dest_path.open("wb") as out:
-        shutil.copyfileobj(file.file, out)
+    chunk_size = 4 * 1024 * 1024  # 4 MB chunks to keep memory flat on multi-GB Hudl MP4s
+    try:
+        with dest_path.open("wb") as out:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                out.write(chunk)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed saving uploaded video to disk: {exc}") from exc
+    finally:
+        await file.close()
 
-    meta = probe_video_metadata(dest_path)
+    meta = await asyncio.to_thread(probe_video_metadata, dest_path)
     session.video_filename = safe_name
     session.video_path = str(dest_path)
     session.duration_sec = meta.get("duration_sec", 0.0)

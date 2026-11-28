@@ -13,14 +13,28 @@ import type {
 } from '../types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, init);
+  const method = init?.method || 'GET';
+  let res: Response;
+  try {
+    res = await fetch(path, init);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Network error on ${method} ${path} (${raw}). Make sure the backend API server is running and reachable (check "docker compose ps" / "docker compose logs backend").`,
+    );
+  }
   if (!res.ok) {
-    let detail = `Request failed (${res.status})`;
+    let detail = `${method} ${path} failed (HTTP ${res.status})`;
     try {
       const err = await res.json();
       detail = err.detail || detail;
     } catch {
-      // ignore non-json error body
+      try {
+        const text = await res.text();
+        if (text && text.length < 300) detail = `${detail}: ${text}`;
+      } catch {
+        // ignore unreadable error body
+      }
     }
     throw new Error(detail);
   }
@@ -137,14 +151,55 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  uploadSessionVideo: (sessionId: string, file: File) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    return request<SessionDetail>(`/api/sessions/${sessionId}/upload-video`, {
-      method: 'POST',
-      body: fd,
-    });
-  },
+  uploadSessionVideo: (
+    sessionId: string,
+    file: File,
+    onProgress?: (pct: number, loadedBytes: number, totalBytes: number) => void,
+  ) =>
+    new Promise<SessionDetail>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const url = `/api/sessions/${sessionId}/upload-video`;
+      xhr.open('POST', url);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          onProgress(pct, ev.loaded, ev.total);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(JSON.parse(xhr.responseText));
+          } catch {
+            reject(new Error(`Invalid JSON response from POST ${url}`));
+          }
+        } else {
+          let detail = `Video upload failed (HTTP ${xhr.status})`;
+          try {
+            const parsed = JSON.parse(xhr.responseText);
+            if (parsed.detail) detail = parsed.detail;
+          } catch {
+            if (xhr.status === 413) {
+              detail = 'Video file exceeded proxy upload size limit (HTTP 413).';
+            }
+          }
+          reject(new Error(detail));
+        }
+      };
+      xhr.onerror = () => {
+        reject(
+          new Error(
+            `Network connection dropped while uploading "${file.name}" to POST ${url}. Check backend container logs ("docker compose logs backend") and available disk space.`,
+          ),
+        );
+      };
+      xhr.ontimeout = () => {
+        reject(new Error(`Upload timed out for "${file.name}".`));
+      };
+      const fd = new FormData();
+      fd.append('file', file);
+      xhr.send(fd);
+    }),
   runSessionSwarm: (sessionId: string) =>
     request<SessionDetail>(`/api/sessions/${sessionId}/run`, { method: 'POST' }),
   updateCoachNotes: (sessionId: string, reportId: string, coach_notes: string, overall_grade?: string) =>

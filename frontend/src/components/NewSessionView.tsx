@@ -93,6 +93,8 @@ export function NewSessionView({
 
   const [costEst, setCostEst] = useState<CostEstimate | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [launchStatus, setLaunchStatus] = useState('');
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -228,6 +230,8 @@ export function NewSessionView({
     }
 
     setSubmitting(true);
+    setUploadPct(null);
+    setLaunchStatus('Creating session…');
     try {
       const officialPayload =
         sessionType === 'game' && selectedGame
@@ -261,9 +265,19 @@ export function NewSessionView({
       });
 
       if (videoFile) {
-        await api.uploadSessionVideo(created.id, videoFile);
+        const totalMb = (videoFile.size / (1024 * 1024)).toFixed(0);
+        setUploadPct(0);
+        setLaunchStatus(`Uploading ${videoFile.name} (0 / ${totalMb} MB)…`);
+        await api.uploadSessionVideo(created.id, videoFile, (pct, loaded, total) => {
+          setUploadPct(pct);
+          const loadedMb = (loaded / (1024 * 1024)).toFixed(0);
+          const totMb = (total / (1024 * 1024)).toFixed(0);
+          setLaunchStatus(`Uploading Hudl MP4… ${pct}% (${loadedMb} / ${totMb} MB)`);
+        });
       }
 
+      setUploadPct(null);
+      setLaunchStatus('Starting Film Room Swarm…');
       await api.runSessionSwarm(created.id);
       onDrillsUpdated();
       onSessionLaunched(created.id);
@@ -271,6 +285,8 @@ export function NewSessionView({
       setError(e instanceof Error ? e.message : 'Could not launch analysis');
     } finally {
       setSubmitting(false);
+      setLaunchStatus('');
+      setUploadPct(null);
     }
   }
 
@@ -717,9 +733,17 @@ export function NewSessionView({
           disabled={submitting}
           onClick={handleLaunch}
         >
-          <Sparkles size={16} /> {submitting ? 'Launching Swarm…' : 'Launch Film Room Swarm'}
+          <Sparkles size={16} /> {submitting ? launchStatus || 'Launching Swarm…' : 'Launch Film Room Swarm'}
         </button>
       </div>
+
+      {uploadPct !== null && (
+        <div style={{ marginTop: 10 }}>
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${uploadPct}%` }} />
+          </div>
+        </div>
+      )}
     </div>
   );
 }
