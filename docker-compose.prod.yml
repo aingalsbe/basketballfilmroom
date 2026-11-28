@@ -1,0 +1,19 @@
+# Production Docker Compose override for DigitalOcean droplet (hipfog-network)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+
+services:
+  frontend:
+    container_name: courtiq
+    ports: !reset []
+    expose:
+      - "3003"
+    networks:
+      default: {}
+      hipfog-network:
+        aliases:
+          - courtiq
+
+networks:
+  hipfog-network:
+    external: true
