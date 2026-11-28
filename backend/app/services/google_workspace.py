@@ -53,6 +53,18 @@ def resolve_drive_destination(
     return [root, sub]
 
 
+def _normalize_metrics(raw: Any) -> list[tuple[str, str]]:
+    if isinstance(raw, dict):
+        return [(str(k), str(v)) for k, v in raw.items()]
+    if isinstance(raw, list):
+        out: list[tuple[str, str]] = []
+        for item in raw:
+            if isinstance(item, dict) and "label" in item:
+                out.append((str(item["label"]), str(item.get("value", ""))))
+        return out
+    return []
+
+
 def build_player_report_doc_requests(
     team_name: str,
     session_title: str,
@@ -87,11 +99,11 @@ def build_player_report_doc_requests(
             lines.append((f"• {cg.get('category', 'Category')}: {cg.get('grade', 'N/A')} — {cg.get('rationale', '')}\n", "NORMAL_TEXT"))
         lines.append(("\n", "NORMAL_TEXT"))
 
-    stat_summary = report.get("stat_summary") or {}
-    if stat_summary:
+    stat_pairs_list = _normalize_metrics(report.get("stat_summary"))
+    if stat_pairs_list:
         header = "OFFICIAL GAME STATS\n" if session_type == "game" else "PRACTICE PARTICIPATION & REP SUMMARY\n"
         lines.append((header, "HEADING_2"))
-        stat_pairs = [f"{k}: {v}" for k, v in stat_summary.items()]
+        stat_pairs = [f"{k}: {v}" for k, v in stat_pairs_list]
         lines.append(("  |  ".join(stat_pairs) + "\n\n", "NORMAL_TEXT"))
 
     strengths = report.get("strengths") or []
@@ -139,10 +151,10 @@ def build_team_summary_doc_requests(
         (f"{exec_sum}\n\n", "NORMAL_TEXT"),
     ]
 
-    stats = summary.get("team_stats_breakdown") or {}
+    stats = _normalize_metrics(summary.get("team_stats_breakdown"))
     if stats:
         lines.append(("TEAM STATISTICAL BREAKDOWN\n", "HEADING_2"))
-        for k, v in stats.items():
+        for k, v in stats:
             lines.append((f"• {k}: {v}\n", "NORMAL_TEXT"))
         lines.append(("\n", "NORMAL_TEXT"))
 
@@ -150,7 +162,8 @@ def build_team_summary_doc_requests(
     if segments:
         lines.append(("SEGMENT / DRILL BREAKDOWN\n", "HEADING_2"))
         for seg in segments:
-            rate = f" | Est. Success: {seg['success_rate_pct']}%" if seg.get("success_rate_pct") is not None else ""
+            sr = seg.get("success_rate_pct")
+            rate = f" | Est. Success: {sr}%" if isinstance(sr, int) and sr >= 0 else ""
             lines.append(
                 (f"{seg.get('drill_name', 'Segment')} ({seg.get('time_range', '')}) — Grade: {seg.get('team_grade', 'N/A')}{rate}\n", "HEADING_3")
             )

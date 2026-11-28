@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   ExternalLink,
@@ -10,7 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api } from '../api/client';
-import { gradeClass } from '../types';
+import { gradeClass, toMetricPairs } from '../types';
 import type { AppSettings, ReportCard, SessionDetail } from '../types';
 
 const LETTER_GRADES = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-', 'D+', 'D', 'D-', 'F', 'N/A'];
@@ -178,9 +179,15 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
         </div>
       </div>
 
-      {error && (
+      {(error || session.status === 'failed' || session.error_message) && (
         <div className="callout callout-danger" style={{ marginBottom: 16 }}>
-          <span>{error}</span>
+          <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div>
+            <strong>{session.status === 'failed' ? 'Swarm Analysis Failed' : 'Error'}</strong>
+            <div style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 12.5, wordBreak: 'break-word' }}>
+              {error || session.error_message || session.status_message || 'Unknown pipeline error. Check backend container logs.'}
+            </div>
+          </div>
         </div>
       )}
 
@@ -199,6 +206,38 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
           <p style={{ margin: '10px 0 0', fontSize: 13.5, color: 'var(--text-secondary)' }}>
             {session.status_message}
           </p>
+        </section>
+      )}
+
+      {!isRunning && !summary && (
+        <section className="panel" style={{ marginBottom: 18 }}>
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">
+                Session Status: <span className="mono">{session.status.toUpperCase()}</span>
+              </h2>
+              <p className="panel-subtitle">
+                {session.status_message || 'Click Re-Run Swarm above to generate the Team Summary and Player Report Cards.'}
+              </p>
+            </div>
+            {session.duration_sec > 0 && (
+              <span className="tag mono">{(session.duration_sec / 60).toFixed(1)} min MP4 ready</span>
+            )}
+          </div>
+          {session.segments.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {session.segments.map((seg) => (
+                <div key={seg.id} className="segment-row">
+                  <div>
+                    <strong>{seg.drill_name}</strong>{' '}
+                    <span className="ts-chip">{seg.start_ts}–{seg.end_ts}</span>
+                    <span className="tag">{seg.court_zone.replace('_', ' ')}</span>
+                  </div>
+                  {seg.prompt && <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{seg.prompt}</div>}
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -288,12 +327,12 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
                 </div>
                 <p style={{ margin: '0 0 18px', fontSize: 15 }}>{summary.executive_summary}</p>
 
-                {summary.team_stats_breakdown && Object.keys(summary.team_stats_breakdown).length > 0 && (
+                {toMetricPairs(summary.team_stats_breakdown).length > 0 && (
                   <div className="stat-strip">
-                    {Object.entries(summary.team_stats_breakdown).map(([k, v]) => (
-                      <div className="stat-cell" key={k}>
-                        <div className="stat-cell-label">{k}</div>
-                        <div className="stat-cell-value">{String(v)}</div>
+                    {toMetricPairs(summary.team_stats_breakdown).map((item) => (
+                      <div className="stat-cell" key={item.label}>
+                        <div className="stat-cell-label">{item.label}</div>
+                        <div className="stat-cell-value">{item.value}</div>
                       </div>
                     ))}
                   </div>
@@ -312,7 +351,7 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
                           <div>
                             <strong style={{ fontSize: 15 }}>{seg.drill_name}</strong>{' '}
                             <span className="ts-chip">{seg.time_range}</span>
-                            {seg.success_rate_pct !== null && (
+                            {typeof seg.success_rate_pct === 'number' && seg.success_rate_pct >= 0 && (
                               <span className="tag">Est. Success: {seg.success_rate_pct}%</span>
                             )}
                           </div>
@@ -488,16 +527,16 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
                   </div>
 
                   {/* Stat Summary */}
-                  {activeCard.report_json.stat_summary && Object.keys(activeCard.report_json.stat_summary).length > 0 && (
+                  {toMetricPairs(activeCard.report_json.stat_summary).length > 0 && (
                     <div style={{ marginBottom: 20 }}>
                       <h3 style={{ fontSize: 13, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)', margin: '0 0 8px' }}>
                         {session.session_type === 'game' ? 'Official Game Box Score' : 'Practice Rep Summary'}
                       </h3>
                       <div className="stat-strip">
-                        {Object.entries(activeCard.report_json.stat_summary).map(([k, v]) => (
-                          <div className="stat-cell" key={k}>
-                            <div className="stat-cell-label">{k}</div>
-                            <div className="stat-cell-value" style={{ fontSize: 13.5 }}>{String(v)}</div>
+                        {toMetricPairs(activeCard.report_json.stat_summary).map((item) => (
+                          <div className="stat-cell" key={item.label}>
+                            <div className="stat-cell-label">{item.label}</div>
+                            <div className="stat-cell-value" style={{ fontSize: 13.5 }}>{item.value}</div>
                           </div>
                         ))}
                       </div>

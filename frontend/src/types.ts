@@ -117,11 +117,26 @@ export interface SegmentGrade {
   coaching_adjustments: string[];
 }
 
+export interface KeyValueMetric {
+  label: string;
+  value: string;
+}
+
+export type MetricCollection = KeyValueMetric[] | Record<string, string | number>;
+
+export function toMetricPairs(raw: MetricCollection | undefined | null): KeyValueMetric[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.filter((x) => x && typeof x.label === 'string');
+  }
+  return Object.entries(raw).map(([label, value]) => ({ label, value: String(value) }));
+}
+
 export interface TeamSummary {
   overall_team_grade: string;
   executive_summary: string;
   segment_grades: SegmentGrade[];
-  team_stats_breakdown: Record<string, string | number>;
+  team_stats_breakdown: MetricCollection;
   top_strengths: TimestampedNote[];
   top_weak_points: TimestampedNote[];
   roster_rollup: {
@@ -147,7 +162,7 @@ export interface ReportCard {
     category_grades?: { category: string; grade: string; rationale: string }[];
     strengths?: TimestampedNote[];
     growth_areas?: TimestampedNote[];
-    stat_summary?: Record<string, string | number>;
+    stat_summary?: MetricCollection;
     next_step_focus?: string;
   };
   coach_notes: string;

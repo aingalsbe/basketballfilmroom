@@ -19,6 +19,8 @@ from typing import Callable
 from app.config import settings
 from app.schemas import (
     CategoryGrade,
+    DrillBreakdownItem,
+    KeyValueMetric,
     LetterGrade,
     ObservedEventSchema,
     PlayerReportCardOutput,
@@ -112,7 +114,7 @@ def coordinate_and_verify_events(
             if matched is None or s.confidence == "low":
                 verified_sightings.append(
                     PlayerSighting(
-                        player_id=None,
+                        player_id="",
                         player_name="Team / Unconfirmed Player",
                         jersey_seen=cleaned_jersey,
                         confidence="low",
@@ -598,7 +600,7 @@ Return TeamSummaryOutput.
                     time_range=f"{seg['start_ts']}–{seg['end_ts']}",
                     team_grade=seg_grade,
                     estimated_reps=max(8, len(seg_evs) * 2),
-                    success_rate_pct=rate if seg.get("segment_type") == "drill" else None,
+                    success_rate_pct=rate if seg.get("segment_type") == "drill" else -1,
                     summary=(
                         f"Team showed strong stretches early in {seg['drill_name']} with disciplined intent, "
                         f"but execution slipped on late-window fatigue reps against coach criteria."
@@ -648,7 +650,7 @@ Return TeamSummaryOutput.
                         category_grades=[],
                         strengths=[],
                         growth_areas=[],
-                        stat_summary=box or {},
+                        stat_summary=[],
                         next_step_focus="Verify playing time and capture live practice reps next session.",
                     )
                 )
@@ -675,29 +677,30 @@ Return TeamSummaryOutput.
                     )
                 ]
 
-            stat_summary: dict = {}
+            stat_items: list[KeyValueMetric] = []
             if box:
-                stat_summary = {
-                    "PTS": box.get("points", 0),
+                raw_stats = {
+                    "PTS": str(box.get("points", 0)),
                     "FG": f"{box.get('fg_made', 0)}/{box.get('fg_attempts', 0)}",
                     "3PT": f"{box.get('threes_made', 0)}/{box.get('three_attempts', 0)}",
                     "FT": f"{box.get('ft_made', 0)}/{box.get('ft_attempts', 0)}",
                     "REB": f"{box.get('rebounds', 0)} ({box.get('off_rebounds', 0)} OREB)",
-                    "AST": box.get("assists", 0),
-                    "STL": box.get("steals", 0),
-                    "BLK": box.get("blocks", 0),
-                    "TO": box.get("turnovers", 0),
-                    "PF": box.get("fouls", 0),
-                    "+/-": box.get("plus_minus", 0),
+                    "AST": str(box.get("assists", 0)),
+                    "STL": str(box.get("steals", 0)),
+                    "BLK": str(box.get("blocks", 0)),
+                    "TO": str(box.get("turnovers", 0)),
+                    "PF": str(box.get("fouls", 0)),
+                    "+/-": str(box.get("plus_minus", 0)),
                 }
                 if season:
-                    stat_summary["Season Avg"] = f"{season.get('ppg', 0)} PPG / {season.get('rpg', 0)} RPG / {season.get('topg', 0)} TO"
+                    raw_stats["Season Avg"] = f"{season.get('ppg', 0)} PPG / {season.get('rpg', 0)} RPG / {season.get('topg', 0)} TO"
+                stat_items = [KeyValueMetric(label=k, value=v) for k, v in raw_stats.items()]
             else:
-                stat_summary = {
-                    "Verified Reps Logged": len(p_evs),
-                    "Positive / Clean Reps": sum(1 for e in p_evs if e.outcome == "success"),
-                    "Breakdown Reps": sum(1 for e in p_evs if e.outcome == "failure"),
-                }
+                stat_items = [
+                    KeyValueMetric(label="Verified Reps Logged", value=str(len(p_evs))),
+                    KeyValueMetric(label="Positive / Clean Reps", value=str(sum(1 for e in p_evs if e.outcome == "success"))),
+                    KeyValueMetric(label="Breakdown Reps", value=str(sum(1 for e in p_evs if e.outcome == "failure"))),
+                ]
 
             cat_grades = [
                 CategoryGrade(
@@ -729,13 +732,13 @@ Return TeamSummaryOutput.
                     category_grades=cat_grades,
                     strengths=strengths,
                     growth_areas=growth,
-                    stat_summary=stat_summary,
+                    stat_summary=stat_items,
                     drill_breakdown=[
-                        {
-                            "drill": s.drill_name,
-                            "time": s.time_range,
-                            "team_grade": s.team_grade,
-                        }
+                        DrillBreakdownItem(
+                            drill=s.drill_name,
+                            time=s.time_range,
+                            team_grade=s.team_grade,
+                        )
                         for s in segment_grades
                     ],
                     next_step_focus=(
@@ -750,25 +753,26 @@ Return TeamSummaryOutput.
         await asyncio.sleep(0.15)
 
         team_grade: LetterGrade = "C+" if session_type == "game" else (segment_grades[0].team_grade if segment_grades else "B-")
-        team_stats_breakdown = (
-            {
-                "Points": official_stats.get("team_points", 0),
-                "FG": official_stats.get("team_fg", "0/0"),
-                "3PT": official_stats.get("team_threes", "0/0"),
-                "FT": official_stats.get("team_ft", "0/0"),
-                "Rebounds": f"{official_stats.get('team_rebounds', 0)} ({official_stats.get('team_off_rebounds', 0)} OREB)",
-                "Assists": official_stats.get("team_assists", 0),
-                "Turnovers": official_stats.get("team_turnovers", 0),
-                "Steals / Blocks": f"{official_stats.get('team_steals', 0)} STL / {official_stats.get('team_blocks', 0)} BLK",
-                "Team Fouls": official_stats.get("team_fouls", 0),
-            }
-            if official_stats
-            else {
-                "Segments Graded": len(segment_grades),
-                "Verified Events Logged": len(verified_events),
-                "Avg Drill Success Rate": f"{int(sum((s.success_rate_pct or 60) for s in segment_grades) / max(1, len(segment_grades)))}%",
-            }
-        )
+        if official_stats:
+            team_stats_breakdown = [
+                KeyValueMetric(label="Points", value=str(official_stats.get("team_points", 0))),
+                KeyValueMetric(label="FG", value=str(official_stats.get("team_fg", "0/0"))),
+                KeyValueMetric(label="3PT", value=str(official_stats.get("team_threes", "0/0"))),
+                KeyValueMetric(label="FT", value=str(official_stats.get("team_ft", "0/0"))),
+                KeyValueMetric(label="Rebounds", value=f"{official_stats.get('team_rebounds', 0)} ({official_stats.get('team_off_rebounds', 0)} OREB)"),
+                KeyValueMetric(label="Assists", value=str(official_stats.get("team_assists", 0))),
+                KeyValueMetric(label="Turnovers", value=str(official_stats.get("team_turnovers", 0))),
+                KeyValueMetric(label="Steals / Blocks", value=f"{official_stats.get('team_steals', 0)} STL / {official_stats.get('team_blocks', 0)} BLK"),
+                KeyValueMetric(label="Team Fouls", value=str(official_stats.get("team_fouls", 0))),
+            ]
+        else:
+            valid_rates = [s.success_rate_pct for s in segment_grades if s.success_rate_pct >= 0]
+            avg_rate = int(sum(valid_rates) / len(valid_rates)) if valid_rates else 60
+            team_stats_breakdown = [
+                KeyValueMetric(label="Segments Graded", value=str(len(segment_grades))),
+                KeyValueMetric(label="Verified Events Logged", value=str(len(verified_events))),
+                KeyValueMetric(label="Avg Drill Success Rate", value=f"{avg_rate}%"),
+            ]
 
         rec_drills = drill_library_names[:3] or ["4-on-4 Shell Drill", "Full-Court Press Break", "Closeout & Box-Out Competition"]
         team_summary = TeamSummaryOutput(

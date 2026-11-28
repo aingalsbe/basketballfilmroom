@@ -184,8 +184,20 @@ class ParsedStatsLedger(BaseModel):
 # Swarm Internal Structured Output Schemas (Stages 1–4)
 # ---------------------------------------------------------------------------
 
+class KeyValueMetric(BaseModel):
+    label: str
+    value: str
+
+
+class DrillBreakdownItem(BaseModel):
+    drill: str
+    time: str
+    team_grade: LetterGrade
+    notes: str = ""
+
+
 class PlayerSighting(BaseModel):
-    player_id: str | None = None
+    player_id: str = ""
     player_name: str = "Unconfirmed"
     jersey_seen: str = ""
     confidence: ConfidenceLevel = "medium"
@@ -234,7 +246,7 @@ class SegmentGradeOutput(BaseModel):
     time_range: str
     team_grade: LetterGrade
     estimated_reps: int = 0
-    success_rate_pct: int | None = None
+    success_rate_pct: int = -1  # -1 means N/A (e.g. game quarter or scrimmage)
     summary: str
     strengths: list[TimestampedNote] = Field(default_factory=list)
     weak_points: list[TimestampedNote] = Field(default_factory=list)
@@ -251,8 +263,8 @@ class PlayerReportCardOutput(BaseModel):
     category_grades: list[CategoryGrade] = Field(default_factory=list)
     strengths: list[TimestampedNote] = Field(default_factory=list)
     growth_areas: list[TimestampedNote] = Field(default_factory=list)
-    stat_summary: dict = Field(default_factory=dict)
-    drill_breakdown: list[dict] = Field(default_factory=list)
+    stat_summary: list[KeyValueMetric] = Field(default_factory=list)
+    drill_breakdown: list[DrillBreakdownItem] = Field(default_factory=list)
     next_step_focus: str = ""
 
 
@@ -268,7 +280,7 @@ class TeamSummaryOutput(BaseModel):
     overall_team_grade: LetterGrade
     executive_summary: str
     segment_grades: list[SegmentGradeOutput] = Field(default_factory=list)
-    team_stats_breakdown: dict = Field(default_factory=dict)
+    team_stats_breakdown: list[KeyValueMetric] = Field(default_factory=list)
     top_strengths: list[TimestampedNote] = Field(default_factory=list)
     top_weak_points: list[TimestampedNote] = Field(default_factory=list)
     roster_rollup: list[RosterGradeRollup] = Field(default_factory=list)

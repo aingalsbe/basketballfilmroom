@@ -293,8 +293,11 @@ async def _execute_swarm_job(session_id: str) -> None:
             session.error_message = ""
             db.commit()
         except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).exception("Swarm pipeline failed for session %s", session_id)
             session.status = "failed"
-            session.error_message = str(exc)
+            session.error_message = f"{type(exc).__name__}: {exc}"
             session.status_message = "Swarm pipeline failed."
             db.commit()
 

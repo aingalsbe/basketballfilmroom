@@ -49,8 +49,8 @@ class Settings(BaseSettings):
     practice_window_seconds: int = 150  # 2.5 min chunks for practice drills
     game_window_seconds: int = 180      # 3.0 min chunks for games/scrimmages
     window_overlap_seconds: int = 10    # 10s overlap so reps crossing boundaries aren't missed
-    max_parallel_watchers: int = 4
-    max_parallel_scouts: int = 6
+    max_parallel_watchers: int = 2
+    max_parallel_scouts: int = 3
 
     @property
     def cors_origin_list(self) -> list[str]:

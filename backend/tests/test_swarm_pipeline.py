@@ -57,7 +57,27 @@ def test_jersey_confidence_gate_and_overlap_dedupe():
     assert len(verified) == 2
     assert verified[0].players_involved[0].player_id == "p-chase"
     assert verified[0].players_involved[0].player_name == "Chase Miller"
-    assert all(s.player_id is None and s.player_name == "Team / Unconfirmed Player" for s in verified[1].players_involved)
+    assert all(s.player_id == "" and s.player_name == "Team / Unconfirmed Player" for s in verified[1].players_involved)
+
+
+def test_all_gemini_response_schemas_have_zero_empty_objects():
+    """Regression guard: Gemini API rejects OBJECT schemas without explicit properties (HTTP 400)."""
+    from google.genai import _transformers
+    from app.schemas import PlayerReportCardOutput, SegmentGradeOutput, TeamSummaryOutput, WatcherWindowOutput
+
+    def _assert_no_empty_objects(node, path="root"):
+        if isinstance(node, dict):
+            if node.get("type") == "OBJECT" and not node.get("properties"):
+                raise AssertionError(f"Empty OBJECT schema at {path}: {node}")
+            for k, v in node.items():
+                _assert_no_empty_objects(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                _assert_no_empty_objects(v, f"{path}[{i}]")
+
+    for cls in [WatcherWindowOutput, SegmentGradeOutput, PlayerReportCardOutput, TeamSummaryOutput]:
+        dumped = _transformers.t_schema(None, cls).model_dump(exclude_none=True)
+        _assert_no_empty_objects(dumped, cls.__name__)
 
 
 @pytest.mark.asyncio
@@ -136,8 +156,9 @@ async def test_game_swarm_uses_official_gamestats_and_detects_dnp(tmp_path: Path
     assert dnp_card.overall_grade == "N/A"
 
     scorer_card = next(r for r in result.player_reports if r.player_name == "Jordan Ellis")
-    assert scorer_card.stat_summary["PTS"] == 16
-    assert "Season Avg" in scorer_card.stat_summary
+    stat_map = {m.label: m.value for m in scorer_card.stat_summary}
+    assert stat_map["PTS"] == "16"
+    assert "Season Avg" in stat_map
 
 
 def test_ffmpeg_half_court_slice(tmp_path: Path):
