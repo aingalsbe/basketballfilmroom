@@ -1,9 +1,10 @@
-"""Google Gemini API wrapper supporting native MP4 video+audio upload, retries, and structured Pydantic outputs."""
+"""Google Gemini API wrapper supporting native MP4 video+audio upload, jittered retries, 503 fallback, and structured Pydantic outputs."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from pathlib import Path
 from typing import TypeVar
@@ -27,7 +28,10 @@ def _is_retryable_gemini_error(exc: Exception) -> bool:
             "quota",
             "503",
             "500",
+            "504",
             "unavailable",
+            "high demand",
+            "overloaded",
             "deadline",
             "timed out",
             "connection",
@@ -36,7 +40,7 @@ def _is_retryable_gemini_error(exc: Exception) -> bool:
 
 
 class GeminiClient:
-    """Thin async-friendly wrapper over the official google-genai SDK with automatic backoff."""
+    """Thin async-friendly wrapper over the official google-genai SDK with automatic backoff & fallback."""
 
     def __init__(self, api_key: str | None = None) -> None:
         self.api_key = (api_key if api_key is not None else settings.gemini_api_key).strip()
@@ -53,7 +57,7 @@ class GeminiClient:
             self._client = genai.Client(api_key=self.api_key)
         return self._client
 
-    def _call_with_retry(self, fn, label: str, max_attempts: int = 4):
+    def _call_with_retry(self, fn, label: str, max_attempts: int = 5):
         last_exc: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             try:
@@ -61,13 +65,42 @@ class GeminiClient:
             except Exception as exc:
                 last_exc = exc
                 if attempt < max_attempts and _is_retryable_gemini_error(exc):
-                    delay = min(30, 3 * (2 ** (attempt - 1)))
-                    logger.warning("Gemini %s transient error (attempt %d/%d): %s — retrying in %ds", label, attempt, max_attempts, exc, delay)
+                    base_delay = min(40, 4 * (2 ** (attempt - 1)))
+                    delay = base_delay + random.uniform(0.5, 2.5)
+                    logger.warning(
+                        "Gemini %s transient error (attempt %d/%d): %s — retrying in %.1fs",
+                        label,
+                        attempt,
+                        max_attempts,
+                        exc,
+                        delay,
+                    )
                     time.sleep(delay)
                     continue
                 raise
         assert last_exc is not None
         raise last_exc
+
+    def _run_with_model_fallback(self, invoker, primary_model: str, label: str):
+        """Try primary model with retries; if still 503/unavailable, automatically fall back to fallback model."""
+        try:
+            return self._call_with_retry(lambda: invoker(primary_model), label=f"{label}:{primary_model}")
+        except Exception as primary_exc:
+            fallback = (settings.gemini_fallback_model or "").strip()
+            if fallback and fallback != primary_model and _is_retryable_gemini_error(primary_exc):
+                logger.warning(
+                    "Primary model %s remained unavailable for %s (%s); falling back to %s",
+                    primary_model,
+                    label,
+                    primary_exc,
+                    fallback,
+                )
+                return self._call_with_retry(
+                    lambda: invoker(fallback),
+                    label=f"{label}:fallback:{fallback}",
+                    max_attempts=3,
+                )
+            raise
 
     def _generate_with_video_sync(
         self,
@@ -95,9 +128,9 @@ class GeminiClient:
             if state_name == "FAILED":
                 raise RuntimeError(f"Gemini video ingestion failed for {video_path.name}")
 
-            def _invoke():
+            def _invoke(target_model: str):
                 return client.models.generate_content(
-                    model=model,
+                    model=target_model,
                     contents=[uploaded, prompt],
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
@@ -105,7 +138,7 @@ class GeminiClient:
                     ),
                 )
 
-            response = self._call_with_retry(_invoke, label=f"video:{model}:{video_path.name}")
+            response = self._run_with_model_fallback(_invoke, model, label=f"video:{video_path.name}")
             if getattr(response, "parsed", None) is not None:
                 return response.parsed
             if not response.text:
@@ -127,9 +160,9 @@ class GeminiClient:
 
         client = self._get_client()
 
-        def _invoke():
+        def _invoke(target_model: str):
             return client.models.generate_content(
-                model=model,
+                model=target_model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
@@ -137,7 +170,7 @@ class GeminiClient:
                 ),
             )
 
-        response = self._call_with_retry(_invoke, label=f"text:{model}:{response_schema.__name__}")
+        response = self._run_with_model_fallback(_invoke, model, label=f"text:{response_schema.__name__}")
         if getattr(response, "parsed", None) is not None:
             return response.parsed
         if not response.text:
