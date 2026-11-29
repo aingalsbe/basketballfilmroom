@@ -186,3 +186,41 @@ def test_ffmpeg_half_court_slice(tmp_path: Path):
     out = slice_window_with_ffmpeg(sample_mp4, win, tmp_path / "out")
     assert out.exists() and out.stat().st_size > 1000
     assert len(build_analysis_windows([], "practice", total_duration_sec=360.0)) >= 2
+
+
+def test_zero_cpu_offset_vs_half_court_ffmpeg_routing(tmp_path: Path):
+    from app.services.gemini_client import build_video_part
+    from app.services.perception import Tier1FFmpegVLMPipeline
+
+    sample_mp4 = tmp_path / "small_practice.mp4"
+    res = subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=4:size=640x360:rate=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(sample_mp4),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+
+    pipe = Tier1FFmpegVLMPipeline()
+    windows = pipe.prepare_windows(
+        source_video=sample_mp4,
+        segments=[
+            {"id": "s-full", "start_ts": "00:00", "end_ts": "00:03", "segment_type": "scrimmage", "drill_name": "Scrimmage", "court_zone": "full", "prompt": ""},
+            {"id": "s-half", "start_ts": "00:00", "end_ts": "00:03", "segment_type": "drill", "drill_name": "Shell", "court_zone": "left_half", "prompt": ""},
+        ],
+        session_type="practice",
+        work_dir=tmp_path / "work",
+    )
+    assert len(windows) == 2
+    assert windows[0].use_remote_offset is True
+    assert windows[0].clip_path == sample_mp4
+    assert windows[1].use_remote_offset is False
+    assert windows[1].clip_path != sample_mp4 and windows[1].clip_path.exists()
+
+    part = build_video_part("https://generativelanguage.googleapis.com/v1beta/files/xyz", fps=2.0, start_sec=90, end_sec=240)
+    dumped = part.model_dump(exclude_none=True)
+    assert dumped["video_metadata"] == {"fps": 2.0, "start_offset": "90s", "end_offset": "240s"}

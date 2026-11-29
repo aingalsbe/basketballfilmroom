@@ -221,13 +221,25 @@ class BasketballFilmSwarm:
         roster_prompt = build_visual_roster_prompt(roster, session_type)
         leads = (official_stats or {}).get("investigation_leads", [])
 
-        # Stage 1 — Parallel Video Watchers (Gemini 2.5 Flash)
+        # Stage 1 — Parallel Video Watchers (Gemini 3.8 Flash + custom FPS + HIGH resolution)
         total_windows = len(windows)
         watched_done = 0
+        shared_remote_name: str | None = None
+        shared_remote_uri: str | None = None
+
+        needs_shared_upload = any(w.use_remote_offset for w in windows)
+        if needs_shared_upload and video_path is not None:
+            report(
+                "watching",
+                28,
+                f"Uploading {video_path.name} once to Gemini Files API for zero-CPU offset analysis...",
+            )
+            shared_remote_name, shared_remote_uri = await self.gemini.upload_video_file(video_path)
+
         report(
             "watching",
             30,
-            f"Stage 1: Running {total_windows} {settings.gemini_flash_model} video+audio watchers...",
+            f"Stage 1: Running {total_windows} {settings.gemini_flash_model} watchers ({settings.gemini_video_fps:g} FPS, {settings.gemini_video_resolution} res)...",
         )
         sem = asyncio.Semaphore(settings.max_parallel_watchers)
 
@@ -235,12 +247,29 @@ class BasketballFilmSwarm:
             nonlocal watched_done
             async with sem:
                 prompt = self._build_watcher_prompt(win, session_type, roster_prompt, leads)
-                out = await self.gemini.analyze_video_window(
-                    video_path=win.clip_path,
-                    prompt=prompt,
-                    response_schema=WatcherWindowOutput,
-                    model=settings.gemini_flash_model,
-                )
+                if win.use_remote_offset and shared_remote_uri:
+                    out = await self.gemini.analyze_remote_video(
+                        file_uri=shared_remote_uri,
+                        prompt=prompt,
+                        response_schema=WatcherWindowOutput,
+                        model=settings.gemini_flash_model,
+                        label=f"offset:{win.segment_name}:{int(win.start_sec)}-{int(win.end_sec)}s",
+                        fps=settings.gemini_video_fps,
+                        start_sec=win.start_sec,
+                        end_sec=win.end_sec,
+                        media_resolution=settings.gemini_video_resolution,
+                        thinking_level=settings.gemini_watcher_thinking,
+                    )
+                else:
+                    out = await self.gemini.analyze_video_window(
+                        video_path=win.clip_path,
+                        prompt=prompt,
+                        response_schema=WatcherWindowOutput,
+                        model=settings.gemini_flash_model,
+                        fps=settings.gemini_video_fps,
+                        media_resolution=settings.gemini_video_resolution,
+                        thinking_level=settings.gemini_watcher_thinking,
+                    )
                 adjusted: list[ObservedEventSchema] = []
                 for ev in out.events:
                     # Convert window-local timestamps to absolute Hudl MP4 timestamps
@@ -269,14 +298,19 @@ class BasketballFilmSwarm:
                 )
                 return adjusted
 
-        watcher_results = await asyncio.gather(*[_watch_one(w) for w in windows])
+        try:
+            watcher_results = await asyncio.gather(*[_watch_one(w) for w in windows])
+        finally:
+            if shared_remote_name:
+                await self.gemini.delete_remote_file(shared_remote_name)
+
         raw_events = [ev for group in watcher_results for ev in group]
 
         # Stage 2 — Film Coordinator (Dedupe & Jersey/Confidence Gate)
         report("verifying", 56, f"Stage 2: Film Coordinator verifying {len(raw_events)} observed events...")
         verified_events = coordinate_and_verify_events(raw_events, roster)
 
-        # Stage 3 — Parallel Specialist Graders (Gemini 2.5 Pro)
+        # Stage 3 — Parallel Specialist Graders (HIGH thinking level)
         scout_sem = asyncio.Semaphore(settings.max_parallel_scouts)
 
         seg_defs = segments or [
@@ -298,7 +332,12 @@ class BasketballFilmSwarm:
             async with scout_sem:
                 seg_events = [e.model_dump() for e in verified_events if e.segment_id == str(seg["id"])]
                 prompt = self._build_segment_grader_prompt(seg, seg_events, session_type)
-                res = await self.gemini.generate_structured(prompt, SegmentGradeOutput, settings.gemini_pro_model)
+                res = await self.gemini.generate_structured(
+                    prompt,
+                    SegmentGradeOutput,
+                    settings.gemini_pro_model,
+                    thinking_level=settings.gemini_grader_thinking,
+                )
                 graders_done += 1
                 pct = 60 + int((graders_done / max(1, total_graders)) * 29)  # 60% -> 89%
                 report("grading", pct, f"Stage 3: Completed {graders_done}/{total_graders} grades ({seg['drill_name']})...")
@@ -331,7 +370,12 @@ class BasketballFilmSwarm:
                     box_score=p_box,
                     season_avg=p_season,
                 )
-                res = await self.gemini.generate_structured(prompt, PlayerReportCardOutput, settings.gemini_pro_model)
+                res = await self.gemini.generate_structured(
+                    prompt,
+                    PlayerReportCardOutput,
+                    settings.gemini_pro_model,
+                    thinking_level=settings.gemini_grader_thinking,
+                )
                 graders_done += 1
                 pct = 60 + int((graders_done / max(1, total_graders)) * 29)
                 report("grading", pct, f"Stage 3: Completed {graders_done}/{total_graders} grades (#{player.jersey} {player.full_name})...")
@@ -353,7 +397,10 @@ class BasketballFilmSwarm:
             drill_library_names=drill_library_names or [],
         )
         team_summary = await self.gemini.generate_structured(
-            hc_prompt, TeamSummaryOutput, settings.gemini_pro_model
+            hc_prompt,
+            TeamSummaryOutput,
+            settings.gemini_pro_model,
+            thinking_level=settings.gemini_grader_thinking,
         )
 
         report("ready", 100, "Swarm analysis complete.")

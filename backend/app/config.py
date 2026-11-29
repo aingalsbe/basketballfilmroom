@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     gemini_flash_model: str = "gemini-3.8-flash"
     gemini_pro_model: str = "gemini-3.8-flash"
     gemini_fallback_model: str = "gemini-3.6-flash"
+    gemini_video_fps: float = 2.0            # Override 1 FPS default for fast basketball action
+    gemini_video_resolution: str = "HIGH"    # LOW | MEDIUM | HIGH (HIGH sharpens distant Hudl jerseys)
+    gemini_watcher_thinking: str = "MEDIUM"  # LOW | MEDIUM | HIGH
+    gemini_grader_thinking: str = "HIGH"     # LOW | MEDIUM | HIGH
+    gemini_direct_upload_max_mb: int = 1800  # Full-court MP4s <= 1.8 GB upload once & slice via video_metadata offsets
 
     # Database & Storage
     database_url: str = "sqlite:///./data/courtiq.db"

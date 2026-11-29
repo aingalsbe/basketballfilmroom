@@ -50,6 +50,7 @@ class VideoWindow:
     court_zone: str
     prompt: str
     clip_path: Path | None = None
+    use_remote_offset: bool = False
 
 
 def probe_video_metadata(video_path: Path) -> dict:
