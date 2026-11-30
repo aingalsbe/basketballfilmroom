@@ -14,6 +14,13 @@ export interface Player {
   active: boolean;
 }
 
+export interface DrillReference {
+  source_type: string;
+  url: string;
+  title: string;
+  notes: string;
+}
+
 export interface DrillTemplate {
   id: string;
   name: string;
@@ -21,8 +28,41 @@ export interface DrillTemplate {
   segment_type: 'drill' | 'scrimmage';
   default_prompt: string;
   default_court_zone: CourtZone;
+  source_references_json?: DrillReference[] | null;
   version: number;
   usage_count: number;
+  updated_at: string;
+}
+
+export interface TeachingCue {
+  timestamp: string;
+  cue: string;
+  why_it_matters: string;
+}
+
+export interface DrillEnhancementResult {
+  suggested_drill_name: string;
+  video_summary: string;
+  teaching_cues: TeachingCue[];
+  a_grade_indicators: string[];
+  red_flag_breakdowns: string[];
+  enhanced_prompt: string;
+}
+
+export interface PlaybookEntry {
+  id: string;
+  title: string;
+  category: string;
+  source_type: 'youtube' | 'pdf' | 'docx' | 'manual';
+  source_label: string;
+  summary: string;
+  key_principles_json: string[];
+  a_grade_indicators_json: string[];
+  red_flag_breakdowns_json: string[];
+  grading_rules: string;
+  diagram_count: number;
+  active: boolean;
+  created_at: string;
   updated_at: string;
 }
 

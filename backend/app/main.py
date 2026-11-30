@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db import init_db
-from app.routers import drills, roster, sessions, settings as settings_router, stats
+from app.routers import drills, playbook, roster, sessions, settings as settings_router, stats
 
 
 @asynccontextmanager
@@ -33,6 +33,7 @@ app.add_middleware(
 
 app.include_router(roster.router)
 app.include_router(drills.router)
+app.include_router(playbook.router)
 app.include_router(stats.router)
 app.include_router(sessions.router)
 app.include_router(settings_router.router)

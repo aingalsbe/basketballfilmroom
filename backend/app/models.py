@@ -73,8 +73,30 @@ class DrillTemplate(Base):
     segment_type: Mapped[str] = mapped_column(String(24), default="drill")  # drill | scrimmage
     default_prompt: Mapped[str] = mapped_column(Text, nullable=False)
     default_court_zone: Mapped[str] = mapped_column(String(24), default="full")  # full | left_half | right_half
+    source_references_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
     usage_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class PlaybookEntry(Base):
+    """Team-level Playbook / System Knowledge entry learned from YouTube, PDF, Word (.docx), or manual notes."""
+
+    __tablename__ = "playbook_entries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(180), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), default="Philosophy")  # Defense | Offense | Press Break | Transition | Special Situations | Philosophy
+    source_type: Mapped[str] = mapped_column(String(24), default="manual")  # youtube | pdf | docx | manual
+    source_label: Mapped[str] = mapped_column(Text, default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    key_principles_json: Mapped[list] = mapped_column(JSON, default=list)
+    a_grade_indicators_json: Mapped[list] = mapped_column(JSON, default=list)
+    red_flag_breakdowns_json: Mapped[list] = mapped_column(JSON, default=list)
+    grading_rules: Mapped[str] = mapped_column(Text, default="")
+    diagram_count: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 

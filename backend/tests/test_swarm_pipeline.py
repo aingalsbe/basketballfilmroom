@@ -63,7 +63,14 @@ def test_jersey_confidence_gate_and_overlap_dedupe():
 def test_all_gemini_response_schemas_have_zero_empty_objects():
     """Regression guard: Gemini API rejects OBJECT schemas without explicit properties (HTTP 400)."""
     from google.genai import _transformers
-    from app.schemas import PlayerReportCardOutput, SegmentGradeOutput, TeamSummaryOutput, WatcherWindowOutput
+    from app.schemas import (
+        DrillEnhancementOutput,
+        PlaybookExtractionOutput,
+        PlayerReportCardOutput,
+        SegmentGradeOutput,
+        TeamSummaryOutput,
+        WatcherWindowOutput,
+    )
 
     def _assert_no_empty_objects(node, path="root"):
         if isinstance(node, dict):
@@ -75,7 +82,14 @@ def test_all_gemini_response_schemas_have_zero_empty_objects():
             for i, v in enumerate(node):
                 _assert_no_empty_objects(v, f"{path}[{i}]")
 
-    for cls in [WatcherWindowOutput, SegmentGradeOutput, PlayerReportCardOutput, TeamSummaryOutput]:
+    for cls in [
+        WatcherWindowOutput,
+        SegmentGradeOutput,
+        PlayerReportCardOutput,
+        TeamSummaryOutput,
+        DrillEnhancementOutput,
+        PlaybookExtractionOutput,
+    ]:
         dumped = _transformers.t_schema(None, cls).model_dump(exclude_none=True)
         _assert_no_empty_objects(dumped, cls.__name__)
 

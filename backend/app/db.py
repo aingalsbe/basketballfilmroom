@@ -96,8 +96,21 @@ DEFAULT_DRILLS = [
 ]
 
 
+def _run_lightweight_migrations() -> None:
+    """Safely add new columns to existing SQLite tables on deployed droplets without losing data."""
+    if not settings.database_url.startswith("sqlite"):
+        return
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(drill_templates)")).fetchall()}
+        if cols and "source_references_json" not in cols:
+            conn.execute(text("ALTER TABLE drill_templates ADD COLUMN source_references_json JSON"))
+
+
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
+    _run_lightweight_migrations()
     with SessionLocal() as db:
         if db.query(DrillTemplate).count() == 0:
             for item in DEFAULT_DRILLS:

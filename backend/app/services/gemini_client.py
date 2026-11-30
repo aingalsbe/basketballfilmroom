@@ -270,6 +270,61 @@ class GeminiClient:
             raise RuntimeError(f"Gemini returned an empty response for {response_schema.__name__}")
         return response_schema.model_validate_json(response.text)
 
+    def _analyze_multimodal_parts_sync(
+        self,
+        contents: list,
+        response_schema: type[T],
+        model: str,
+        label: str,
+        media_resolution: str | None = None,
+        thinking_level: str | None = None,
+    ) -> T:
+        from google.genai import types
+
+        client = self._get_client()
+        cfg_kwargs: dict = {
+            "response_mime_type": "application/json",
+            "response_schema": response_schema,
+        }
+        if media_resolution:
+            cfg_kwargs["media_resolution"] = _resolve_media_resolution(media_resolution)
+        thinking_cfg = _resolve_thinking_config(thinking_level or settings.gemini_grader_thinking)
+        if thinking_cfg is not None:
+            cfg_kwargs["thinking_config"] = thinking_cfg
+
+        def _invoke(target_model: str):
+            return client.models.generate_content(
+                model=target_model,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+
+        response = self._run_with_model_fallback(_invoke, model, label=label)
+        if getattr(response, "parsed", None) is not None:
+            return response.parsed
+        if not response.text:
+            raise RuntimeError(f"Gemini returned an empty response for {label}")
+        return response_schema.model_validate_json(response.text)
+
+    async def analyze_multimodal_parts(
+        self,
+        contents: list,
+        response_schema: type[T],
+        model: str | None = None,
+        label: str = "multimodal",
+        media_resolution: str | None = None,
+        thinking_level: str | None = None,
+    ) -> T:
+        return await asyncio.to_thread(
+            self._analyze_multimodal_parts_sync,
+            contents,
+            response_schema,
+            model or settings.gemini_pro_model,
+            label,
+            media_resolution,
+            thinking_level,
+        )
+
     async def upload_video_file(self, video_path: Path) -> tuple[str, str]:
         return await asyncio.to_thread(self._upload_and_wait_sync, video_path)
 

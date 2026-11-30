@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import SessionLocal, get_db
-from app.models import AppSetting, DrillTemplate, FilmSession, Player, PlayerReportCard, SessionSegment
+from app.models import AppSetting, DrillTemplate, FilmSession, PlaybookEntry, Player, PlayerReportCard, SessionSegment
 from app.schemas import (
     CoachNotesUpdate,
     ReportCardOut,
@@ -21,6 +21,7 @@ from app.schemas import (
     SessionListItem,
 )
 from app.services.google_workspace import GoogleWorkspacePublisher
+from app.services.knowledge_extractor import format_playbook_context
 from app.services.mailer import build_coach_email_html, send_coach_email
 from app.services.media_prep import estimate_tier1_cost, parse_timestamp_to_seconds, probe_video_metadata
 from app.services.swarm import BasketballFilmSwarm, RosterEntry
@@ -321,6 +322,24 @@ async def _execute_swarm_job(session_id: str) -> None:
                 for seg in session.segments
             ]
             drill_names = [d.name for d in db.query(DrillTemplate).all()]
+            active_playbook_rows = (
+                db.query(PlaybookEntry)
+                .filter(PlaybookEntry.active == True)  # noqa: E712
+                .all()
+            )
+            playbook_context = format_playbook_context(
+                [
+                    {
+                        "title": pe.title,
+                        "category": pe.category,
+                        "grading_rules": pe.grading_rules,
+                        "key_principles_json": pe.key_principles_json,
+                        "red_flag_breakdowns_json": pe.red_flag_breakdowns_json,
+                        "active": pe.active,
+                    }
+                    for pe in active_playbook_rows
+                ]
+            )
 
             def _on_progress(stage: str, pct: int, msg: str) -> None:
                 with SessionLocal() as p_db:
@@ -344,6 +363,7 @@ async def _execute_swarm_job(session_id: str) -> None:
                 work_dir=work_dir,
                 official_stats=session.official_stats_json,
                 drill_library_names=drill_names,
+                playbook_context=playbook_context,
                 on_progress=_on_progress,
             )
 

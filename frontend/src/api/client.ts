@@ -2,8 +2,11 @@ import type {
   AppSettings,
   CostEstimate,
   CourtZone,
+  DrillEnhancementResult,
+  DrillReference,
   DrillTemplate,
   ParsedStatsLedger,
+  PlaybookEntry,
   Player,
   ReportCard,
   SegmentType,
@@ -97,19 +100,77 @@ export const api = {
     segment_type: 'drill' | 'scrimmage';
     default_prompt: string;
     default_court_zone: CourtZone;
+    source_references?: DrillReference[];
   }) =>
     request<DrillTemplate>('/api/drills', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  updateDrill: (id: string, body: Partial<DrillTemplate>) =>
+  updateDrill: (id: string, body: Partial<DrillTemplate> & { append_reference?: DrillReference }) =>
     request<DrillTemplate>(`/api/drills/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
   deleteDrill: (id: string) => request<void>(`/api/drills/${id}`, { method: 'DELETE' }),
+  learnDrillFromYoutube: (body: {
+    youtube_url: string;
+    drill_id?: string | null;
+    drill_name?: string;
+    existing_prompt?: string;
+    start_ts?: string;
+    end_ts?: string;
+    focus_notes?: string;
+  }) =>
+    request<DrillEnhancementResult>('/api/drills/learn-youtube', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  // Team Playbook Knowledge Base
+  listPlaybook: () => request<PlaybookEntry[]>('/api/playbook'),
+  createManualPlaybook: (body: {
+    title: string;
+    category: string;
+    summary: string;
+    grading_rules: string;
+    key_principles?: string[];
+  }) =>
+    request<PlaybookEntry>('/api/playbook/manual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  learnPlaybookFromYoutube: (body: {
+    youtube_url: string;
+    title?: string;
+    category: string;
+    start_ts?: string;
+    end_ts?: string;
+    focus_notes?: string;
+  }) =>
+    request<PlaybookEntry>('/api/playbook/learn-youtube', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  uploadPlaybookDoc: (file: File, title: string, category: string, focusNotes: string) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('title', title);
+    fd.append('category', category);
+    fd.append('focus_notes', focusNotes);
+    return request<PlaybookEntry>('/api/playbook/upload-doc', { method: 'POST', body: fd });
+  },
+  updatePlaybookEntry: (id: string, body: Partial<PlaybookEntry>) =>
+    request<PlaybookEntry>(`/api/playbook/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  deletePlaybookEntry: (id: string) => request<void>(`/api/playbook/${id}`, { method: 'DELETE' }),
 
   // Official GameStats Parser
   parseStatsCsv: (file: File) => {

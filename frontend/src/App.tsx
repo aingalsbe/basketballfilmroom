@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BookMarked,
   BookOpen,
   ChevronRight,
   Clapperboard,
@@ -12,13 +13,14 @@ import {
 import { api } from './api/client';
 import { DrillLibraryView } from './components/DrillLibraryView';
 import { NewSessionView } from './components/NewSessionView';
+import { PlaybookView } from './components/PlaybookView';
 import { RosterView } from './components/RosterView';
 import { SessionDetailView } from './components/SessionDetailView';
 import { SettingsView } from './components/SettingsView';
 import { gradeClass } from './types';
-import type { AppSettings, DrillTemplate, Player, SessionListItem } from './types';
+import type { AppSettings, DrillTemplate, PlaybookEntry, Player, SessionListItem } from './types';
 
-type Route = 'sessions' | 'new' | 'drills' | 'roster' | 'settings';
+type Route = 'sessions' | 'new' | 'drills' | 'playbook' | 'roster' | 'settings';
 
 export function App() {
   const [route, setRoute] = useState<Route>('new');
@@ -26,19 +28,22 @@ export function App() {
 
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [drills, setDrills] = useState<DrillTemplate[]>([]);
+  const [playbookEntries, setPlaybookEntries] = useState<PlaybookEntry[]>([]);
   const [players, setPlayers] = useState<Player[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sess, dr, pl, cfg] = await Promise.all([
+      const [sess, dr, pb, pl, cfg] = await Promise.all([
         api.listSessions(),
         api.listDrills(),
+        api.listPlaybook(),
         api.listRoster(),
         api.getSettings(),
       ]);
       setSessions(sess);
       setDrills(dr);
+      setPlaybookEntries(pb);
       setPlayers(pl);
       setSettings(cfg);
     } catch {
@@ -117,6 +122,17 @@ export function App() {
               }}
             >
               <BookOpen size={15} /> Drill Library ({drills.length})
+            </button>
+            <button
+              id="nav-playbook"
+              type="button"
+              className={`nav-tab ${route === 'playbook' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveSessionId(null);
+                setRoute('playbook');
+              }}
+            >
+              <BookMarked size={15} /> Playbook ({playbookEntries.length})
             </button>
             <button
               id="nav-roster"
@@ -240,6 +256,7 @@ export function App() {
         )}
 
         {route === 'drills' && <DrillLibraryView drills={drills} onRefresh={refreshAll} />}
+        {route === 'playbook' && <PlaybookView entries={playbookEntries} onRefresh={refreshAll} />}
         {route === 'roster' && <RosterView players={players} onRefresh={refreshAll} />}
         {route === 'settings' && <SettingsView settings={settings} onRefresh={refreshAll} />}
       </main>

@@ -181,6 +181,7 @@ class BasketballFilmSwarm:
         work_dir: Path,
         official_stats: dict | None = None,
         drill_library_names: list[str] | None = None,
+        playbook_context: str = "",
         on_progress: ProgressCallback | None = None,
     ) -> SwarmResult:
         def report(stage: str, pct: int, msg: str) -> None:
@@ -246,7 +247,7 @@ class BasketballFilmSwarm:
         async def _watch_one(win: VideoWindow) -> list[ObservedEventSchema]:
             nonlocal watched_done
             async with sem:
-                prompt = self._build_watcher_prompt(win, session_type, roster_prompt, leads)
+                prompt = self._build_watcher_prompt(win, session_type, roster_prompt, leads, playbook_context)
                 if win.use_remote_offset and shared_remote_uri:
                     out = await self.gemini.analyze_remote_video(
                         file_uri=shared_remote_uri,
@@ -331,7 +332,7 @@ class BasketballFilmSwarm:
             nonlocal graders_done
             async with scout_sem:
                 seg_events = [e.model_dump() for e in verified_events if e.segment_id == str(seg["id"])]
-                prompt = self._build_segment_grader_prompt(seg, seg_events, session_type)
+                prompt = self._build_segment_grader_prompt(seg, seg_events, session_type, playbook_context)
                 res = await self.gemini.generate_structured(
                     prompt,
                     SegmentGradeOutput,
@@ -369,6 +370,7 @@ class BasketballFilmSwarm:
                     player_events=p_events,
                     box_score=p_box,
                     season_avg=p_season,
+                    playbook_context=playbook_context,
                 )
                 res = await self.gemini.generate_structured(
                     prompt,
@@ -395,6 +397,7 @@ class BasketballFilmSwarm:
             player_reports=list(player_reports),
             official_stats=official_stats,
             drill_library_names=drill_library_names or [],
+            playbook_context=playbook_context,
         )
         team_summary = await self.gemini.generate_structured(
             hc_prompt,
@@ -418,6 +421,7 @@ class BasketballFilmSwarm:
         session_type: str,
         roster_prompt: str,
         leads: list[dict],
+        playbook_context: str = "",
     ) -> str:
         is_game_like = session_type == "game" or win.segment_type == "scrimmage"
         mode_instruction = (
@@ -433,6 +437,7 @@ class BasketballFilmSwarm:
         if leads and session_type == "game":
             lead_lines = [f"- #{l.get('player_num')} {l.get('player_name')}: {l.get('focus_area')} ({l.get('reason')})" for l in leads]
             lead_block = "\nOFFICIAL BOX-SCORE INVESTIGATION LEADS (look specifically for film showing WHY):\n" + "\n".join(lead_lines)
+        playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
 
         return f"""
 You are a high-school varsity basketball film analyst watching a Hudl sideline video clip.
@@ -443,24 +448,31 @@ Report event timestamps relative to the start of THIS clip (00:00 to {format_sec
 
 COACH PROMPT / WHAT TO LOOK FOR:
 {win.prompt or "Evaluate execution, defensive positioning, spacing, ball security, rebounding, and effort."}
-
+{playbook_block}
 {roster_prompt}
 {lead_block}
 
 Return structured JSON matching WatcherWindowOutput. Be honest and concise; do not invent plays that are not clearly visible.
 """.strip()
 
-    def _build_segment_grader_prompt(self, seg: dict, seg_events: list[dict], session_type: str) -> str:
+    def _build_segment_grader_prompt(
+        self,
+        seg: dict,
+        seg_events: list[dict],
+        session_type: str,
+        playbook_context: str = "",
+    ) -> str:
+        playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
         return f"""
 You are a Basketball Segment Grader Agent evaluating '{seg['drill_name']}' ({seg['start_ts']} - {seg['end_ts']}, type={seg.get('segment_type', 'drill')}, session={session_type}).
 Coach's rubric prompt: {seg.get('prompt') or 'Standard varsity execution, defense, spacing, and effort.'}
-
+{playbook_block}
 {CALIBRATED_RUBRIC_PROMPT}
 
 VERIFIED FILM EVENTS FOR THIS SEGMENT:
 {json.dumps(seg_events, indent=2)}
 
-Return SegmentGradeOutput with segment_id='{seg['id']}', drill_name='{seg['drill_name']}', segment_type='{seg.get('segment_type', 'drill')}', time_range='{seg['start_ts']}–{seg['end_ts']}', calibrated team_grade (A+ through F), estimated success_rate_pct (for drills), timestamped strengths, timestamped weak_points, and concrete coaching_adjustments.
+Return SegmentGradeOutput with segment_id='{seg['id']}', drill_name='{seg['drill_name']}', segment_type='{seg.get('segment_type', 'drill')}', time_range='{seg['start_ts']}–{seg['end_ts']}', calibrated team_grade (A+ through F), estimated success_rate_pct (for drills, or -1 if N/A), timestamped strengths, timestamped weak_points, and concrete coaching_adjustments.
 """.strip()
 
     def _build_player_scout_prompt(
@@ -471,12 +483,14 @@ Return SegmentGradeOutput with segment_id='{seg['id']}', drill_name='{seg['drill
         player_events: list[dict],
         box_score: dict | None,
         season_avg: dict | None,
+        playbook_context: str = "",
     ) -> str:
+        playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
         return f"""
 You are an Individual Basketball Player Scout Agent grading #{player.jersey} {player.full_name} (player_id={player.player_id}) for a {session_type.upper()} session.
 
 {CALIBRATED_RUBRIC_PROMPT}
-
+{playbook_block}
 If verified film events for this player are fewer than 2 AND official stats show all zeros (possible DNP), set overall_grade='N/A' and visibility_confidence='insufficient'.
 
 SESSION SEGMENTS & COACH PROMPTS:
@@ -502,12 +516,14 @@ Return PlayerReportCardOutput with player_id='{player.player_id}', player_name='
         player_reports: list[PlayerReportCardOutput],
         official_stats: dict | None,
         drill_library_names: list[str],
+        playbook_context: str = "",
     ) -> str:
+        playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
         return f"""
 You are the Head Coach Synthesizer Agent finalizing the '{title}' ({session_type.upper()}) Team Summary.
 
 {CALIBRATED_RUBRIC_PROMPT}
-
+{playbook_block}
 TASK:
 1. Perform a cross-player calibration check so the team grade and individual player grades are internally consistent.
 2. Produce an executive summary, top 3 team strengths, top 3 priority weak points (all with exact timestamps), team statistical summary, roster grade rollup, and 3 concrete Next-Practice Recommendations referencing drills from the coach's Drill Library where relevant.

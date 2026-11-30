@@ -57,12 +57,20 @@ class PlayerOut(BaseModel):
 # Drill Library Schemas
 # ---------------------------------------------------------------------------
 
+class DrillReference(BaseModel):
+    source_type: str = "youtube"
+    url: str = ""
+    title: str = ""
+    notes: str = ""
+
+
 class DrillCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=140)
     category: str = "Defense"
     segment_type: Literal["drill", "scrimmage"] = "drill"
     default_prompt: str = Field(..., min_length=1)
     default_court_zone: CourtZone = "full"
+    source_references: list[DrillReference] = Field(default_factory=list)
 
 
 class DrillUpdate(BaseModel):
@@ -71,6 +79,7 @@ class DrillUpdate(BaseModel):
     segment_type: Literal["drill", "scrimmage"] | None = None
     default_prompt: str | None = None
     default_court_zone: CourtZone | None = None
+    append_reference: DrillReference | None = None
 
 
 class DrillOut(BaseModel):
@@ -80,8 +89,97 @@ class DrillOut(BaseModel):
     segment_type: str
     default_prompt: str
     default_court_zone: str
+    source_references_json: list[dict] | None = None
     version: int
     usage_count: int
+    updated_at: dt.datetime
+
+    model_config = {"from_attributes": True}
+
+
+class TeachingCue(BaseModel):
+    timestamp: str
+    cue: str
+    why_it_matters: str
+
+
+class DrillEnhancementOutput(BaseModel):
+    suggested_drill_name: str
+    video_summary: str
+    teaching_cues: list[TeachingCue] = Field(default_factory=list)
+    a_grade_indicators: list[str] = Field(default_factory=list)
+    red_flag_breakdowns: list[str] = Field(default_factory=list)
+    enhanced_prompt: str
+
+
+class DrillLearnYouTubeRequest(BaseModel):
+    youtube_url: str = Field(..., min_length=8)
+    drill_id: str | None = None
+    drill_name: str = ""
+    existing_prompt: str = ""
+    start_ts: str = ""
+    end_ts: str = ""
+    focus_notes: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Team Playbook Knowledge Base Schemas
+# ---------------------------------------------------------------------------
+
+class PlaybookExtractionOutput(BaseModel):
+    suggested_title: str
+    summary: str
+    key_principles: list[str] = Field(default_factory=list)
+    a_grade_indicators: list[str] = Field(default_factory=list)
+    red_flag_breakdowns: list[str] = Field(default_factory=list)
+    grading_rules: str
+
+
+class PlaybookManualCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=180)
+    category: str = "Philosophy"
+    summary: str = ""
+    key_principles: list[str] = Field(default_factory=list)
+    a_grade_indicators: list[str] = Field(default_factory=list)
+    red_flag_breakdowns: list[str] = Field(default_factory=list)
+    grading_rules: str = Field(..., min_length=1)
+    active: bool = True
+
+
+class PlaybookYouTubeRequest(BaseModel):
+    youtube_url: str = Field(..., min_length=8)
+    title: str = ""
+    category: str = "Philosophy"
+    start_ts: str = ""
+    end_ts: str = ""
+    focus_notes: str = ""
+
+
+class PlaybookUpdate(BaseModel):
+    title: str | None = None
+    category: str | None = None
+    summary: str | None = None
+    key_principles_json: list[str] | None = None
+    a_grade_indicators_json: list[str] | None = None
+    red_flag_breakdowns_json: list[str] | None = None
+    grading_rules: str | None = None
+    active: bool | None = None
+
+
+class PlaybookEntryOut(BaseModel):
+    id: str
+    title: str
+    category: str
+    source_type: str
+    source_label: str
+    summary: str
+    key_principles_json: list[str]
+    a_grade_indicators_json: list[str]
+    red_flag_breakdowns_json: list[str]
+    grading_rules: str
+    diagram_count: int
+    active: bool
+    created_at: dt.datetime
     updated_at: dt.datetime
 
     model_config = {"from_attributes": True}
