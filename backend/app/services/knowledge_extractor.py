@@ -41,19 +41,34 @@ def normalize_youtube_url(url: str) -> str:
 
 
 def build_youtube_part(youtube_url: str, start_ts: str = "", end_ts: str = ""):
-    """Create a Gemini native YouTube file_data Part with optional start/end offset."""
+    """Create a Gemini native YouTube file_data Part with optional start/end offset.
+
+    Uses Agentic Video Understanding (`media_processing="AGENTIC"`) for full/long YouTube videos
+    so Gemini navigates transcripts & key frames on demand (up to 88% fewer tokens & much faster),
+    and `STATIC` mode when the coach specifies a short clipped interval (<= 5 min).
+    """
     from google.genai import types
 
     canonical = normalize_youtube_url(youtube_url)
     meta_kwargs: dict = {}
+    start_s: float | None = None
+    end_s: float | None = None
     if start_ts.strip():
-        meta_kwargs["start_offset"] = f"{int(round(parse_timestamp_to_seconds(start_ts)))}s"
+        start_s = parse_timestamp_to_seconds(start_ts)
+        meta_kwargs["start_offset"] = f"{int(round(start_s))}s"
     if end_ts.strip():
-        meta_kwargs["end_offset"] = f"{int(round(parse_timestamp_to_seconds(end_ts)))}s"
+        end_s = parse_timestamp_to_seconds(end_ts)
+        meta_kwargs["end_offset"] = f"{int(round(end_s))}s"
+
+    is_short_clip = start_s is not None and end_s is not None and 0 < (end_s - start_s) <= 300
+    processing_mode = (
+        types.MediaProcessing.STATIC if is_short_clip else types.MediaProcessing.AGENTIC
+    )
 
     return types.Part(
         file_data=types.FileData(file_uri=canonical, mime_type="video/mp4"),
         video_metadata=types.VideoMetadata(**meta_kwargs) if meta_kwargs else None,
+        media_processing=processing_mode,
     )
 
 
@@ -216,7 +231,7 @@ OUTPUT REQUIREMENTS (strict JSON matching DrillEnhancementOutput):
             model=settings.gemini_flash_model,
             label="drill-learn-youtube",
             media_resolution="MEDIUM",
-            thinking_level=settings.gemini_watcher_thinking,
+            thinking_level="LOW",
         )
 
     async def extract_playbook_from_youtube(
@@ -251,7 +266,7 @@ OUTPUT REQUIREMENTS (strict JSON matching DrillEnhancementOutput):
             model=settings.gemini_flash_model,
             label="playbook-youtube",
             media_resolution="MEDIUM",
-            thinking_level=settings.gemini_watcher_thinking,
+            thinking_level="LOW",
         )
 
     async def extract_playbook_from_pdf(

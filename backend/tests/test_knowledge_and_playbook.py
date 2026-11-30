@@ -91,6 +91,11 @@ def test_normalize_youtube_url_and_build_part():
     assert dumped["file_data"]["mime_type"] == "video/mp4"
     assert dumped["video_metadata"]["start_offset"] == "75s"
     assert dumped["video_metadata"]["end_offset"] == "270s"
+    assert str(dumped["media_processing"]).upper().endswith("STATIC")
+
+    full_part = build_youtube_part("https://youtu.be/abcDEF_12-9")
+    full_dumped = full_part.model_dump(exclude_none=True)
+    assert str(full_dumped["media_processing"]).upper().endswith("AGENTIC")
 
 
 def test_extract_docx_text_tables_and_embedded_diagrams():
