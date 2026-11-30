@@ -213,10 +213,10 @@ OUTPUT REQUIREMENTS (strict JSON matching DrillEnhancementOutput):
         return await self.gemini.analyze_multimodal_parts(
             contents=[yt_part, prompt],
             response_schema=DrillEnhancementOutput,
-            model=settings.gemini_pro_model,
+            model=settings.gemini_flash_model,
             label="drill-learn-youtube",
             media_resolution="MEDIUM",
-            thinking_level=settings.gemini_grader_thinking,
+            thinking_level=settings.gemini_watcher_thinking,
         )
 
     async def extract_playbook_from_youtube(
@@ -248,10 +248,10 @@ OUTPUT REQUIREMENTS (strict JSON matching DrillEnhancementOutput):
         return await self.gemini.analyze_multimodal_parts(
             contents=[yt_part, prompt],
             response_schema=PlaybookExtractionOutput,
-            model=settings.gemini_pro_model,
+            model=settings.gemini_flash_model,
             label="playbook-youtube",
             media_resolution="MEDIUM",
-            thinking_level=settings.gemini_grader_thinking,
+            thinking_level=settings.gemini_watcher_thinking,
         )
 
     async def extract_playbook_from_pdf(

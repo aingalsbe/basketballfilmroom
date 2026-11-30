@@ -6,7 +6,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from app.db import get_db
+from app.db import SessionLocal, get_db
 from app.models import PlaybookEntry
 from app.schemas import (
     PlaybookEntryOut,
@@ -15,6 +15,7 @@ from app.schemas import (
     PlaybookYouTubeRequest,
 )
 from app.services.knowledge_extractor import KnowledgeExtractor, normalize_youtube_url
+from app.services.knowledge_jobs import get_knowledge_job, start_knowledge_job
 
 router = APIRouter(prefix="/api/playbook", tags=["playbook"])
 
@@ -87,6 +88,46 @@ async def learn_playbook_from_youtube(payload: PlaybookYouTubeRequest, db: Sessi
     return entry
 
 
+@router.post("/learn-youtube/jobs", status_code=202)
+async def start_learn_playbook_youtube_job(payload: PlaybookYouTubeRequest):
+    """Start YouTube playbook extraction asynchronously so reverse proxies never time out (HTTP 504)."""
+    try:
+        canonical = normalize_youtube_url(payload.youtube_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def _run():
+        extractor = KnowledgeExtractor()
+        extracted = await extractor.extract_playbook_from_youtube(
+            youtube_url=canonical,
+            title=payload.title,
+            category=payload.category,
+            start_ts=payload.start_ts,
+            end_ts=payload.end_ts,
+            focus_notes=payload.focus_notes,
+        )
+        with SessionLocal() as db:
+            entry = PlaybookEntry(
+                title=(payload.title.strip() or extracted.suggested_title),
+                category=payload.category.strip() or "Philosophy",
+                source_type="youtube",
+                source_label=canonical,
+                summary=extracted.summary,
+                key_principles_json=extracted.key_principles,
+                a_grade_indicators_json=extracted.a_grade_indicators,
+                red_flag_breakdowns_json=extracted.red_flag_breakdowns,
+                grading_rules=extracted.grading_rules,
+                diagram_count=0,
+                active=True,
+            )
+            db.add(entry)
+            db.commit()
+            db.refresh(entry)
+            return PlaybookEntryOut.model_validate(entry).model_dump(mode="json")
+
+    return start_knowledge_job(_run, initial_message="Watching YouTube video & extracting playbook rules...")
+
+
 @router.post("/upload-doc", response_model=PlaybookEntryOut, status_code=201)
 async def upload_playbook_document(
     file: UploadFile = File(...),
@@ -148,6 +189,77 @@ async def upload_playbook_document(
     db.commit()
     db.refresh(entry)
     return entry
+
+
+@router.post("/upload-doc/jobs", status_code=202)
+async def start_upload_playbook_doc_job(
+    file: UploadFile = File(...),
+    title: str = Form(default=""),
+    category: str = Form(default="Offense"),
+    focus_notes: str = Form(default=""),
+):
+    """Start PDF/Word (.docx) playbook extraction asynchronously so large playbooks never hit HTTP 504."""
+    filename = Path(file.filename or "playbook").name
+    ext = Path(filename).suffix.lower()
+    if ext not in (".pdf", ".docx"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported playbook file format. Please upload a .pdf or .docx Word document.",
+        )
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded playbook file is empty.")
+
+    async def _run():
+        extractor = KnowledgeExtractor()
+        if ext == ".pdf":
+            extracted, diagram_count = await extractor.extract_playbook_from_pdf(
+                pdf_bytes=raw,
+                filename=filename,
+                title=title,
+                category=category,
+                focus_notes=focus_notes,
+            )
+            source_type = "pdf"
+        else:
+            extracted, diagram_count = await extractor.extract_playbook_from_docx(
+                docx_bytes=raw,
+                filename=filename,
+                title=title,
+                category=category,
+                focus_notes=focus_notes,
+            )
+            source_type = "docx"
+
+        with SessionLocal() as db:
+            entry = PlaybookEntry(
+                title=(title.strip() or extracted.suggested_title or Path(filename).stem),
+                category=category.strip() or "Offense",
+                source_type=source_type,
+                source_label=filename,
+                summary=extracted.summary,
+                key_principles_json=extracted.key_principles,
+                a_grade_indicators_json=extracted.a_grade_indicators,
+                red_flag_breakdowns_json=extracted.red_flag_breakdowns,
+                grading_rules=extracted.grading_rules,
+                diagram_count=diagram_count,
+                active=True,
+            )
+            db.add(entry)
+            db.commit()
+            db.refresh(entry)
+            return PlaybookEntryOut.model_validate(entry).model_dump(mode="json")
+
+    return start_knowledge_job(_run, initial_message=f"Inspecting diagrams & wording in {filename}...")
+
+
+@router.get("/jobs/{job_id}")
+def get_playbook_job(job_id: str):
+    job = get_knowledge_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Playbook extraction job not found.")
+    return job
 
 
 @router.patch("/{entry_id}", response_model=PlaybookEntryOut)

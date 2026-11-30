@@ -14,7 +14,8 @@ from app.schemas import (
     DrillOut,
     DrillUpdate,
 )
-from app.services.knowledge_extractor import KnowledgeExtractor
+from app.services.knowledge_extractor import KnowledgeExtractor, normalize_youtube_url
+from app.services.knowledge_jobs import get_knowledge_job, start_knowledge_job
 
 router = APIRouter(prefix="/api/drills", tags=["drills"])
 
@@ -81,6 +82,46 @@ async def learn_drill_from_youtube(payload: DrillLearnYouTubeRequest, db: Sessio
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"YouTube analysis failed: {exc}") from exc
+
+
+@router.post("/learn-youtube/jobs", status_code=202)
+async def start_learn_drill_youtube_job(payload: DrillLearnYouTubeRequest, db: Session = Depends(get_db)):
+    """Start YouTube drill analysis asynchronously so reverse proxies never time out (HTTP 504)."""
+    try:
+        canonical_url = normalize_youtube_url(payload.youtube_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    drill_name = payload.drill_name.strip()
+    existing_prompt = payload.existing_prompt.strip()
+    if payload.drill_id:
+        existing = db.get(DrillTemplate, payload.drill_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Target drill not found.")
+        drill_name = drill_name or existing.name
+        existing_prompt = existing_prompt or existing.default_prompt
+
+    async def _run():
+        extractor = KnowledgeExtractor()
+        out = await extractor.learn_drill_from_youtube(
+            youtube_url=canonical_url,
+            drill_name=drill_name,
+            existing_prompt=existing_prompt,
+            start_ts=payload.start_ts,
+            end_ts=payload.end_ts,
+            focus_notes=payload.focus_notes,
+        )
+        return out.model_dump(mode="json")
+
+    return start_knowledge_job(_run, initial_message="Watching & listening to YouTube coaching video...")
+
+
+@router.get("/learn-youtube/jobs/{job_id}")
+def get_learn_drill_youtube_job(job_id: str):
+    job = get_knowledge_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="YouTube analysis job not found.")
+    return job
 
 
 @router.patch("/{drill_id}", response_model=DrillOut)

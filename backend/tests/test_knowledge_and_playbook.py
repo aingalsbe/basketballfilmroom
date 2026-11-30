@@ -316,3 +316,76 @@ def test_drill_youtube_learning_and_playbook_endpoints(monkeypatch):
                 client.delete(f"/api/drills/{created_drill_id}")
             for pb_id in created_playbook_ids:
                 client.delete(f"/api/playbook/{pb_id}")
+
+
+def test_async_knowledge_jobs_prevent_gateway_timeouts(monkeypatch):
+    """Verify non-blocking 202 job endpoints for Drill YouTube, Playbook YouTube, and Playbook Doc uploads."""
+    import time
+
+    monkeypatch.setattr("app.services.gemini_client.settings.gemini_api_key", "")
+    created_playbook_ids: list[str] = []
+
+    def _poll_until_done(client: TestClient, url: str) -> dict:
+        for _ in range(40):
+            res = client.get(url)
+            assert res.status_code == 200
+            body = res.json()
+            if body["status"] in ("ready", "failed"):
+                return body
+            time.sleep(0.05)
+        raise AssertionError(f"Job at {url} did not finish in time")
+
+    with TestClient(app) as client:
+        try:
+            # 1. Drill YouTube async job
+            start_drill = client.post(
+                "/api/drills/learn-youtube/jobs",
+                json={
+                    "youtube_url": "https://youtu.be/abcDEF_12-9",
+                    "drill_name": "Async Closeout Drill",
+                    "start_ts": "00:30",
+                    "end_ts": "03:00",
+                },
+            )
+            assert start_drill.status_code == 202
+            job_id = start_drill.json()["job_id"]
+            done_drill = _poll_until_done(client, f"/api/drills/learn-youtube/jobs/{job_id}")
+            assert done_drill["status"] == "ready"
+            assert done_drill["result"]["suggested_drill_name"] == "Async Closeout Drill"
+
+            # 2. Playbook YouTube async job
+            start_pb_yt = client.post(
+                "/api/playbook/learn-youtube/jobs",
+                json={
+                    "youtube_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "title": "Async YouTube Offense",
+                    "category": "Offense",
+                },
+            )
+            assert start_pb_yt.status_code == 202
+            done_pb_yt = _poll_until_done(client, f"/api/playbook/jobs/{start_pb_yt.json()['job_id']}")
+            assert done_pb_yt["status"] == "ready"
+            created_playbook_ids.append(done_pb_yt["result"]["id"])
+            assert done_pb_yt["result"]["source_type"] == "youtube"
+
+            # 3. Playbook .docx upload async job
+            docx_bytes = _build_sample_playbook_docx()
+            start_pb_doc = client.post(
+                "/api/playbook/upload-doc/jobs",
+                files={
+                    "file": (
+                        "async_playbook.docx",
+                        docx_bytes,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+                data={"title": "Async Docx Playbook", "category": "Offense"},
+            )
+            assert start_pb_doc.status_code == 202
+            done_pb_doc = _poll_until_done(client, f"/api/playbook/jobs/{start_pb_doc.json()['job_id']}")
+            assert done_pb_doc["status"] == "ready"
+            created_playbook_ids.append(done_pb_doc["result"]["id"])
+            assert done_pb_doc["result"]["diagram_count"] == 1
+        finally:
+            for pb_id in created_playbook_ids:
+                client.delete(f"/api/playbook/{pb_id}")

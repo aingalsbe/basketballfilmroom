@@ -45,6 +45,29 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+interface KnowledgeJobResponse<T> {
+  job_id: string;
+  status: 'running' | 'ready' | 'failed';
+  message: string;
+  result: T | null;
+  error: string | null;
+}
+
+async function pollKnowledgeJob<T>(pollUrl: string, timeoutMs = 600_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const job = await request<KnowledgeJobResponse<T>>(pollUrl);
+    if (job.status === 'ready' && job.result !== null) {
+      return job.result;
+    }
+    if (job.status === 'failed') {
+      throw new Error(job.error || job.message || 'Analysis job failed.');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error('Analysis timed out after 10 minutes. Try specifying a shorter Start–End timestamp range.');
+}
+
 export const api = {
   // Settings
   getSettings: () => request<AppSettings>('/api/settings'),
@@ -114,7 +137,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deleteDrill: (id: string) => request<void>(`/api/drills/${id}`, { method: 'DELETE' }),
-  learnDrillFromYoutube: (body: {
+  learnDrillFromYoutube: async (body: {
     youtube_url: string;
     drill_id?: string | null;
     drill_name?: string;
@@ -122,12 +145,14 @@ export const api = {
     start_ts?: string;
     end_ts?: string;
     focus_notes?: string;
-  }) =>
-    request<DrillEnhancementResult>('/api/drills/learn-youtube', {
+  }): Promise<DrillEnhancementResult> => {
+    const started = await request<{ job_id: string }>('/api/drills/learn-youtube/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    }),
+    });
+    return pollKnowledgeJob<DrillEnhancementResult>(`/api/drills/learn-youtube/jobs/${started.job_id}`);
+  },
 
   // Team Playbook Knowledge Base
   listPlaybook: () => request<PlaybookEntry[]>('/api/playbook'),
@@ -143,26 +168,37 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  learnPlaybookFromYoutube: (body: {
+  learnPlaybookFromYoutube: async (body: {
     youtube_url: string;
     title?: string;
     category: string;
     start_ts?: string;
     end_ts?: string;
     focus_notes?: string;
-  }) =>
-    request<PlaybookEntry>('/api/playbook/learn-youtube', {
+  }): Promise<PlaybookEntry> => {
+    const started = await request<{ job_id: string }>('/api/playbook/learn-youtube/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    }),
-  uploadPlaybookDoc: (file: File, title: string, category: string, focusNotes: string) => {
+    });
+    return pollKnowledgeJob<PlaybookEntry>(`/api/playbook/jobs/${started.job_id}`);
+  },
+  uploadPlaybookDoc: async (
+    file: File,
+    title: string,
+    category: string,
+    focusNotes: string,
+  ): Promise<PlaybookEntry> => {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('title', title);
     fd.append('category', category);
     fd.append('focus_notes', focusNotes);
-    return request<PlaybookEntry>('/api/playbook/upload-doc', { method: 'POST', body: fd });
+    const started = await request<{ job_id: string }>('/api/playbook/upload-doc/jobs', {
+      method: 'POST',
+      body: fd,
+    });
+    return pollKnowledgeJob<PlaybookEntry>(`/api/playbook/jobs/${started.job_id}`);
   },
   updatePlaybookEntry: (id: string, body: Partial<PlaybookEntry>) =>
     request<PlaybookEntry>(`/api/playbook/${id}`, {
