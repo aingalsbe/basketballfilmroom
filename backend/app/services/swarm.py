@@ -20,6 +20,7 @@ from app.config import settings
 from app.schemas import (
     BatchPlayerReportOutput,
     CategoryGrade,
+    CoarseActivityScanOutput,
     DrillBreakdownItem,
     KeyValueMetric,
     LetterGrade,
@@ -33,8 +34,14 @@ from app.schemas import (
     WatcherWindowOutput,
 )
 from app.services.gemini_client import GeminiClient
-from app.services.media_prep import VideoWindow, format_seconds_to_ts, parse_timestamp_to_seconds
+from app.services.media_prep import (
+    VideoWindow,
+    build_windows_from_active_intervals,
+    format_seconds_to_ts,
+    parse_timestamp_to_seconds,
+)
 from app.services.perception import PerceptionPipeline, Tier1FFmpegVLMPipeline
+from app.services.visual_roster import compose_roster_visual_key
 
 CALIBRATED_RUBRIC_PROMPT = """
 CALIBRATED A-F COACHING GRADING RUBRIC (DO NOT INFLATE GRADES):
@@ -137,6 +144,7 @@ class RosterEntry:
     jersey: str
     position: str = ""
     visual_notes: str = ""
+    photo_path: str = ""
 
 
 @dataclass
@@ -146,32 +154,110 @@ class SwarmResult:
     segment_grades: list[SegmentGradeOutput]
     player_reports: list[PlayerReportCardOutput]
     team_summary: TeamSummaryOutput
+    gemini_file_name: str = ""
+    gemini_file_uri: str = ""
 
 
 ProgressCallback = Callable[[str, int, str], None]
 
+OCR_LOOKALIKE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("1", "7"),
+    ("3", "8"),
+    ("5", "6"),
+    ("12", "21"),
+    ("4", "14"),
+    ("2", "12"),
+    ("13", "31"),
+    ("23", "32"),
+)
 
-def build_visual_roster_prompt(roster: list[RosterEntry], session_type: str) -> str:
+
+def _extract_dnp_jerseys(official_stats: dict | None, session_type: str) -> set[str]:
+    """Identify players with 0 minutes and 0 across all box-score categories in official GameStats.csv."""
+    if session_type != "game" or not isinstance(official_stats, dict):
+        return set()
+    dnp: set[str] = set()
+    for row in official_stats.get("players", []):
+        num = str(row.get("player_num", "")).lstrip("#").strip()
+        if num and not _has_meaningful_box_stats(row):
+            dnp.add(num)
+    return dnp
+
+
+def build_visual_roster_prompt(
+    roster: list[RosterEntry],
+    session_type: str,
+    our_jersey_color: str = "",
+    opponent_jersey_color: str = "",
+    first_half_basket: str = "",
+    dnp_jerseys: set[str] | None = None,
+    has_visual_key: bool = False,
+) -> str:
     label = "PRACTICE" if session_type == "practice" else "GAME"
-    lines = [f"ACTIVE {label} ROSTER (Map visible jersey numbers strictly to these players):"]
-    for p in roster:
+    dnp_set = dnp_jerseys or set()
+    lines: list[str] = []
+
+    if our_jersey_color or opponent_jersey_color or first_half_basket:
+        lines.append("UNIFORM & COURT ORIENTATION GROUNDING (CRITICAL FOR PLAYER ID):")
+        if our_jersey_color:
+            lines.append(f"- OUR TEAM UNIFORM: {our_jersey_color.upper()} jerseys. ONLY grade players wearing {our_jersey_color.upper()}.")
+        if opponent_jersey_color:
+            lines.append(
+                f"- OPPONENT UNIFORM: {opponent_jersey_color.upper()} jerseys. NEVER attribute an opponent player's jersey number to our roster!"
+            )
+        if first_half_basket:
+            lines.append(f"- 1ST HALF ATTACK BASKET: Our team attacks the {first_half_basket.upper()} basket in the 1st half (switches in 2nd half).")
+
+    if has_visual_key:
+        lines.append(
+            "ROSTER VISUAL KEY IMAGE ATTACHED: Use the attached labeled player portrait grid to match faces, hair, "
+            "height/build, sleeves, and shoes whenever jersey numbers are angled away from the Hudl camera."
+        )
+
+    lines.append(f"ACTIVE {label} ROSTER (Map visible jersey numbers strictly to these players):")
+    active_roster = [p for p in roster if p.jersey.lstrip("#").strip() not in dnp_set]
+    dnp_roster = [p for p in roster if p.jersey.lstrip("#").strip() in dnp_set]
+
+    for p in active_roster:
         extra = f" | {p.position}" if p.position else ""
         notes = f" | Visual cues: {p.visual_notes}" if p.visual_notes else ""
         lines.append(f"- #{p.jersey}: {p.full_name} (player_id={p.player_id}){extra}{notes}")
+
+    if dnp_roster:
+        dnp_list = ", ".join(f"#{p.jersey} {p.full_name}" for p in dnp_roster)
+        lines.append(f"DO NOT ATTRIBUTE (Official box score confirms DNP / 0 MIN in this game): {dnp_list}")
+
     lines.append(
-        "ATTRIBUTION SAFETY RULE: If a jersey number is blurry/occluded on the far sideline, set "
-        "confidence='low' and do NOT guess a player name."
+        "EVIDENCE-REQUIRED ATTRIBUTION RULE: For every player sighting, populate jersey_color_seen AND visual_cue_seen "
+        "(e.g., shoe color, arm sleeve, height, hair). Only set confidence='high' when jersey number + uniform color are clearly readable. "
+        "If occluded on the far sideline, set confidence='low' and do NOT guess a player name."
     )
     return "\n".join(lines)
+
+
+def _has_lookalike_collision(jersey: str, active_jerseys: set[str]) -> bool:
+    for a, b in OCR_LOOKALIKE_PAIRS:
+        if jersey == a and b in active_jerseys:
+            return True
+        if jersey == b and a in active_jerseys:
+            return True
+    return False
 
 
 def coordinate_and_verify_events(
     raw_events: list[ObservedEventSchema],
     roster: list[RosterEntry],
+    our_jersey_color: str = "",
+    opponent_jersey_color: str = "",
+    dnp_jerseys: set[str] | None = None,
 ) -> list[ObservedEventSchema]:
-    """Stage 2 Film Coordinator: deduplicate overlap windows & enforce strict Jersey + Confidence Gate."""
+    """Stage 2 Film Coordinator: deduplicate overlap windows & enforce Jersey + Color + DNP + Lookalike Confidence Gate."""
     by_jersey = {p.jersey.lstrip("#").strip(): p for p in roster}
     by_id = {p.player_id: p for p in roster}
+    dnp_set = dnp_jerseys or set()
+    active_jerseys = set(by_jersey.keys()) - dnp_set
+    opp_color_low = opponent_jersey_color.strip().lower()
+    our_color_low = our_jersey_color.strip().lower()
 
     gated: list[ObservedEventSchema] = []
     for ev in raw_events:
@@ -184,19 +270,41 @@ def coordinate_and_verify_events(
         verified_sightings: list[PlayerSighting] = []
         for s in ev.players_involved:
             cleaned_jersey = s.jersey_seen.lstrip("#").strip()
-            matched: RosterEntry | None = None
-            if s.player_id and s.player_id in by_id:
-                matched = by_id[s.player_id]
-            elif cleaned_jersey in by_jersey:
-                matched = by_jersey[cleaned_jersey]
+            seen_color = (s.jersey_color_seen or "").strip().lower()
+            seen_cue = (s.visual_cue_seen or "").strip()
 
-            # Confidence Gate: reject unknown jerseys and downgrade low-confidence attributions
-            if matched is None or s.confidence == "low":
+            # Uniform Color Gate: reject explicit opponent jersey color sightings
+            color_is_opponent = bool(
+                opp_color_low
+                and seen_color
+                and opp_color_low in seen_color
+                and (not our_color_low or our_color_low not in seen_color)
+            )
+
+            matched: RosterEntry | None = None
+            if not color_is_opponent:
+                if s.player_id and s.player_id in by_id:
+                    matched = by_id[s.player_id]
+                elif cleaned_jersey in by_jersey:
+                    matched = by_jersey[cleaned_jersey]
+
+            is_dnp = matched is not None and matched.jersey.lstrip("#").strip() in dnp_set
+            # OCR Lookalike Gate: if medium confidence & lookalike exists on roster with no visual tie-breaker cue, downgrade
+            is_ambiguous_lookalike = (
+                matched is not None
+                and s.confidence == "medium"
+                and not seen_cue
+                and _has_lookalike_collision(matched.jersey.lstrip("#").strip(), active_jerseys)
+            )
+
+            if matched is None or s.confidence == "low" or color_is_opponent or is_dnp or is_ambiguous_lookalike:
                 verified_sightings.append(
                     PlayerSighting(
                         player_id="",
                         player_name="Team / Unconfirmed Player",
                         jersey_seen=cleaned_jersey,
+                        jersey_color_seen=s.jersey_color_seen,
+                        visual_cue_seen=s.visual_cue_seen,
                         confidence="low",
                     )
                 )
@@ -206,6 +314,8 @@ def coordinate_and_verify_events(
                         player_id=matched.player_id,
                         player_name=matched.full_name,
                         jersey_seen=matched.jersey,
+                        jersey_color_seen=s.jersey_color_seen,
+                        visual_cue_seen=s.visual_cue_seen,
                         confidence=s.confidence,
                     )
                 )
@@ -221,7 +331,7 @@ def coordinate_and_verify_events(
         )
         gated.append(ev_copy)
 
-    # Sort chronologically and deduplicate events inside 10s overlap windows
+    # Sort chronologically and deduplicate events inside overlap windows
     gated.sort(key=lambda e: (e.segment_id, e.start_sec))
     deduped: list[ObservedEventSchema] = []
     for ev in gated:
@@ -240,6 +350,19 @@ def coordinate_and_verify_events(
     return deduped
 
 
+def group_overlapping_windows(windows: list[VideoWindow]) -> list[list[VideoWindow]]:
+    """Group windows sharing the exact same (start_sec, end_sec, court_zone) so dual-focus drills watch video ONCE."""
+    groups: dict[tuple[int, int, str], list[VideoWindow]] = {}
+    ordered_keys: list[tuple[int, int, str]] = []
+    for win in windows:
+        key = (int(round(win.start_sec)), int(round(win.end_sec)), win.court_zone)
+        if key not in groups:
+            groups[key] = []
+            ordered_keys.append(key)
+        groups[key].append(win)
+    return [groups[k] for k in ordered_keys]
+
+
 class BasketballFilmSwarm:
     """Orchestrates Stages 0–4 for both Game and Practice (including Scrimmage) sessions."""
 
@@ -250,6 +373,35 @@ class BasketballFilmSwarm:
     ) -> None:
         self.gemini = gemini or GeminiClient()
         self.perception = perception or Tier1FFmpegVLMPipeline()
+
+    async def _run_coarse_activity_scan(
+        self,
+        remote_uri: str,
+        session_type: str,
+        total_duration_sec: float,
+    ) -> CoarseActivityScanOutput | None:
+        """Pass 0: Cheap gemini-3.5-flash-lite AGENTIC scan to skip halftime, timeouts, and water breaks."""
+        prompt = f"""
+You are scanning a raw {session_type.upper()} basketball film ({format_seconds_to_ts(total_duration_sec)} total) to locate ACTIVE BASKETBALL PLAY intervals so we do not waste compute analyzing dead time.
+
+TASK:
+Identify contiguous [start_ts, end_ts] intervals of active basketball play (live possessions, drills, scrimmages).
+SKIP long dead time (>= 45 seconds): halftime, timeouts, water breaks, bench huddles, coach whiteboard talks, pre-game warmups, and post-game handshakes.
+
+Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:SS) and skipped_dead_time_summary.
+""".strip()
+        try:
+            return await self.gemini.analyze_remote_video(
+                file_uri=remote_uri,
+                prompt=prompt,
+                response_schema=CoarseActivityScanOutput,
+                model=settings.gemini_lite_model,
+                label="pass0-dead-time-scan",
+                media_processing="AGENTIC",
+                thinking_level="LOW",
+            )
+        except Exception:
+            return None
 
     async def run(
         self,
@@ -263,6 +415,10 @@ class BasketballFilmSwarm:
         drill_library_names: list[str] | None = None,
         playbook_context: str = "",
         report_style: str = "clipboard",
+        our_jersey_color: str = "",
+        opponent_jersey_color: str = "",
+        first_half_basket: str = "",
+        cached_remote_file: tuple[str, str] | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> SwarmResult:
         def report(stage: str, pct: int, msg: str) -> None:
@@ -276,7 +432,7 @@ class BasketballFilmSwarm:
         report("slicing", 12, "Preparing video windows and resolving active roster jersey map...")
 
         def _on_slice_progress(done: int, total: int, msg: str) -> None:
-            pct = 12 + int((done / max(1, total)) * 17)  # 12% -> 29%
+            pct = 12 + int((done / max(1, total)) * 14)  # 12% -> 26%
             report("slicing", pct, msg)
 
         windows = await asyncio.to_thread(
@@ -300,70 +456,149 @@ class BasketballFilmSwarm:
                 report=report,
             )
 
-        roster_prompt = build_visual_roster_prompt(roster, session_type)
+        dnp_jerseys = _extract_dnp_jerseys(official_stats, session_type)
+        # Compose optional 1-image Roster Visual Key PNG (~258 tokens) if any active player has a reference photo
+        visual_key_png = await asyncio.to_thread(
+            compose_roster_visual_key,
+            [
+                {
+                    "full_name": p.full_name,
+                    "jersey": p.jersey,
+                    "position": p.position,
+                    "visual_notes": p.visual_notes,
+                    "photo_path": p.photo_path,
+                }
+                for p in roster
+                if p.jersey.lstrip("#").strip() not in dnp_jerseys
+            ],
+            session_type,
+            our_jersey_color,
+        )
+
+        roster_prompt = build_visual_roster_prompt(
+            roster=roster,
+            session_type=session_type,
+            our_jersey_color=our_jersey_color,
+            opponent_jersey_color=opponent_jersey_color,
+            first_half_basket=first_half_basket,
+            dnp_jerseys=dnp_jerseys,
+            has_visual_key=bool(visual_key_png),
+        )
         leads = (official_stats or {}).get("investigation_leads", [])
 
-        # Stage 1 — Parallel Video Watchers (Gemini 3.8 Flash + custom FPS + HIGH resolution)
-        total_windows = len(windows)
-        watched_done = 0
-        shared_remote_name: str | None = None
-        shared_remote_uri: str | None = None
-
+        # Stage 1 — Upload Once (or reuse 48h cached Gemini File URI) + Optional Pass 0 Dead-Time Filter
+        shared_remote_name = ""
+        shared_remote_uri = ""
         needs_shared_upload = any(w.use_remote_offset for w in windows)
         if needs_shared_upload and video_path is not None:
-            report(
-                "watching",
-                28,
-                f"Uploading {video_path.name} once to Gemini Files API for zero-CPU offset analysis...",
-            )
-            shared_remote_name, shared_remote_uri = await self.gemini.upload_video_file(video_path)
+            if cached_remote_file and cached_remote_file[1]:
+                shared_remote_name, shared_remote_uri = cached_remote_file
+                report("watching", 27, f"Reusing cached Gemini upload for {video_path.name} (instant start)...")
+            else:
+                report(
+                    "watching",
+                    26,
+                    f"Uploading {video_path.name} once to Gemini Files API for zero-CPU offset analysis...",
+                )
+                shared_remote_name, shared_remote_uri = await self.gemini.upload_video_file(video_path)
 
+            # Pass 0: On long unsegmented full-court film (> 10 min), skip halftime/timeouts via gemini-3.5-flash-lite AGENTIC
+            total_span_sec = max((w.end_sec for w in windows), default=0.0)
+            if (
+                settings.enable_dead_time_filter
+                and not segments
+                and total_span_sec >= 600.0
+                and shared_remote_uri
+            ):
+                report(
+                    "watching",
+                    28,
+                    f"Pass 0: Scanning with {settings.gemini_lite_model} (Agentic) to skip dead time & breaks...",
+                )
+                scan = await self._run_coarse_activity_scan(shared_remote_uri, session_type, total_span_sec)
+                if scan and scan.active_intervals:
+                    filtered_windows = build_windows_from_active_intervals(
+                        intervals=[i.model_dump() for i in scan.active_intervals],
+                        session_type=session_type,
+                        total_duration_sec=total_span_sec,
+                        source_video=video_path,
+                        base_segment={
+                            "id": "full-game",
+                            "drill_name": title,
+                            "segment_type": "game_quarter" if session_type == "game" else "scrimmage",
+                            "prompt": "",
+                        },
+                    )
+                    if filtered_windows and len(filtered_windows) < len(windows):
+                        windows = filtered_windows
+
+        # Deduplicate identical (start_sec, end_sec, court_zone) windows (e.g., 2 drills on same clip -> 1 Watcher call!)
+        window_groups = group_overlapping_windows(windows)
+        total_groups = len(window_groups)
+        groups_done = 0
+        dedupe_note = f" (merged from {len(windows)} overlapping slots)" if len(window_groups) < len(windows) else ""
         report(
             "watching",
             30,
-            f"Stage 1: Running {total_windows} {settings.gemini_flash_model} watchers ({settings.gemini_video_fps:g} FPS, {settings.gemini_video_resolution} res)...",
+            f"Stage 1: Running {total_groups} {settings.gemini_flash_model} watcher(s){dedupe_note}...",
         )
         sem = asyncio.Semaphore(settings.max_parallel_watchers)
 
-        async def _watch_one(win: VideoWindow) -> list[ObservedEventSchema]:
-            nonlocal watched_done
+        async def _watch_group(group: list[VideoWindow]) -> list[ObservedEventSchema]:
+            nonlocal groups_done
+            primary = group[0]
             async with sem:
-                prompt = self._build_watcher_prompt(win, session_type, roster_prompt, leads, playbook_context)
-                if win.use_remote_offset and shared_remote_uri:
+                if len(group) == 1:
+                    prompt = self._build_watcher_prompt(primary, session_type, roster_prompt, leads, playbook_context)
+                else:
+                    prompt = self._build_multi_segment_watcher_prompt(group, session_type, roster_prompt, leads, playbook_context)
+
+                # Adaptive resolution: half-court cropped clips zoom 1.72x closer -> MEDIUM resolution saves ~45% tokens
+                win_resolution = (
+                    settings.gemini_half_court_resolution
+                    if primary.court_zone in ("left_half", "right_half")
+                    else settings.gemini_video_resolution
+                )
+
+                if primary.use_remote_offset and shared_remote_uri:
                     out = await self.gemini.analyze_remote_video(
                         file_uri=shared_remote_uri,
                         prompt=prompt,
                         response_schema=WatcherWindowOutput,
                         model=settings.gemini_flash_model,
-                        label=f"offset:{win.segment_name}:{int(win.start_sec)}-{int(win.end_sec)}s",
+                        label=f"offset:{primary.segment_name}:{int(primary.start_sec)}-{int(primary.end_sec)}s",
                         fps=settings.gemini_video_fps,
-                        start_sec=win.start_sec,
-                        end_sec=win.end_sec,
-                        media_resolution=settings.gemini_video_resolution,
+                        start_sec=primary.start_sec,
+                        end_sec=primary.end_sec,
+                        media_resolution=win_resolution,
                         thinking_level=settings.gemini_watcher_thinking,
+                        reference_image_bytes=visual_key_png,
                     )
                 else:
                     out = await self.gemini.analyze_video_window(
-                        video_path=win.clip_path,
+                        video_path=primary.clip_path,
                         prompt=prompt,
                         response_schema=WatcherWindowOutput,
                         model=settings.gemini_flash_model,
                         fps=settings.gemini_video_fps,
-                        media_resolution=settings.gemini_video_resolution,
+                        media_resolution=win_resolution,
                         thinking_level=settings.gemini_watcher_thinking,
+                        reference_image_bytes=visual_key_png,
                     )
+
+                seg_by_id = {w.segment_id: w for w in group}
                 adjusted: list[ObservedEventSchema] = []
                 for ev in out.events:
-                    # Convert window-local timestamps to absolute Hudl MP4 timestamps
+                    target_win = seg_by_id.get(ev.segment_id, primary) if len(group) > 1 else primary
                     local_start = parse_timestamp_to_seconds(ev.start_ts)
                     local_end = parse_timestamp_to_seconds(ev.end_ts)
-                    abs_start = win.start_sec + local_start if local_start < (win.end_sec - win.start_sec + 5) else local_start
-                    abs_end = win.start_sec + local_end if local_end < (win.end_sec - win.start_sec + 5) else local_end
+                    abs_start = target_win.start_sec + local_start if local_start < (target_win.end_sec - target_win.start_sec + 5) else local_start
+                    abs_end = target_win.start_sec + local_end if local_end < (target_win.end_sec - target_win.start_sec + 5) else local_end
                     adjusted.append(
                         ev.model_copy(
                             update={
-                                "segment_id": win.segment_id,
-                                "segment_name": win.segment_name,
+                                "segment_id": target_win.segment_id,
+                                "segment_name": target_win.segment_name,
                                 "start_sec": abs_start,
                                 "end_sec": max(abs_start, abs_end),
                                 "start_ts": format_seconds_to_ts(abs_start),
@@ -371,26 +606,28 @@ class BasketballFilmSwarm:
                             }
                         )
                     )
-                watched_done += 1
-                pct = 30 + int((watched_done / max(1, total_windows)) * 24)  # 30% -> 54%
+                groups_done += 1
+                pct = 30 + int((groups_done / max(1, total_groups)) * 24)  # 30% -> 54%
+                label_names = " + ".join(w.segment_name for w in group)
                 report(
                     "watching",
                     pct,
-                    f"Stage 1: Analyzed {watched_done}/{total_windows} video windows ({win.segment_name})...",
+                    f"Stage 1: Analyzed {groups_done}/{total_groups} video windows ({label_names})...",
                 )
                 return adjusted
 
-        try:
-            watcher_results = await asyncio.gather(*[_watch_one(w) for w in windows])
-        finally:
-            if shared_remote_name:
-                await self.gemini.delete_remote_file(shared_remote_name)
-
+        watcher_results = await asyncio.gather(*[_watch_group(g) for g in window_groups])
         raw_events = [ev for group in watcher_results for ev in group]
 
-        # Stage 2 — Film Coordinator (Dedupe & Jersey/Confidence Gate)
+        # Stage 2 — Film Coordinator (Dedupe & Jersey + Uniform Color + DNP + Lookalike Confidence Gate)
         report("verifying", 56, f"Stage 2: Film Coordinator verifying {len(raw_events)} observed events...")
-        verified_events = coordinate_and_verify_events(raw_events, roster)
+        verified_events = coordinate_and_verify_events(
+            raw_events,
+            roster,
+            our_jersey_color=our_jersey_color,
+            opponent_jersey_color=opponent_jersey_color,
+            dnp_jerseys=dnp_jerseys,
+        )
 
         # Stage 3 — Parallel Specialist Graders (MEDIUM thinking + DNP fast-path + batched player scouting)
         scout_sem = asyncio.Semaphore(settings.max_parallel_scouts)
@@ -567,7 +804,23 @@ class BasketballFilmSwarm:
             segment_grades=list(segment_grades),
             player_reports=list(player_reports),
             team_summary=team_summary,
+            gemini_file_name=shared_remote_name,
+            gemini_file_uri=shared_remote_uri,
         )
+
+    def _format_scrimmage_teams_block(self, scrimmage_teams: dict | None) -> str:
+        if not isinstance(scrimmage_teams, dict):
+            return ""
+        dark = str(scrimmage_teams.get("dark") or "").strip()
+        light = str(scrimmage_teams.get("light") or "").strip()
+        if not dark and not light:
+            return ""
+        parts = ["SCRIMMAGE PENNY / JERSEY TEAMS:"]
+        if dark:
+            parts.append(f"- DARK jerseys/pennies: {dark}")
+        if light:
+            parts.append(f"- LIGHT/WHITE jerseys/pennies: {light}")
+        return "\n" + "\n".join(parts) + "\n"
 
     def _build_watcher_prompt(
         self,
@@ -592,6 +845,7 @@ class BasketballFilmSwarm:
             lead_lines = [f"- #{l.get('player_num')} {l.get('player_name')}: {l.get('focus_area')} ({l.get('reason')})" for l in leads]
             lead_block = "\nOFFICIAL BOX-SCORE INVESTIGATION LEADS (look specifically for film showing WHY):\n" + "\n".join(lead_lines)
         playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
+        scrimmage_block = self._format_scrimmage_teams_block(win.scrimmage_teams)
 
         return f"""
 You are a high-school varsity basketball film analyst watching a Hudl sideline video clip.
@@ -602,11 +856,51 @@ Report event timestamps relative to the start of THIS clip (00:00 to {format_sec
 
 COACH PROMPT / WHAT TO LOOK FOR:
 {win.prompt or "Evaluate execution, defensive positioning, spacing, ball security, rebounding, and effort."}
-{playbook_block}
+{scrimmage_block}{playbook_block}
 {roster_prompt}
 {lead_block}
 
-Return structured JSON matching WatcherWindowOutput. Be honest and concise; do not invent plays that are not clearly visible.
+Return structured JSON matching WatcherWindowOutput. Populate jersey_color_seen, visual_cue_seen, and court_side for each event. Be honest and concise; do not invent plays that are not clearly visible.
+""".strip()
+
+    def _build_multi_segment_watcher_prompt(
+        self,
+        group: list[VideoWindow],
+        session_type: str,
+        roster_prompt: str,
+        leads: list[dict],
+        playbook_context: str = "",
+    ) -> str:
+        """Single Watcher pass for 2+ drills sharing the exact same video window & court zone (cuts video tokens 50%+)."""
+        primary = group[0]
+        rubric_lines = []
+        scrimmage_blocks: list[str] = []
+        for idx, win in enumerate(group, start=1):
+            rubric_lines.append(
+                f"{idx}. segment_id='{win.segment_id}' | Drill: '{win.segment_name}' ({win.segment_type})\n"
+                f"   Prompt: {win.prompt or 'Evaluate execution, positioning, spacing, and effort.'}"
+            )
+            sb = self._format_scrimmage_teams_block(win.scrimmage_teams)
+            if sb and sb not in scrimmage_blocks:
+                scrimmage_blocks.append(sb)
+        playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
+        lead_block = ""
+        if leads and session_type == "game":
+            lead_lines = [f"- #{l.get('player_num')} {l.get('player_name')}: {l.get('focus_area')} ({l.get('reason')})" for l in leads]
+            lead_block = "\nOFFICIAL BOX-SCORE INVESTIGATION LEADS:\n" + "\n".join(lead_lines)
+
+        return f"""
+You are a high-school varsity basketball film analyst watching a Hudl sideline video clip covering {format_seconds_to_ts(primary.start_sec)} to {format_seconds_to_ts(primary.end_sec)}.
+Report event timestamps relative to the start of THIS clip (00:00 to {format_seconds_to_ts(primary.end_sec - primary.start_sec)}).
+
+MULTI-DRILL FOCUS: The coach wants to evaluate {len(group)} overlapping rubrics on this SAME clip.
+For every observed event you emit, set `segment_id` to the exact segment_id below that the event belongs to:
+{chr(10).join(rubric_lines)}
+{"".join(scrimmage_blocks)}{playbook_block}
+{roster_prompt}
+{lead_block}
+
+Return structured JSON matching WatcherWindowOutput. Populate segment_id, jersey_color_seen, visual_cue_seen, and court_side for each event.
 """.strip()
 
     def _build_segment_grader_prompt(

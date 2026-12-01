@@ -15,13 +15,16 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_flash_model: str = "gemini-3.8-flash"
     gemini_pro_model: str = "gemini-3.8-flash"
+    gemini_lite_model: str = "gemini-3.5-flash-lite"  # Pass 0 coarse dead-time scanner (2.5x cheaper)
     gemini_fallback_model: str = "gemini-3.6-flash"
     gemini_video_fps: float = 2.0            # Override 1 FPS default for fast basketball action
-    gemini_video_resolution: str = "HIGH"    # LOW | MEDIUM | HIGH (HIGH sharpens distant Hudl jerseys)
+    gemini_video_resolution: str = "HIGH"    # Full-court resolution (HIGH sharpens distant Hudl jerseys)
+    gemini_half_court_resolution: str = "MEDIUM"  # Half-court crops already zoom 1.72x -> ~45% fewer tokens
     gemini_watcher_thinking: str = "MEDIUM"  # LOW | MEDIUM | HIGH
     gemini_stage3_thinking: str = "MEDIUM"   # Stage 3 Segment Graders & Player Scouts (fast & crisp)
     gemini_grader_thinking: str = "HIGH"     # Stage 4 Head Coach Synthesizer & Playbook synthesis
     gemini_direct_upload_max_mb: int = 1800  # Full-court MP4s <= 1.8 GB upload once & slice via video_metadata offsets
+    enable_dead_time_filter: bool = True     # Pass 0 skips halftime, timeouts, water breaks on long unsegmented film
 
     # Database & Storage
     database_url: str = "sqlite:///./data/courtiq.db"
@@ -53,9 +56,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080"
 
     # Swarm / Media Tuning
-    practice_window_seconds: int = 150  # 2.5 min chunks for practice drills
-    game_window_seconds: int = 180      # 3.0 min chunks for games/scrimmages
-    window_overlap_seconds: int = 10    # 10s overlap so reps crossing boundaries aren't missed
+    practice_window_seconds: int = 180  # 3.0 min chunks for practice drills
+    game_window_seconds: int = 210      # 3.5 min chunks for games/scrimmages
+    window_overlap_seconds: int = 8     # 8s overlap so reps crossing boundaries aren't missed
     max_parallel_watchers: int = 4
     max_parallel_scouts: int = 6
     player_scout_batch_size: int = 4    # Grade up to 4 active players per Stage 3 call for speed & side-by-side calibration

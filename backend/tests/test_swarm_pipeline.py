@@ -65,6 +65,7 @@ def test_all_gemini_response_schemas_have_zero_empty_objects():
     from google.genai import _transformers
     from app.schemas import (
         BatchPlayerReportOutput,
+        CoarseActivityScanOutput,
         DrillEnhancementOutput,
         PlaybookExtractionOutput,
         PlayerReportCardOutput,
@@ -85,6 +86,7 @@ def test_all_gemini_response_schemas_have_zero_empty_objects():
 
     for cls in [
         WatcherWindowOutput,
+        CoarseActivityScanOutput,
         SegmentGradeOutput,
         PlayerReportCardOutput,
         BatchPlayerReportOutput,

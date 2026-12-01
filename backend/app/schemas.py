@@ -47,6 +47,7 @@ class PlayerOut(BaseModel):
     game_jersey: str
     practice_jersey: str
     visual_notes: str
+    photo_path: str = ""
     player_email: str
     active: bool
 
@@ -298,6 +299,8 @@ class PlayerSighting(BaseModel):
     player_id: str = ""
     player_name: str = "Unconfirmed"
     jersey_seen: str = ""
+    jersey_color_seen: str = Field(default="", description="Visible jersey/penny color on this player (e.g., Navy, White, Dark).")
+    visual_cue_seen: str = Field(default="", description="Visible tie-breaker cue matched (e.g., white sleeve, neon shoes, tall post).")
     confidence: ConfidenceLevel = "medium"
 
 
@@ -308,6 +311,7 @@ class ObservedEventSchema(BaseModel):
     end_ts: str
     start_sec: float = 0.0
     end_sec: float = 0.0
+    court_side: str = Field(default="", description="left_basket | right_basket | transition | midcourt")
     outcome: Literal["success", "failure", "mixed", "neutral"] = "neutral"
     category: str = "Execution"
     observation: str
@@ -322,6 +326,18 @@ class WatcherWindowOutput(BaseModel):
     tempo_notes: str = ""
     communication_notes: str = ""
     recurring_breakdowns: list[str] = Field(default_factory=list)
+
+
+class ActivePlayInterval(BaseModel):
+    start_ts: str = Field(..., description="Start timestamp MM:SS of live basketball action.")
+    end_ts: str = Field(..., description="End timestamp MM:SS of live basketball action.")
+    label: str = Field(default="Active Play", description="Short segment label (e.g., 1st Quarter, Shell Drill, Scrimmage).")
+    suggested_segment_type: Literal["drill", "scrimmage", "game_quarter"] = "game_quarter"
+
+
+class CoarseActivityScanOutput(BaseModel):
+    active_intervals: list[ActivePlayInterval] = Field(default_factory=list)
+    skipped_dead_time_summary: str = Field(default="", description="Brief note of skipped dead time (halftime, timeouts, water breaks).")
 
 
 class TimestampedNote(BaseModel):
@@ -413,6 +429,9 @@ class SessionCreate(BaseModel):
     session_date: str
     opponent: str = ""
     coach_email: str = ""
+    our_jersey_color: str = ""
+    opponent_jersey_color: str = ""
+    first_half_basket: str = ""
     segments: list[SegmentInput] = Field(default_factory=list)
     official_stats: dict | None = None
 
@@ -427,6 +446,7 @@ class SegmentOut(BaseModel):
     drill_name: str
     prompt: str
     court_zone: str
+    scrimmage_teams_json: dict | None = None
     grade_json: dict | None
 
     model_config = {"from_attributes": True}
@@ -468,6 +488,9 @@ class SessionDetailOut(BaseModel):
     session_date: str
     opponent: str
     coach_email: str
+    our_jersey_color: str = ""
+    opponent_jersey_color: str = ""
+    first_half_basket: str = ""
     video_filename: str
     duration_sec: float
     status: str

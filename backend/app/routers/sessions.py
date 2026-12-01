@@ -92,6 +92,9 @@ def create_session(payload: SessionCreate, db: Session = Depends(get_db)):
         session_date=payload.session_date.strip(),
         opponent=payload.opponent.strip(),
         coach_email=(payload.coach_email.strip() or app_cfg["coach_email"]),
+        our_jersey_color=payload.our_jersey_color.strip(),
+        opponent_jersey_color=payload.opponent_jersey_color.strip(),
+        first_half_basket=payload.first_half_basket.strip(),
         official_stats_json=payload.official_stats,
         status="draft",
         progress_pct=0,
@@ -157,6 +160,10 @@ def _finalize_uploaded_video(session: FilmSession, dest_path: Path, safe_name: s
     session.video_filename = safe_name
     session.video_path = str(dest_path)
     session.duration_sec = meta.get("duration_sec", 0.0)
+    # Invalidate any previously cached Gemini File URI since video file changed
+    session.gemini_file_name = ""
+    session.gemini_file_uri = ""
+    session.gemini_file_expires_at = None
     if session.duration_sec > 0 and session.session_type == "game":
         est = estimate_tier1_cost("game", session.duration_sec / 60.0)
         session.estimated_cost_usd = est["estimated_total_usd"]
@@ -271,10 +278,17 @@ def delete_session_video(session_id: str, db: Session = Depends(get_db)):
                 p.unlink()
             except OSError:
                 pass
+    if session.gemini_file_name:
+        from app.services.gemini_client import GeminiClient
+
+        GeminiClient()._delete_remote_sync(session.gemini_file_name)
     work_dir = settings.storage_path / "sessions" / session_id / "work"
     shutil.rmtree(work_dir, ignore_errors=True)
     session.video_path = ""
     session.video_filename = ""
+    session.gemini_file_name = ""
+    session.gemini_file_uri = ""
+    session.gemini_file_expires_at = None
     db.commit()
     db.refresh(session)
     return session
@@ -295,6 +309,7 @@ async def _execute_swarm_job(session_id: str) -> None:
                     jersey=p.jersey_for_session(session.session_type),
                     position=p.position,
                     visual_notes=p.visual_notes,
+                    photo_path=p.photo_path or "",
                 )
                 for p in players
             ]
@@ -318,6 +333,7 @@ async def _execute_swarm_job(session_id: str) -> None:
                     "drill_name": seg.drill_name,
                     "prompt": seg.prompt,
                     "court_zone": seg.court_zone,
+                    "scrimmage_teams": seg.scrimmage_teams_json,
                 }
                 for seg in session.segments
             ]
@@ -353,6 +369,16 @@ async def _execute_swarm_job(session_id: str) -> None:
             app_cfg = _load_app_settings(db)
             report_style = app_cfg.get("report_style", "clipboard")
 
+            # Check for non-expired 48h Gemini Files API upload cache (enables instant Re-Run Swarm!)
+            cached_remote: tuple[str, str] | None = None
+            now_utc = dt.datetime.now(dt.timezone.utc)
+            if session.gemini_file_uri and session.gemini_file_expires_at:
+                exp = session.gemini_file_expires_at
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=dt.timezone.utc)
+                if exp > now_utc:
+                    cached_remote = (session.gemini_file_name or "", session.gemini_file_uri)
+
             swarm = BasketballFilmSwarm()
             work_dir = settings.storage_path / "sessions" / session_id / "work"
             video_path = Path(session.video_path) if session.video_path else None
@@ -368,8 +394,18 @@ async def _execute_swarm_job(session_id: str) -> None:
                 drill_library_names=drill_names,
                 playbook_context=playbook_context,
                 report_style=report_style,
+                our_jersey_color=session.our_jersey_color or "",
+                opponent_jersey_color=session.opponent_jersey_color or "",
+                first_half_basket=session.first_half_basket or "",
+                cached_remote_file=cached_remote,
                 on_progress=_on_progress,
             )
+
+            # Persist 47-hour Gemini Files API cache if a remote file was uploaded
+            if result.gemini_file_uri and result.gemini_file_uri != session.gemini_file_uri:
+                session.gemini_file_name = result.gemini_file_name
+                session.gemini_file_uri = result.gemini_file_uri
+                session.gemini_file_expires_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=47)
 
             # Persist segment grades, verified events, team summary, and player report cards
             seg_grade_map = {sg.segment_id: sg.model_dump() for sg in result.segment_grades}
@@ -405,7 +441,6 @@ async def _execute_swarm_job(session_id: str) -> None:
             session.error_message = ""
 
             # Optional disk-saver: auto-delete source MP4 after successful analysis if enabled in Settings
-            app_cfg = _load_app_settings(db)
             if app_cfg.get("auto_delete_video", "false").lower() == "true" and session.video_path:
                 src = Path(session.video_path)
                 if src.exists():
@@ -571,6 +606,10 @@ def delete_session(session_id: str, db: Session = Depends(get_db)):
     session = db.get(FilmSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found.")
+    if session.gemini_file_name:
+        from app.services.gemini_client import GeminiClient
+
+        GeminiClient()._delete_remote_sync(session.gemini_file_name)
     db.delete(session)
     db.commit()
     shutil.rmtree(settings.storage_path / "sessions" / session_id, ignore_errors=True)

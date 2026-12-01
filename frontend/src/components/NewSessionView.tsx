@@ -32,6 +32,8 @@ interface DraftSegment {
   court_zone: CourtZone;
   save_to_library: boolean;
   drill_category: string;
+  scrimmage_dark: string;
+  scrimmage_light: string;
 }
 
 interface Props {
@@ -67,6 +69,9 @@ export function NewSessionView({
   const [sessionDate, setSessionDate] = useState(today);
   const [opponent, setOpponent] = useState('');
   const [coachEmail, setCoachEmail] = useState(settings?.coach_email || '');
+  const [ourJerseyColor, setOurJerseyColor] = useState('');
+  const [opponentJerseyColor, setOpponentJerseyColor] = useState('');
+  const [firstHalfBasket, setFirstHalfBasket] = useState('');
 
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [segments, setSegments] = useState<DraftSegment[]>([
@@ -82,6 +87,8 @@ export function NewSessionView({
       court_zone: 'left_half',
       save_to_library: false,
       drill_category: 'Defense',
+      scrimmage_dark: '',
+      scrimmage_light: '',
     },
   ]);
 
@@ -152,6 +159,8 @@ export function NewSessionView({
         court_zone: asScrimmage ? 'full' : 'left_half',
         save_to_library: !asScrimmage,
         drill_category: asScrimmage ? 'Scrimmage' : 'Defense',
+        scrimmage_dark: '',
+        scrimmage_light: '',
       },
     ]);
   }
@@ -247,6 +256,9 @@ export function NewSessionView({
         session_date: sessionDate,
         opponent: sessionType === 'game' ? opponent.trim() : '',
         coach_email: coachEmail.trim(),
+        our_jersey_color: ourJerseyColor.trim(),
+        opponent_jersey_color: sessionType === 'game' ? opponentJerseyColor.trim() : '',
+        first_half_basket: sessionType === 'game' ? firstHalfBasket : '',
         segments:
           sessionType === 'practice'
             ? segments.map((s) => ({
@@ -259,6 +271,10 @@ export function NewSessionView({
                 court_zone: s.court_zone,
                 save_to_library: s.save_to_library,
                 drill_category: s.drill_category,
+                scrimmage_teams:
+                  s.segment_type === 'scrimmage' && (s.scrimmage_dark.trim() || s.scrimmage_light.trim())
+                    ? { dark: s.scrimmage_dark.trim(), light: s.scrimmage_light.trim() }
+                    : null,
               }))
             : [],
         official_stats: officialPayload,
@@ -391,6 +407,48 @@ export function NewSessionView({
               placeholder="coach@school.edu"
             />
           </div>
+        </div>
+
+        <div className="form-grid" style={{ marginBottom: 16 }}>
+          <div className="field">
+            <label htmlFor="our-jersey-color">
+              {sessionType === 'game' ? 'Our Jersey Color (Player ID Filter)' : 'Practice Jersey / Penny Color (Optional)'}
+            </label>
+            <input
+              id="our-jersey-color"
+              className="input"
+              value={ourJerseyColor}
+              onChange={(e) => setOurJerseyColor(e.target.value)}
+              placeholder={sessionType === 'game' ? 'e.g., Navy Blue (Home White)' : 'e.g., Dark / White Reversible'}
+            />
+          </div>
+          {sessionType === 'game' && (
+            <>
+              <div className="field">
+                <label htmlFor="opponent-jersey-color">Opponent Jersey Color (Ignored)</label>
+                <input
+                  id="opponent-jersey-color"
+                  className="input"
+                  value={opponentJerseyColor}
+                  onChange={(e) => setOpponentJerseyColor(e.target.value)}
+                  placeholder="e.g., White or Red"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="first-half-basket">1st Half Attack Basket</label>
+                <select
+                  id="first-half-basket"
+                  className="select"
+                  value={firstHalfBasket}
+                  onChange={(e) => setFirstHalfBasket(e.target.value)}
+                >
+                  <option value="">Auto / Not Specified</option>
+                  <option value="left">Left Basket (switches 2nd Half)</option>
+                  <option value="right">Right Basket (switches 2nd Half)</option>
+                </select>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="dropzone">
@@ -541,6 +599,29 @@ export function NewSessionView({
                   />
                 </div>
               </div>
+
+              {seg.segment_type === 'scrimmage' && (
+                <div className="form-grid" style={{ marginTop: 4 }}>
+                  <div className="field">
+                    <label>Scrimmage Dark Pennies #s (Optional)</label>
+                    <input
+                      className="input mono"
+                      value={seg.scrimmage_dark}
+                      onChange={(e) => updateSegment(seg.localId, { scrimmage_dark: e.target.value })}
+                      placeholder="e.g., #4, #12, #24, #33, #45"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Scrimmage Light / White Pennies #s (Optional)</label>
+                    <input
+                      className="input mono"
+                      value={seg.scrimmage_light}
+                      onChange={(e) => updateSegment(seg.localId, { scrimmage_light: e.target.value })}
+                      placeholder="e.g., #2, #5, #10, #15, #22"
+                    />
+                  </div>
+                </div>
+              )}
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>

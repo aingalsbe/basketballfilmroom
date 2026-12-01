@@ -49,6 +49,7 @@ class VideoWindow:
     end_sec: float
     court_zone: str
     prompt: str
+    scrimmage_teams: dict | None = None
     clip_path: Path | None = None
     use_remote_offset: bool = False
 
@@ -111,6 +112,7 @@ def build_analysis_windows(
                 "end_ts": format_seconds_to_ts(end_sec),
                 "court_zone": "full",
                 "prompt": "",
+                "scrimmage_teams": None,
             }
         ]
 
@@ -137,6 +139,7 @@ def build_analysis_windows(
                     end_sec=win_end,
                     court_zone=seg.get("court_zone", "full"),
                     prompt=seg.get("prompt", ""),
+                    scrimmage_teams=seg.get("scrimmage_teams"),
                 )
             )
             w_idx += 1
@@ -145,6 +148,47 @@ def build_analysis_windows(
             cursor += step
 
     return windows
+
+
+def build_windows_from_active_intervals(
+    intervals: list[dict],
+    session_type: str,
+    total_duration_sec: float,
+    source_video: Path | None,
+    base_segment: dict,
+) -> list[VideoWindow]:
+    """Convert Pass 0 active-play intervals (skipping halftime/timeouts/water breaks) into remote-offset VideoWindows."""
+    synthetic_segments: list[dict] = []
+    for item in intervals:
+        try:
+            s_sec = parse_timestamp_to_seconds(str(item.get("start_ts", "00:00")))
+            e_sec = parse_timestamp_to_seconds(str(item.get("end_ts", "00:00")))
+        except ValueError:
+            continue
+        if total_duration_sec > 0:
+            s_sec = max(0.0, min(s_sec, total_duration_sec))
+            e_sec = max(0.0, min(e_sec, total_duration_sec))
+        if e_sec - s_sec < 15.0:
+            continue
+        synthetic_segments.append(
+            {
+                "id": str(base_segment.get("id", "full-game")),
+                "drill_name": str(base_segment.get("drill_name") or item.get("label") or "Active Play"),
+                "segment_type": str(base_segment.get("segment_type") or item.get("suggested_segment_type") or "game_quarter"),
+                "start_ts": format_seconds_to_ts(s_sec),
+                "end_ts": format_seconds_to_ts(e_sec),
+                "court_zone": "full",
+                "prompt": str(base_segment.get("prompt", "")),
+                "scrimmage_teams": base_segment.get("scrimmage_teams"),
+            }
+        )
+    if not synthetic_segments:
+        return []
+    wins = build_analysis_windows(synthetic_segments, session_type, total_duration_sec=total_duration_sec)
+    for w in wins:
+        w.use_remote_offset = True
+        w.clip_path = source_video
+    return wins
 
 
 def slice_window_with_ffmpeg(
@@ -211,13 +255,16 @@ def estimate_tier1_cost(
     total_active_minutes: float,
     active_player_count: int = 12,
 ) -> dict:
-    """Pre-flight Gemini Tier 1 token cost estimator.
+    """Pre-flight Gemini Tier 1 token cost estimator using current Gemini 3.8 Flash & 3.5 Flash Lite pricing.
 
-    Approximates ~263 video+audio tokens/sec at 1 FPS for Gemini 2.5 Flash watching,
-    plus Gemini 2.5 Pro text synthesis across segment graders, player scouts, and Head Coach.
+    Accounts for:
+    - Pass 0 dead-time filter on full-game film (~35% dead time skipped via gemini-3.5-flash-lite AGENTIC mode)
+    - Stage 1 Watchers at 2 FPS (adaptive MEDIUM for half-court practice crops, HIGH for full-court games)
+    - Stage 3 batched player scouting (4 players/batch, Clipboard concise outputs) + Stage 4 Head Coach Synthesizer
     """
     minutes = max(1.0, float(total_active_minutes))
-    seconds = minutes * 60.0
+    effective_minutes = minutes * (0.68 if session_type == "game" and settings.enable_dead_time_filter else 1.0)
+    seconds = effective_minutes * 60.0
     max_win = (
         settings.game_window_seconds
         if session_type == "game"
@@ -225,26 +272,31 @@ def estimate_tier1_cost(
     )
     window_count = max(1, math.ceil(seconds / max(30, max_win - settings.window_overlap_seconds)))
 
-    # Gemini 2.5 Flash video input (~$0.30 / 1M input tokens, ~$2.50 / 1M output tokens)
-    flash_input_tokens = seconds * 265 + window_count * 1200
-    flash_output_tokens = window_count * 1800
-    flash_usd = (flash_input_tokens / 1_000_000) * 0.30 + (flash_output_tokens / 1_000_000) * 2.50
+    # Stage 1: Gemini 3.8 Flash ($0.75 / 1M input, $3.75 / 1M output)
+    tokens_per_sec = 980 if session_type == "game" else 620  # HIGH full-court vs adaptive MEDIUM half-court at 2 FPS
+    flash_input_tokens = seconds * tokens_per_sec + window_count * 1400
+    flash_output_tokens = window_count * 1200
+    flash_usd = (flash_input_tokens / 1_000_000) * 0.75 + (flash_output_tokens / 1_000_000) * 3.75
+    if session_type == "game" and settings.enable_dead_time_filter:
+        # Pass 0 coarse scan on gemini-3.5-flash-lite ($0.30 / $2.50) in AGENTIC mode
+        flash_usd += 0.03
 
-    # Gemini 2.5 Pro grading & synthesis (~$1.25 / 1M input tokens, ~$10.00 / 1M output tokens)
-    scout_calls = max(1, active_player_count) + max(1, window_count // 2) + 1
-    pro_input_tokens = scout_calls * 8500
-    pro_output_tokens = scout_calls * 1800
-    pro_usd = (pro_input_tokens / 1_000_000) * 1.25 + (pro_output_tokens / 1_000_000) * 10.00
+    # Stage 3 & 4: Batched player scouting (4/batch) + segment graders + Head Coach Synthesizer
+    batch_calls = max(1, math.ceil(max(1, active_player_count) / max(1, settings.player_scout_batch_size)))
+    scout_calls = batch_calls + max(1, window_count // 3) + 1
+    pro_input_tokens = scout_calls * 5500
+    pro_output_tokens = scout_calls * 950  # Clipboard concise outputs
+    pro_usd = (pro_input_tokens / 1_000_000) * 0.75 + (pro_output_tokens / 1_000_000) * 3.75
 
     total_usd = round(flash_usd + pro_usd, 2)
     return {
-        "active_minutes": round(minutes, 1),
+        "active_minutes": round(effective_minutes, 1),
         "estimated_flash_usd": round(flash_usd, 2),
         "estimated_pro_usd": round(pro_usd, 2),
         "estimated_total_usd": total_usd,
         "window_count": window_count,
         "notes": (
-            f"Tier 1 Pure VLM estimate ({window_count} overlapping video windows via {settings.gemini_flash_model} "
-            f"+ {scout_calls} specialist grading passes via {settings.gemini_pro_model}; $0 GPU idle)."
+            f"Tier 1 VLM estimate ({window_count} windows via {settings.gemini_flash_model} + "
+            f"{scout_calls} batched grading passes; $0 GPU idle)."
         ),
     }

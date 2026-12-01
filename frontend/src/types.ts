@@ -10,6 +10,7 @@ export interface Player {
   game_jersey: string;
   practice_jersey: string;
   visual_notes: string;
+  photo_path?: string;
   player_email: string;
   active: boolean;
 }
@@ -232,6 +233,9 @@ export interface SessionDetail {
   session_date: string;
   opponent: string;
   coach_email: string;
+  our_jersey_color?: string;
+  opponent_jersey_color?: string;
+  first_half_basket?: string;
   video_filename: string;
   duration_sec: number;
   status: string;
@@ -257,6 +261,7 @@ export interface SessionDetail {
     drill_name: string;
     prompt: string;
     court_zone: CourtZone;
+    scrimmage_teams_json?: { dark?: string; light?: string } | null;
     grade_json: SegmentGrade | null;
   }[];
   report_cards: ReportCard[];

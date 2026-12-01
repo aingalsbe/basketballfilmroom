@@ -100,6 +100,12 @@ export const api = {
       body: JSON.stringify(body),
     }),
   deletePlayer: (id: string) => request<void>(`/api/roster/${id}`, { method: 'DELETE' }),
+  uploadPlayerPhoto: (id: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<Player>(`/api/roster/${id}/photo`, { method: 'POST', body: fd });
+  },
+  deletePlayerPhoto: (id: string) => request<Player>(`/api/roster/${id}/photo`, { method: 'DELETE' }),
   importRosterCsv: (file: File) => {
     const fd = new FormData();
     fd.append('file', file);
@@ -230,6 +236,9 @@ export const api = {
     session_date: string;
     opponent: string;
     coach_email: string;
+    our_jersey_color?: string;
+    opponent_jersey_color?: string;
+    first_half_basket?: string;
     segments: {
       start_ts: string;
       end_ts: string;
@@ -240,6 +249,7 @@ export const api = {
       court_zone: CourtZone;
       save_to_library: boolean;
       drill_category: string;
+      scrimmage_teams?: { dark?: string; light?: string } | null;
     }[];
     official_stats: Record<string, unknown> | null;
   }) =>

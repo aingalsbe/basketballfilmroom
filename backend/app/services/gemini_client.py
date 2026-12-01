@@ -66,23 +66,30 @@ def build_video_part(
     fps: float | None = None,
     start_sec: float | None = None,
     end_sec: float | None = None,
+    media_processing: str | None = None,
 ):
-    """Build a google.genai.types.Part carrying custom FPS and optional start_offset/end_offset."""
+    """Build a google.genai.types.Part carrying custom FPS, optional start/end offset, and optional AGENTIC/STATIC mode."""
     from google.genai import types
 
     meta_kwargs: dict = {}
     effective_fps = fps if fps is not None else settings.gemini_video_fps
-    if effective_fps and effective_fps > 0:
+    if effective_fps and effective_fps > 0 and (media_processing or "").upper() != "AGENTIC":
         meta_kwargs["fps"] = float(effective_fps)
     if start_sec is not None:
         meta_kwargs["start_offset"] = f"{max(0, int(round(start_sec)))}s"
     if end_sec is not None:
         meta_kwargs["end_offset"] = f"{max(1, int(round(end_sec)))}s"
 
-    return types.Part(
-        file_data=types.FileData(file_uri=file_uri, mime_type="video/mp4"),
-        video_metadata=types.VideoMetadata(**meta_kwargs) if meta_kwargs else None,
-    )
+    part_kwargs: dict = {
+        "file_data": types.FileData(file_uri=file_uri, mime_type="video/mp4"),
+        "video_metadata": types.VideoMetadata(**meta_kwargs) if meta_kwargs else None,
+    }
+    if media_processing:
+        mp_enum = getattr(types.MediaProcessing, media_processing.strip().upper(), None)
+        if mp_enum is not None:
+            part_kwargs["media_processing"] = mp_enum
+
+    return types.Part(**part_kwargs)
 
 
 class GeminiClient:
@@ -160,7 +167,11 @@ class GeminiClient:
             if time.time() > deadline:
                 raise TimeoutError(f"Gemini video processing timed out for {video_path.name}")
             time.sleep(3)
-            uploaded = client.files.get(name=uploaded.name)
+            uploaded = self._call_with_retry(
+                lambda: client.files.get(name=uploaded.name),
+                label=f"files.get({uploaded.name})",
+                max_attempts=5,
+            )
 
         state_name = getattr(uploaded.state, "name", str(uploaded.state))
         if state_name == "FAILED":
@@ -185,24 +196,38 @@ class GeminiClient:
         end_sec: float | None = None,
         media_resolution: str | None = None,
         thinking_level: str | None = None,
+        media_processing: str | None = None,
+        reference_image_bytes: bytes | None = None,
     ) -> T:
         from google.genai import types
 
         client = self._get_client()
-        video_part = build_video_part(file_uri=file_uri, fps=fps, start_sec=start_sec, end_sec=end_sec)
+        video_part = build_video_part(
+            file_uri=file_uri,
+            fps=fps,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            media_processing=media_processing,
+        )
         cfg_kwargs: dict = {
             "response_mime_type": "application/json",
             "response_schema": response_schema,
-            "media_resolution": _resolve_media_resolution(media_resolution),
         }
+        if (media_processing or "").upper() != "AGENTIC":
+            cfg_kwargs["media_resolution"] = _resolve_media_resolution(media_resolution)
         thinking_cfg = _resolve_thinking_config(thinking_level or settings.gemini_watcher_thinking)
         if thinking_cfg is not None:
             cfg_kwargs["thinking_config"] = thinking_cfg
 
+        contents: list = [video_part]
+        if reference_image_bytes:
+            contents.append(types.Part.from_bytes(data=reference_image_bytes, mime_type="image/png"))
+        contents.append(prompt)
+
         def _invoke(target_model: str):
             return client.models.generate_content(
                 model=target_model,
-                contents=[video_part, prompt],
+                contents=contents,
                 config=types.GenerateContentConfig(**cfg_kwargs),
             )
 
@@ -222,6 +247,7 @@ class GeminiClient:
         fps: float | None = None,
         media_resolution: str | None = None,
         thinking_level: str | None = None,
+        reference_image_bytes: bytes | None = None,
     ) -> T:
         remote_name, remote_uri = self._upload_and_wait_sync(video_path)
         try:
@@ -234,6 +260,7 @@ class GeminiClient:
                 fps=fps,
                 media_resolution=media_resolution,
                 thinking_level=thinking_level,
+                reference_image_bytes=reference_image_bytes,
             )
         finally:
             self._delete_remote_sync(remote_name)
@@ -343,6 +370,8 @@ class GeminiClient:
         end_sec: float | None = None,
         media_resolution: str | None = None,
         thinking_level: str | None = None,
+        media_processing: str | None = None,
+        reference_image_bytes: bytes | None = None,
     ) -> T:
         return await asyncio.to_thread(
             self._analyze_remote_video_sync,
@@ -356,6 +385,8 @@ class GeminiClient:
             end_sec,
             media_resolution,
             thinking_level,
+            media_processing,
+            reference_image_bytes,
         )
 
     async def analyze_video_window(
@@ -367,6 +398,7 @@ class GeminiClient:
         fps: float | None = None,
         media_resolution: str | None = None,
         thinking_level: str | None = None,
+        reference_image_bytes: bytes | None = None,
     ) -> T:
         return await asyncio.to_thread(
             self._generate_with_video_sync,
@@ -377,6 +409,7 @@ class GeminiClient:
             fps,
             media_resolution,
             thinking_level,
+            reference_image_bytes,
         )
 
     async def generate_structured(

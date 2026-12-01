@@ -102,10 +102,31 @@ def _run_lightweight_migrations() -> None:
         return
     from sqlalchemy import text
 
+    migrations: dict[str, list[tuple[str, str]]] = {
+        "drill_templates": [
+            ("source_references_json", "JSON"),
+        ],
+        "players": [
+            ("photo_path", "TEXT DEFAULT ''"),
+        ],
+        "film_sessions": [
+            ("our_jersey_color", "VARCHAR(48) DEFAULT ''"),
+            ("opponent_jersey_color", "VARCHAR(48) DEFAULT ''"),
+            ("first_half_basket", "VARCHAR(24) DEFAULT ''"),
+            ("gemini_file_name", "VARCHAR(200) DEFAULT ''"),
+            ("gemini_file_uri", "TEXT DEFAULT ''"),
+            ("gemini_file_expires_at", "DATETIME"),
+        ],
+    }
+
     with engine.begin() as conn:
-        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(drill_templates)")).fetchall()}
-        if cols and "source_references_json" not in cols:
-            conn.execute(text("ALTER TABLE drill_templates ADD COLUMN source_references_json JSON"))
+        for table, columns in migrations.items():
+            existing_cols = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})")).fetchall()}
+            if not existing_cols:
+                continue
+            for col_name, col_ddl in columns:
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}"))
 
 
 def init_db() -> None:

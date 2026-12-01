@@ -51,6 +51,7 @@ class Player(Base):
     game_jersey: Mapped[str] = mapped_column(String(12), nullable=False)
     practice_jersey: Mapped[str] = mapped_column(String(12), default="")
     visual_notes: Mapped[str] = mapped_column(Text, default="")
+    photo_path: Mapped[str] = mapped_column(Text, default="")
     player_email: Mapped[str] = mapped_column(String(160), default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
@@ -113,10 +114,18 @@ class FilmSession(Base):
     opponent: Mapped[str] = mapped_column(String(160), default="")
     coach_email: Mapped[str] = mapped_column(String(160), default="")
 
-    # Media metadata
+    # Uniform & court orientation grounding (Priority 2)
+    our_jersey_color: Mapped[str] = mapped_column(String(48), default="")
+    opponent_jersey_color: Mapped[str] = mapped_column(String(48), default="")
+    first_half_basket: Mapped[str] = mapped_column(String(24), default="")  # "" | left | right
+
+    # Media metadata + 48h Gemini Files API reuse cache (Priority 3)
     video_filename: Mapped[str] = mapped_column(String(255), default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
     duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
+    gemini_file_name: Mapped[str] = mapped_column(String(200), default="")
+    gemini_file_uri: Mapped[str] = mapped_column(Text, default="")
+    gemini_file_expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Game official stats snapshot (parsed from GameStats.csv / Sheet)
     official_stats_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)

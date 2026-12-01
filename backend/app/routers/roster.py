@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from pathlib import Path
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models import Player
 from app.schemas import PlayerCreate, PlayerOut, PlayerUpdate
 from app.services.gamestats_parser import parse_gamestats_csv
+from app.services.visual_roster import compose_roster_visual_key, save_player_photo
 
 router = APIRouter(prefix="/api/roster", tags=["roster"])
 
@@ -24,6 +27,30 @@ def list_players(db: Session = Depends(get_db)):
             return (0 if p.active else 1, 999, p.full_name)
 
     return sorted(players, key=_sort_key)
+
+
+@router.get("/visual-key")
+def get_roster_visual_key(
+    session_type: str = Query(default="game"),
+    our_jersey_color: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    """Return the composed 1-image Roster Visual Key PNG sent to Stage 1 Gemini Watchers."""
+    players = db.query(Player).filter(Player.active == True).all()  # noqa: E712
+    payload = [
+        {
+            "full_name": p.full_name,
+            "jersey": p.jersey_for_session(session_type),
+            "position": p.position,
+            "visual_notes": p.visual_notes,
+            "photo_path": p.photo_path,
+        }
+        for p in players
+    ]
+    png_bytes = compose_roster_visual_key(payload, session_type=session_type, our_jersey_color=our_jersey_color)
+    if not png_bytes:
+        raise HTTPException(status_code=404, detail="No player reference photos uploaded yet.")
+    return Response(content=png_bytes, media_type="image/png")
 
 
 @router.post("", response_model=PlayerOut, status_code=201)
@@ -61,11 +88,63 @@ def update_player(player_id: str, payload: PlayerUpdate, db: Session = Depends(g
     return player
 
 
+@router.post("/{player_id}/photo", response_model=PlayerOut)
+async def upload_player_photo(
+    player_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Upload a player headshot or jersey photo for the 1-image Roster Visual Key sent to Gemini."""
+    player = db.get(Player, player_id)
+    if not player:
+        raise HTTPException(status_code=404, detail="Player not found.")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty image upload.")
+    try:
+        dest = save_player_photo(player_id, raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
+    player.photo_path = str(dest)
+    db.commit()
+    db.refresh(player)
+    return player
+
+
+@router.get("/{player_id}/photo")
+def get_player_photo(player_id: str, db: Session = Depends(get_db)):
+    player = db.get(Player, player_id)
+    if not player or not player.photo_path or not Path(player.photo_path).exists():
+        raise HTTPException(status_code=404, detail="Player photo not found.")
+    return FileResponse(player.photo_path, media_type="image/jpeg")
+
+
+@router.delete("/{player_id}/photo", response_model=PlayerOut)
+def delete_player_photo(player_id: str, db: Session = Depends(get_db)):
+    player = db.get(Player, player_id)
+    if not player:
+        raise HTTPException(status_code=404, detail="Player not found.")
+    if player.photo_path:
+        try:
+            Path(player.photo_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    player.photo_path = ""
+    db.commit()
+    db.refresh(player)
+    return player
+
+
 @router.delete("/{player_id}", status_code=204)
 def delete_player(player_id: str, db: Session = Depends(get_db)):
     player = db.get(Player, player_id)
     if not player:
         raise HTTPException(status_code=404, detail="Player not found.")
+    if player.photo_path:
+        try:
+            Path(player.photo_path).unlink(missing_ok=True)
+        except OSError:
+            pass
     db.delete(player)
     db.commit()
 

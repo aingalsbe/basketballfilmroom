@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable
 
@@ -34,7 +35,7 @@ class PerceptionPipeline(ABC):
 
 
 class Tier1FFmpegVLMPipeline(PerceptionPipeline):
-    """Tier 1: Zero-CPU Gemini video_metadata offsets for full-court MP4s <= 1.8 GB; FFmpeg for half-court crops or >1.8 GB files."""
+    """Tier 1: Zero-CPU Gemini video_metadata offsets for full-court MP4s <= 1.8 GB; parallel FFmpeg for half-court crops or >1.8 GB files."""
 
     def prepare_windows(
         self,
@@ -55,31 +56,47 @@ class Tier1FFmpegVLMPipeline(PerceptionPipeline):
             can_use_direct_offset = file_size_mb <= settings.gemini_direct_upload_max_mb
             clips_dir = work_dir / "windows"
             total = len(windows)
+            done = 0
+            to_slice: list[VideoWindow] = []
 
-            for idx, win in enumerate(windows, start=1):
+            for win in windows:
                 if can_use_direct_offset and win.court_zone == "full":
                     # Zero-CPU path: upload source MP4 once to Gemini Files API and clip via start_offset/end_offset
                     win.use_remote_offset = True
                     win.clip_path = source_video
+                    done += 1
                     if on_window_progress:
                         on_window_progress(
-                            idx,
+                            done,
                             total,
-                            f"Mapped window {idx}/{total} via zero-CPU Gemini offset ({format_seconds_to_ts(win.start_sec)}–{format_seconds_to_ts(win.end_sec)})...",
+                            f"Mapped window {done}/{total} via zero-CPU Gemini offset ({format_seconds_to_ts(win.start_sec)}–{format_seconds_to_ts(win.end_sec)})...",
                         )
-                    continue
+                else:
+                    to_slice.append(win)
 
-                if on_window_progress:
-                    on_window_progress(
-                        idx - 1,
-                        total,
-                        f"Slicing window {idx}/{total} ({win.court_zone.replace('_', ' ')}): {win.segment_name} ({format_seconds_to_ts(win.start_sec)}–{format_seconds_to_ts(win.end_sec)})...",
-                    )
-                slice_window_with_ffmpeg(source_video, win, clips_dir)
-                if on_window_progress:
-                    on_window_progress(
-                        idx,
-                        total,
-                        f"Sliced {idx}/{total} video windows...",
-                    )
+            if to_slice:
+                if len(to_slice) == 1:
+                    win = to_slice[0]
+                    if on_window_progress:
+                        on_window_progress(
+                            done,
+                            total,
+                            f"Slicing window {done + 1}/{total} ({win.court_zone.replace('_', ' ')}): {win.segment_name}...",
+                        )
+                    slice_window_with_ffmpeg(source_video, win, clips_dir)
+                    done += 1
+                    if on_window_progress:
+                        on_window_progress(done, total, f"Sliced {done}/{total} video windows...")
+                else:
+                    # Parallelize FFmpeg half-court slicing (2 workers) for 2x faster Stage 0 on multi-core droplets
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        futures = {
+                            pool.submit(slice_window_with_ffmpeg, source_video, win, clips_dir): win
+                            for win in to_slice
+                        }
+                        for fut in as_completed(futures):
+                            fut.result()
+                            done += 1
+                            if on_window_progress:
+                                on_window_progress(done, total, f"Sliced {done}/{total} video windows (parallel FFmpeg)...")
         return windows
