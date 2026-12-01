@@ -334,7 +334,7 @@ class TimestampedNote(BaseModel):
 class CategoryGrade(BaseModel):
     category: str
     grade: LetterGrade
-    rationale: str
+    rationale: str = Field(..., description="Crisp coaching rationale (<= 10 words in Clipboard mode).")
 
 
 class SegmentGradeOutput(BaseModel):
@@ -345,10 +345,10 @@ class SegmentGradeOutput(BaseModel):
     team_grade: LetterGrade
     estimated_reps: int = 0
     success_rate_pct: int = -1  # -1 means N/A (e.g. game quarter or scrimmage)
-    summary: str
-    strengths: list[TimestampedNote] = Field(default_factory=list)
-    weak_points: list[TimestampedNote] = Field(default_factory=list)
-    coaching_adjustments: list[str] = Field(default_factory=list)
+    summary: str = Field(..., description="1-sentence takeaway (<= 18 words in Clipboard mode).")
+    strengths: list[TimestampedNote] = Field(default_factory=list, description="Max 2-3 crisp timestamped bullets.")
+    weak_points: list[TimestampedNote] = Field(default_factory=list, description="Max 2 crisp timestamped weak points.")
+    coaching_adjustments: list[str] = Field(default_factory=list, description="Max 2 concrete coaching adjustments.")
 
 
 class PlayerReportCardOutput(BaseModel):
@@ -356,14 +356,18 @@ class PlayerReportCardOutput(BaseModel):
     player_name: str
     jersey_number: str
     overall_grade: LetterGrade
-    headline: str
+    headline: str = Field(..., description="1 punchy coaching sentence (<= 14 words in Clipboard mode).")
     visibility_confidence: Literal["high", "medium", "low", "insufficient"] = "medium"
-    category_grades: list[CategoryGrade] = Field(default_factory=list)
-    strengths: list[TimestampedNote] = Field(default_factory=list)
-    growth_areas: list[TimestampedNote] = Field(default_factory=list)
+    category_grades: list[CategoryGrade] = Field(default_factory=list, description="3 categories max in Clipboard mode.")
+    strengths: list[TimestampedNote] = Field(default_factory=list, description="2-3 bullets max, <= 15 words each with [MM:SS].")
+    growth_areas: list[TimestampedNote] = Field(default_factory=list, description="2-3 bullets max, <= 15 words each with [MM:SS].")
     stat_summary: list[KeyValueMetric] = Field(default_factory=list)
     drill_breakdown: list[DrillBreakdownItem] = Field(default_factory=list)
-    next_step_focus: str = ""
+    next_step_focus: str = Field(default="", description="1 actionable next-practice cue (<= 18 words).")
+
+
+class BatchPlayerReportOutput(BaseModel):
+    reports: list[PlayerReportCardOutput] = Field(default_factory=list)
 
 
 class RosterGradeRollup(BaseModel):
@@ -371,19 +375,19 @@ class RosterGradeRollup(BaseModel):
     player_name: str
     jersey_number: str
     overall_grade: LetterGrade
-    headline: str
+    headline: str = Field(..., description="Short scannable tag (<= 8 words in Clipboard mode).")
 
 
 class TeamSummaryOutput(BaseModel):
     overall_team_grade: LetterGrade
-    executive_summary: str
+    executive_summary: str = Field(..., description="2-3 crisp sentences max (<= 55 words in Clipboard mode).")
     segment_grades: list[SegmentGradeOutput] = Field(default_factory=list)
     team_stats_breakdown: list[KeyValueMetric] = Field(default_factory=list)
-    top_strengths: list[TimestampedNote] = Field(default_factory=list)
-    top_weak_points: list[TimestampedNote] = Field(default_factory=list)
+    top_strengths: list[TimestampedNote] = Field(default_factory=list, description="Exactly 3 crisp bullets with [MM:SS].")
+    top_weak_points: list[TimestampedNote] = Field(default_factory=list, description="Exactly 3 crisp bullets with [MM:SS].")
     roster_rollup: list[RosterGradeRollup] = Field(default_factory=list)
-    next_practice_plan: list[str] = Field(default_factory=list)
-    calibration_notes: str = ""
+    next_practice_plan: list[str] = Field(default_factory=list, description="3 concrete bullets: 'Drill Name (Time) — Exact Fix'.")
+    calibration_notes: str = Field(default="", description="1 short sentence confirming grade calibration.")
 
 
 # ---------------------------------------------------------------------------

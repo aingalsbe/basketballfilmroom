@@ -16,6 +16,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
   const [drivePractice, setDrivePractice] = useState('Practice Film Reports');
   const [emailProvider, setEmailProvider] = useState('console');
   const [autoDeleteVideo, setAutoDeleteVideo] = useState(false);
+  const [reportStyle, setReportStyle] = useState<'clipboard' | 'detailed'>('clipboard');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [oauthError, setOauthError] = useState('');
@@ -29,6 +30,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
     setDrivePractice(settings.drive_practice_folder);
     setEmailProvider(settings.email_provider);
     setAutoDeleteVideo(Boolean(settings.auto_delete_video));
+    setReportStyle(settings.report_style === 'detailed' ? 'detailed' : 'clipboard');
   }, [settings]);
 
   async function save(e: React.FormEvent) {
@@ -44,6 +46,7 @@ export function SettingsView({ settings, onRefresh }: Props) {
         drive_practice_folder: drivePractice,
         email_provider: emailProvider,
         auto_delete_video: autoDeleteVideo,
+        report_style: reportStyle,
       });
       setNotice('Settings saved.');
       onRefresh();
@@ -128,6 +131,35 @@ export function SettingsView({ settings, onRefresh }: Props) {
               <div>Games → <strong>{driveRoot}/{driveGame}/&lt;Date - Game vs Opponent&gt;/</strong></div>
               <div>Practices → <strong>{driveRoot}/{drivePractice}/&lt;Date - Practice Title&gt;/</strong></div>
             </div>
+          </div>
+
+          <div style={{ marginBottom: 18 }}>
+            <label style={{ display: 'block', fontSize: 12.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', marginBottom: 6 }}>
+              Report Style (Team Summary &amp; Player Cards)
+            </label>
+            <div className="segmented" style={{ marginBottom: 6 }}>
+              <button
+                id="btn-style-clipboard"
+                type="button"
+                className={reportStyle === 'clipboard' ? 'active' : ''}
+                onClick={() => setReportStyle('clipboard')}
+              >
+                Clipboard — Concise 1-Page (Recommended)
+              </button>
+              <button
+                id="btn-style-detailed"
+                type="button"
+                className={reportStyle === 'detailed' ? 'active' : ''}
+                onClick={() => setReportStyle('detailed')}
+              >
+                Detailed — Full Breakdown
+              </button>
+            </div>
+            <span style={{ display: 'block', fontSize: 12.5, color: 'var(--text-muted)' }}>
+              {reportStyle === 'clipboard'
+                ? 'Crisp, zero-fluff scouting cards (<= 180 words per player so every Google Doc prints on 1 page; faster & lower token cost).'
+                : 'Longer narrative scouting notes and expanded breakdowns for deep postseason film review.'}
+            </span>
           </div>
 
           <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, marginBottom: 18, cursor: 'pointer', fontSize: 13.5 }}>

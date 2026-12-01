@@ -64,6 +64,7 @@ def test_all_gemini_response_schemas_have_zero_empty_objects():
     """Regression guard: Gemini API rejects OBJECT schemas without explicit properties (HTTP 400)."""
     from google.genai import _transformers
     from app.schemas import (
+        BatchPlayerReportOutput,
         DrillEnhancementOutput,
         PlaybookExtractionOutput,
         PlayerReportCardOutput,
@@ -86,6 +87,7 @@ def test_all_gemini_response_schemas_have_zero_empty_objects():
         WatcherWindowOutput,
         SegmentGradeOutput,
         PlayerReportCardOutput,
+        BatchPlayerReportOutput,
         TeamSummaryOutput,
         DrillEnhancementOutput,
         PlaybookExtractionOutput,
@@ -238,3 +240,189 @@ def test_zero_cpu_offset_vs_half_court_ffmpeg_routing(tmp_path: Path):
     part = build_video_part("https://generativelanguage.googleapis.com/v1beta/files/xyz", fps=2.0, start_sec=90, end_sec=240)
     dumped = part.model_dump(exclude_none=True)
     assert dumped["video_metadata"] == {"fps": 2.0, "start_offset": "90s", "end_offset": "240s"}
+
+
+@pytest.mark.asyncio
+async def test_priority1_dnp_fast_path_batched_scouting_and_clipboard_style(tmp_path: Path):
+    """Verify P1: DNP players skip Gemini ($0/0ms), active players batch at MEDIUM thinking, Stage 4 uses HIGH, and Clipboard rules apply."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.schemas import (
+        BatchPlayerReportOutput,
+        PlayerReportCardOutput,
+        SegmentGradeOutput,
+        TeamSummaryOutput,
+        WatcherWindowOutput,
+    )
+
+    dummy_mp4 = tmp_path / "clip.mp4"
+    dummy_mp4.write_bytes(b"fake-mp4-bytes")
+
+    roster = [
+        RosterEntry(player_id=f"p{i}", full_name=f"Player {i}", jersey=str(10 + i))
+        for i in range(1, 7)  # p1..p5 active, p6 DNP
+    ]
+
+    recorded_calls: list[dict] = []
+
+    class FakeGemini:
+        is_live = True
+
+        async def upload_video_file(self, video_path: Path):
+            return ("files/fake123", "https://generativelanguage.googleapis.com/v1beta/files/fake123")
+
+        async def delete_remote_file(self, remote_name: str):
+            return None
+
+        async def analyze_remote_video(self, **kwargs):
+            # Emit 2 well-spaced events (>10s apart) for p1..p5, 0 events for p6 (DNP)
+            from app.services.media_prep import format_seconds_to_ts
+
+            events = []
+            sec_cursor = 5
+            for idx in range(1, 6):
+                for rep in range(2):
+                    events.append(
+                        ObservedEventSchema(
+                            start_ts=format_seconds_to_ts(sec_cursor),
+                            end_ts=format_seconds_to_ts(sec_cursor + 4),
+                            outcome="success",
+                            category="Defense",
+                            observation=f"Active closeout rep {rep} by #{10 + idx}",
+                            players_involved=[PlayerSighting(jersey_seen=str(10 + idx), confidence="high")],
+                        )
+                    )
+                    sec_cursor += 10
+            return WatcherWindowOutput(events=events)
+
+        async def generate_structured(self, prompt: str, response_schema, model: str | None = None, thinking_level: str | None = None):
+            recorded_calls.append(
+                {
+                    "schema": response_schema.__name__,
+                    "thinking_level": thinking_level,
+                    "prompt": prompt,
+                }
+            )
+            if response_schema is SegmentGradeOutput:
+                return SegmentGradeOutput(
+                    segment_id="seg-1",
+                    drill_name="Shell Drill",
+                    segment_type="drill",
+                    time_range="00:00–02:00",
+                    team_grade="B+",
+                    summary="Active help rotations with minor weak-side delays.",
+                )
+            if response_schema is BatchPlayerReportOutput:
+                # Return cards for every player_id found in the batch prompt
+                cards = []
+                for p in roster:
+                    if f'"player_id":"{p.player_id}"' in prompt:
+                        cards.append(
+                            PlayerReportCardOutput(
+                                player_id=p.player_id,
+                                player_name=p.full_name,
+                                jersey_number=p.jersey,
+                                overall_grade="B+",
+                                headline="Strong gap help and vocal closeouts.",
+                                next_step_focus="Hold screens one beat longer.",
+                            )
+                        )
+                return BatchPlayerReportOutput(reports=cards)
+            if response_schema is PlayerReportCardOutput:
+                # Single-player batch (remainder of 5 active players with batch_size=4 -> 4 + 1)
+                for p in roster:
+                    if f"player_id={p.player_id}" in prompt:
+                        return PlayerReportCardOutput(
+                            player_id=p.player_id,
+                            player_name=p.full_name,
+                            jersey_number=p.jersey,
+                            overall_grade="B",
+                            headline="Consistent effort across shell reps.",
+                            next_step_focus="Sprint to midline on weak-side skips.",
+                        )
+            if response_schema is TeamSummaryOutput:
+                return TeamSummaryOutput(
+                    overall_team_grade="B+",
+                    executive_summary="Sharp shell defense; clean up late weak-side closeouts.",
+                )
+            raise AssertionError(f"Unexpected schema {response_schema}")
+
+    class FakePerception:
+        def prepare_windows(self, source_video, segments, session_type, work_dir, on_window_progress=None):
+            return [
+                VideoWindow(
+                    window_index=0,
+                    segment_id="seg-1",
+                    segment_name="Shell Drill",
+                    segment_type="drill",
+                    start_sec=0.0,
+                    end_sec=120.0,
+                    court_zone="full",
+                    prompt="Grade closeouts.",
+                    clip_path=source_video,
+                    use_remote_offset=True,
+                )
+            ]
+
+    swarm = BasketballFilmSwarm(gemini=FakeGemini(), perception=FakePerception())
+    result = await swarm.run(
+        session_type="practice",
+        title="Concise P1 Practice",
+        roster=roster,
+        segments=[
+            {
+                "id": "seg-1",
+                "start_ts": "00:00",
+                "end_ts": "02:00",
+                "segment_type": "drill",
+                "drill_name": "Shell Drill",
+                "court_zone": "full",
+                "prompt": "Grade closeouts.",
+            }
+        ],
+        video_path=dummy_mp4,
+        work_dir=tmp_path / "work",
+        report_style="clipboard",
+    )
+
+    assert len(result.player_reports) == 6
+    # Preserves original roster order
+    assert [r.player_id for r in result.player_reports] == [p.player_id for p in roster]
+    # p6 got deterministic DNP N/A without any Gemini call
+    p6_card = result.player_reports[-1]
+    assert p6_card.overall_grade == "N/A"
+    assert p6_card.visibility_confidence == "insufficient"
+
+    # 5 active players with batch_size=4 -> 1 BatchPlayerReportOutput (4 players) + 1 single PlayerReportCardOutput (1 player)
+    batch_calls = [c for c in recorded_calls if c["schema"] == "BatchPlayerReportOutput"]
+    single_calls = [c for c in recorded_calls if c["schema"] == "PlayerReportCardOutput"]
+    seg_calls = [c for c in recorded_calls if c["schema"] == "SegmentGradeOutput"]
+    hc_calls = [c for c in recorded_calls if c["schema"] == "TeamSummaryOutput"]
+
+    assert len(batch_calls) == 1
+    assert len(single_calls) == 1
+    assert len(seg_calls) == 1
+    assert len(hc_calls) == 1
+
+    # Stage 3 uses MEDIUM thinking; Stage 4 uses HIGH thinking
+    assert batch_calls[0]["thinking_level"] == "MEDIUM"
+    assert single_calls[0]["thinking_level"] == "MEDIUM"
+    assert seg_calls[0]["thinking_level"] == "MEDIUM"
+    assert hc_calls[0]["thinking_level"] == "HIGH"
+
+    # Clipboard brevity prompt is injected into Stage 3 and Stage 4
+    assert "COACH'S CLIPBOARD" in batch_calls[0]["prompt"]
+    assert "COACH'S CLIPBOARD" in hc_calls[0]["prompt"]
+
+    # Settings API persists report_style cleanly
+    with TestClient(app) as client:
+        orig = client.get("/api/settings").json()["report_style"]
+        try:
+            res = client.patch("/api/settings", json={"report_style": "detailed"})
+            assert res.status_code == 200
+            assert res.json()["report_style"] == "detailed"
+            res2 = client.patch("/api/settings", json={"report_style": "clipboard"})
+            assert res2.status_code == 200
+            assert res2.json()["report_style"] == "clipboard"
+        finally:
+            client.patch("/api/settings", json={"report_style": orig})

@@ -123,6 +123,7 @@ def init_db() -> None:
             "drive_practice_folder": settings.google_drive_practice_reports_folder,
             "email_provider": settings.email_provider,
             "auto_delete_video": "false",
+            "report_style": "clipboard",
         }
         for key, value in defaults.items():
             if not db.get(AppSetting, key):

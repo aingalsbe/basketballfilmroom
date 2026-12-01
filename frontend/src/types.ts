@@ -270,6 +270,7 @@ export interface AppSettings {
   drive_practice_folder: string;
   email_provider: string;
   auto_delete_video: boolean;
+  report_style: 'clipboard' | 'detailed';
   gemini_configured: boolean;
   gemini_flash_model: string;
   gemini_pro_model: string;

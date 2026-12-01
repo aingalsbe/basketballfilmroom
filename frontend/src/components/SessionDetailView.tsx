@@ -339,13 +339,44 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
                 <p style={{ margin: '0 0 18px', fontSize: 15 }}>{summary.executive_summary}</p>
 
                 {toMetricPairs(summary.team_stats_breakdown).length > 0 && (
-                  <div className="stat-strip">
+                  <div className="stat-strip" style={{ marginBottom: (summary.top_strengths.length > 0 || summary.top_weak_points.length > 0) ? 18 : 0 }}>
                     {toMetricPairs(summary.team_stats_breakdown).map((item) => (
                       <div className="stat-cell" key={item.label}>
                         <div className="stat-cell-label">{item.label}</div>
                         <div className="stat-cell-value">{item.value}</div>
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {(summary.top_strengths.length > 0 || summary.top_weak_points.length > 0) && (
+                  <div className="form-grid" style={{ paddingTop: 14, borderTop: '1px solid var(--border-subtle)' }}>
+                    <div>
+                      <h3 style={{ fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--grade-a-text)', margin: '0 0 8px' }}>
+                        Top Team Strengths
+                      </h3>
+                      <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, lineHeight: 1.5 }}>
+                        {summary.top_strengths.map((s, i) => (
+                          <li key={i} style={{ marginBottom: 6 }}>
+                            <span className="ts-chip">{s.timestamp}</span>
+                            {s.note}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <h3 style={{ fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--danger-text)', margin: '0 0 8px' }}>
+                        Top Priority Fixes
+                      </h3>
+                      <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, lineHeight: 1.5 }}>
+                        {summary.top_weak_points.map((w, i) => (
+                          <li key={i} style={{ marginBottom: 6 }}>
+                            <span className="ts-chip">{w.timestamp}</span>
+                            {w.note}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   </div>
                 )}
               </section>
@@ -622,6 +653,17 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
                       )}
                     </div>
                   </div>
+
+                  {activeCard.report_json.next_step_focus && (
+                    <div className="callout" style={{ marginTop: 18 }}>
+                      <div style={{ fontSize: 13.5 }}>
+                        <strong style={{ textTransform: 'uppercase', fontSize: 11.5, letterSpacing: '0.06em', marginRight: 8, color: 'var(--accent-text)' }}>
+                          Next-Step Focus:
+                        </strong>
+                        {activeCard.report_json.next_step_focus}
+                      </div>
+                    </div>
+                  )}
                 </article>
               )}
             </div>

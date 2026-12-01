@@ -19,7 +19,8 @@ class Settings(BaseSettings):
     gemini_video_fps: float = 2.0            # Override 1 FPS default for fast basketball action
     gemini_video_resolution: str = "HIGH"    # LOW | MEDIUM | HIGH (HIGH sharpens distant Hudl jerseys)
     gemini_watcher_thinking: str = "MEDIUM"  # LOW | MEDIUM | HIGH
-    gemini_grader_thinking: str = "HIGH"     # LOW | MEDIUM | HIGH
+    gemini_stage3_thinking: str = "MEDIUM"   # Stage 3 Segment Graders & Player Scouts (fast & crisp)
+    gemini_grader_thinking: str = "HIGH"     # Stage 4 Head Coach Synthesizer & Playbook synthesis
     gemini_direct_upload_max_mb: int = 1800  # Full-court MP4s <= 1.8 GB upload once & slice via video_metadata offsets
 
     # Database & Storage
@@ -55,8 +56,9 @@ class Settings(BaseSettings):
     practice_window_seconds: int = 150  # 2.5 min chunks for practice drills
     game_window_seconds: int = 180      # 3.0 min chunks for games/scrimmages
     window_overlap_seconds: int = 10    # 10s overlap so reps crossing boundaries aren't missed
-    max_parallel_watchers: int = 2
-    max_parallel_scouts: int = 3
+    max_parallel_watchers: int = 4
+    max_parallel_scouts: int = 6
+    player_scout_batch_size: int = 4    # Grade up to 4 active players per Stage 3 call for speed & side-by-side calibration
 
     @property
     def cors_origin_list(self) -> list[str]:

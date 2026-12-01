@@ -350,6 +350,9 @@ async def _execute_swarm_job(session_id: str) -> None:
                         s_row.status_message = msg
                         p_db.commit()
 
+            app_cfg = _load_app_settings(db)
+            report_style = app_cfg.get("report_style", "clipboard")
+
             swarm = BasketballFilmSwarm()
             work_dir = settings.storage_path / "sessions" / session_id / "work"
             video_path = Path(session.video_path) if session.video_path else None
@@ -364,6 +367,7 @@ async def _execute_swarm_job(session_id: str) -> None:
                 official_stats=session.official_stats_json,
                 drill_library_names=drill_names,
                 playbook_context=playbook_context,
+                report_style=report_style,
                 on_progress=_on_progress,
             )
 

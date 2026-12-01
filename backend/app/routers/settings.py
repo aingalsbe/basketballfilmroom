@@ -26,6 +26,7 @@ class SettingsUpdate(BaseModel):
     drive_practice_folder: str | None = None
     email_provider: str | None = None
     auto_delete_video: bool | None = None
+    report_style: str | None = None
 
 
 def _get_all_settings(db: Session) -> dict[str, str]:
@@ -38,6 +39,7 @@ def _get_all_settings(db: Session) -> dict[str, str]:
     data.setdefault("drive_practice_folder", settings.google_drive_practice_reports_folder)
     data.setdefault("email_provider", settings.email_provider)
     data.setdefault("auto_delete_video", "false")
+    data.setdefault("report_style", "clipboard")
     return data
 
 
@@ -45,8 +47,12 @@ def _get_all_settings(db: Session) -> dict[str, str]:
 def get_settings(db: Session = Depends(get_db)):
     data = _get_all_settings(db)
     pub = GoogleWorkspacePublisher()
+    style = data.get("report_style", "clipboard").strip().lower()
+    if style not in ("clipboard", "detailed"):
+        style = "clipboard"
     return {
         **data,
+        "report_style": style,
         "auto_delete_video": data.get("auto_delete_video", "false").lower() == "true",
         "gemini_configured": settings.has_gemini_key,
         "gemini_flash_model": settings.gemini_flash_model,

@@ -82,52 +82,48 @@ def build_player_report_doc_requests(
 
     lines: list[tuple[str, str]] = [
         (f"#{jersey} {player_name} — Player Report Card\n", "HEADING_1"),
-        (f"{team_name}  |  {session_title} ({session_type.upper()})  |  {session_date}\n\n", "SUBTITLE"),
-        (f"OVERALL GRADE: {grade}\n", "HEADING_2"),
-        (f"{headline}\n\n", "NORMAL_TEXT"),
-        ("COACH'S NOTES (Add personal notes here before sharing with player)\n", "HEADING_2"),
+        (f"{team_name}  |  {session_title} ({session_type.upper()})  |  {session_date}\n", "SUBTITLE"),
+        (f"OVERALL GRADE: {grade}  —  {headline}\n", "HEADING_2"),
+        ("COACH'S NOTES (Edit before sharing with player)\n", "HEADING_3"),
         (
-            f"{coach_notes.strip() if coach_notes.strip() else '[ Coach: type your personal observations, encouragement, and next-practice goals here... ]'}\n\n",
+            f"{coach_notes.strip() if coach_notes.strip() else '[ Coach: type your personal observations, encouragement, and next-practice goals here... ]'}\n",
             "COACH_BOX",
         ),
     ]
 
-    cat_grades = report.get("category_grades") or []
-    if cat_grades:
-        lines.append(("CATEGORY GRADES\n", "HEADING_2"))
-        for cg in cat_grades:
-            lines.append((f"• {cg.get('category', 'Category')}: {cg.get('grade', 'N/A')} — {cg.get('rationale', '')}\n", "NORMAL_TEXT"))
-        lines.append(("\n", "NORMAL_TEXT"))
-
     stat_pairs_list = _normalize_metrics(report.get("stat_summary"))
     if stat_pairs_list:
-        header = "OFFICIAL GAME STATS\n" if session_type == "game" else "PRACTICE PARTICIPATION & REP SUMMARY\n"
-        lines.append((header, "HEADING_2"))
+        header = "OFFICIAL GAME STATS\n" if session_type == "game" else "PRACTICE REP SUMMARY\n"
+        lines.append((header, "HEADING_3"))
         stat_pairs = [f"{k}: {v}" for k, v in stat_pairs_list]
-        lines.append(("  |  ".join(stat_pairs) + "\n\n", "NORMAL_TEXT"))
+        lines.append(("  |  ".join(stat_pairs) + "\n", "NORMAL_TEXT"))
+
+    cat_grades = report.get("category_grades") or []
+    if cat_grades:
+        lines.append(("CATEGORY GRADES\n", "HEADING_3"))
+        for cg in cat_grades:
+            lines.append((f"• {cg.get('category', 'Category')}: {cg.get('grade', 'N/A')} — {cg.get('rationale', '')}\n", "NORMAL_TEXT"))
 
     strengths = report.get("strengths") or []
-    lines.append(("FILM-BACKED STRENGTHS\n", "HEADING_2"))
+    lines.append(("FILM-BACKED STRENGTHS\n", "HEADING_3"))
     if strengths:
         for item in strengths:
             seg_tag = f" ({item.get('segment')})" if item.get("segment") else ""
             lines.append((f"• [{item.get('timestamp', '00:00')}]{seg_tag} {item.get('note', '')}\n", "NORMAL_TEXT"))
     else:
         lines.append(("• No highlighted positive reps verified on film.\n", "NORMAL_TEXT"))
-    lines.append(("\n", "NORMAL_TEXT"))
 
     growth = report.get("growth_areas") or []
-    lines.append(("PRIORITY GROWTH AREAS\n", "HEADING_2"))
+    lines.append(("PRIORITY GROWTH AREAS\n", "HEADING_3"))
     if growth:
         for item in growth:
             seg_tag = f" ({item.get('segment')})" if item.get("segment") else ""
             lines.append((f"• [{item.get('timestamp', '00:00')}]{seg_tag} {item.get('note', '')}\n", "NORMAL_TEXT"))
     else:
         lines.append(("• No major breakdowns flagged.\n", "NORMAL_TEXT"))
-    lines.append(("\n", "NORMAL_TEXT"))
 
     if next_focus:
-        lines.append(("NEXT-STEP FOCUS\n", "HEADING_2"))
+        lines.append(("NEXT-STEP FOCUS\n", "HEADING_3"))
         lines.append((f"{next_focus}\n", "NORMAL_TEXT"))
 
     return _compile_docs_requests(lines)
@@ -146,17 +142,27 @@ def build_team_summary_doc_requests(
 
     lines: list[tuple[str, str]] = [
         (f"Head Coach Team Summary — {session_title}\n", "HEADING_1"),
-        (f"{team_name}  |  {session_type.upper()}  |  {session_date}\n\n", "SUBTITLE"),
+        (f"{team_name}  |  {session_type.upper()}  |  {session_date}\n", "SUBTITLE"),
         (f"OVERALL TEAM GRADE: {grade}\n", "HEADING_2"),
-        (f"{exec_sum}\n\n", "NORMAL_TEXT"),
+        (f"{exec_sum}\n", "NORMAL_TEXT"),
     ]
 
     stats = _normalize_metrics(summary.get("team_stats_breakdown"))
     if stats:
-        lines.append(("TEAM STATISTICAL BREAKDOWN\n", "HEADING_2"))
-        for k, v in stats:
-            lines.append((f"• {k}: {v}\n", "NORMAL_TEXT"))
-        lines.append(("\n", "NORMAL_TEXT"))
+        lines.append(("TEAM STATS\n", "HEADING_2"))
+        lines.append(("  |  ".join(f"{k}: {v}" for k, v in stats) + "\n", "NORMAL_TEXT"))
+
+    strengths = summary.get("top_strengths") or []
+    if strengths:
+        lines.append(("TOP 3 TEAM STRENGTHS\n", "HEADING_2"))
+        for s in strengths:
+            lines.append((f"• [{s.get('timestamp', '00:00')}] {s.get('note', '')}\n", "NORMAL_TEXT"))
+
+    weak_pts = summary.get("top_weak_points") or []
+    if weak_pts:
+        lines.append(("TOP 3 PRIORITY FIXES\n", "HEADING_2"))
+        for w in weak_pts:
+            lines.append((f"• [{w.get('timestamp', '00:00')}] {w.get('note', '')}\n", "NORMAL_TEXT"))
 
     segments = summary.get("segment_grades") or []
     if segments:
@@ -169,22 +175,7 @@ def build_team_summary_doc_requests(
             )
             lines.append((f"{seg.get('summary', '')}\n", "NORMAL_TEXT"))
             for wp in seg.get("weak_points") or []:
-                lines.append((f"  - Weak Point [{wp.get('timestamp', '00:00')}]: {wp.get('note', '')}\n", "NORMAL_TEXT"))
-            lines.append(("\n", "NORMAL_TEXT"))
-
-    strengths = summary.get("top_strengths") or []
-    if strengths:
-        lines.append(("TOP TEAM STRENGTHS\n", "HEADING_2"))
-        for s in strengths:
-            lines.append((f"• [{s.get('timestamp', '00:00')}] {s.get('note', '')}\n", "NORMAL_TEXT"))
-        lines.append(("\n", "NORMAL_TEXT"))
-
-    weak_pts = summary.get("top_weak_points") or []
-    if weak_pts:
-        lines.append(("TOP PRIORITY WEAK POINTS\n", "HEADING_2"))
-        for w in weak_pts:
-            lines.append((f"• [{w.get('timestamp', '00:00')}] {w.get('note', '')}\n", "NORMAL_TEXT"))
-        lines.append(("\n", "NORMAL_TEXT"))
+                lines.append((f"  - Fix [{wp.get('timestamp', '00:00')}]: {wp.get('note', '')}\n", "NORMAL_TEXT"))
 
     rollup = summary.get("roster_rollup") or []
     if rollup:
@@ -193,11 +184,10 @@ def build_team_summary_doc_requests(
             lines.append(
                 (f"• #{r.get('jersey_number', '?')} {r.get('player_name', '')} — [{r.get('overall_grade', 'N/A')}] {r.get('headline', '')}\n", "NORMAL_TEXT")
             )
-        lines.append(("\n", "NORMAL_TEXT"))
 
     next_plan = summary.get("next_practice_plan") or []
     if next_plan:
-        lines.append(("SUGGESTED NEXT-PRACTICE FOCUS\n", "HEADING_2"))
+        lines.append(("NEXT-PRACTICE PLAN\n", "HEADING_2"))
         for idx, item in enumerate(next_plan, start=1):
             lines.append((f"{idx}. {item}\n", "NORMAL_TEXT"))
 

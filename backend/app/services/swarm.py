@@ -18,6 +18,7 @@ from typing import Callable
 
 from app.config import settings
 from app.schemas import (
+    BatchPlayerReportOutput,
     CategoryGrade,
     DrillBreakdownItem,
     KeyValueMetric,
@@ -48,6 +49,85 @@ EVIDENCE-FIRST RULE:
 - Every strength and growth area MUST cite exact video timestamps like [04:12].
 - Only attribute actions to players explicitly verified in the provided timeline.
 """.strip()
+
+CLIPBOARD_STYLE_PROMPT = """
+WRITING STYLE — COACH'S CLIPBOARD (STRICT BREVITY, ZERO FLUFF, NO REPETITION):
+- Write like a sharp varsity basketball coach's clipboard — punchy, scannable, concrete hoops terms only.
+- NEVER pad with filler ("Overall, the player demonstrated...", "It is worth noting that...").
+- NEVER repeat the same play or timestamp across multiple sections (headline, category grades, strengths/growth, drill breakdown).
+- Strict word & bullet caps:
+  * Player headline: 1 crisp sentence (<= 14 words).
+  * Player category_grades: max 3 categories; rationale <= 10 words (fragment style, e.g., "Active gap help, loud closeout calls.").
+  * Player strengths & growth_areas: 2-3 bullets max each, <= 15 words per bullet with [MM:SS].
+  * Player next_step_focus: 1 concrete action cue (<= 18 words).
+  * Target <= 180 words total per Player Report Card so it fits cleanly on 1 printed page.
+  * Team executive_summary: 2-3 crisp sentences max (<= 55 words).
+  * Segment summary: 1 takeaway sentence (<= 18 words); max 2 weak points (<= 12 words each).
+  * Team top_strengths & top_weak_points: exactly 3 bullets each, <= 15 words per bullet with [MM:SS].
+  * Roster rollup headline: <= 8 words per player.
+  * Next-practice plan: 3 concrete items (<= 18 words each) as "Drill Name (Time) — Exact Fix".
+""".strip()
+
+DETAILED_STYLE_PROMPT = """
+WRITING STYLE — DETAILED SCOUTING REPORT:
+- Provide thorough, evidence-backed coaching analysis with concrete basketball terminology and exact [MM:SS] timestamps.
+- Avoid repeating identical observations across sections; keep every bullet actionable and grounded in film evidence.
+""".strip()
+
+
+def _style_prompt(report_style: str) -> str:
+    return DETAILED_STYLE_PROMPT if (report_style or "").strip().lower() == "detailed" else CLIPBOARD_STYLE_PROMPT
+
+
+def _has_meaningful_box_stats(box_score: dict | None) -> bool:
+    if not isinstance(box_score, dict):
+        return False
+    stat_keys = (
+        "minutes",
+        "points",
+        "fg_attempts",
+        "three_attempts",
+        "ft_attempts",
+        "rebounds",
+        "assists",
+        "steals",
+        "blocks",
+        "turnovers",
+        "fouls",
+    )
+    return any(float(box_score.get(k, 0) or 0) > 0 for k in stat_keys)
+
+
+def build_dnp_player_report(
+    player: RosterEntry,
+    session_type: str,
+    box_score: dict | None = None,
+    season_avg: dict | None = None,
+) -> PlayerReportCardOutput:
+    """Deterministic $0 / 0ms N/A report card for DNP or unverified players with < 2 verified film events."""
+    stat_summary: list[KeyValueMetric] = []
+    if session_type == "game" and box_score:
+        stat_summary.append(KeyValueMetric(label="MIN", value=str(box_score.get("minutes", 0))))
+        stat_summary.append(KeyValueMetric(label="PTS", value=str(box_score.get("points", 0))))
+        if season_avg:
+            stat_summary.append(KeyValueMetric(label="Season Avg", value=f"{season_avg.get('ppg', 0)} PPG"))
+    else:
+        stat_summary.append(KeyValueMetric(label="Verified Film Reps", value="0–1 (Insufficient Visibility)"))
+
+    return PlayerReportCardOutput(
+        player_id=player.player_id,
+        player_name=player.full_name,
+        jersey_number=player.jersey,
+        overall_grade="N/A",
+        headline="Insufficient verified film reps or DNP — grade withheld to avoid guessing.",
+        visibility_confidence="insufficient",
+        category_grades=[],
+        strengths=[],
+        growth_areas=[],
+        stat_summary=stat_summary,
+        drill_breakdown=[],
+        next_step_focus="No film grade recorded; confirm active jersey visibility or playing time on next session.",
+    )
 
 
 @dataclass
@@ -182,6 +262,7 @@ class BasketballFilmSwarm:
         official_stats: dict | None = None,
         drill_library_names: list[str] | None = None,
         playbook_context: str = "",
+        report_style: str = "clipboard",
         on_progress: ProgressCallback | None = None,
     ) -> SwarmResult:
         def report(stage: str, pct: int, msg: str) -> None:
@@ -311,7 +392,7 @@ class BasketballFilmSwarm:
         report("verifying", 56, f"Stage 2: Film Coordinator verifying {len(raw_events)} observed events...")
         verified_events = coordinate_and_verify_events(raw_events, roster)
 
-        # Stage 3 — Parallel Specialist Graders (HIGH thinking level)
+        # Stage 3 — Parallel Specialist Graders (MEDIUM thinking + DNP fast-path + batched player scouting)
         scout_sem = asyncio.Semaphore(settings.max_parallel_scouts)
 
         seg_defs = segments or [
@@ -324,25 +405,6 @@ class BasketballFilmSwarm:
                 "prompt": "",
             }
         ]
-        total_graders = len(seg_defs) + len(roster)
-        graders_done = 0
-        report("grading", 60, f"Stage 3: Grading {len(seg_defs)} segments & {len(roster)} players with {settings.gemini_pro_model}...")
-
-        async def _grade_segment(seg: dict) -> SegmentGradeOutput:
-            nonlocal graders_done
-            async with scout_sem:
-                seg_events = [e.model_dump() for e in verified_events if e.segment_id == str(seg["id"])]
-                prompt = self._build_segment_grader_prompt(seg, seg_events, session_type, playbook_context)
-                res = await self.gemini.generate_structured(
-                    prompt,
-                    SegmentGradeOutput,
-                    settings.gemini_pro_model,
-                    thinking_level=settings.gemini_grader_thinking,
-                )
-                graders_done += 1
-                pct = 60 + int((graders_done / max(1, total_graders)) * 29)  # 60% -> 89%
-                report("grading", pct, f"Stage 3: Completed {graders_done}/{total_graders} grades ({seg['drill_name']})...")
-                return res
 
         stats_by_num = {
             str(r.get("player_num", "")).lstrip("#"): r
@@ -353,42 +415,133 @@ class BasketballFilmSwarm:
             for r in (official_stats or {}).get("season_averages", [])
         }
 
-        async def _grade_player(player: RosterEntry) -> PlayerReportCardOutput:
-            nonlocal graders_done
-            async with scout_sem:
-                p_events = [
-                    e.model_dump()
-                    for e in verified_events
-                    if any(s.player_id == player.player_id for s in e.players_involved)
-                ]
-                p_box = stats_by_num.get(player.jersey)
-                p_season = season_by_num.get(player.jersey)
-                prompt = self._build_player_scout_prompt(
+        # Partition roster into deterministic DNP/unverified players ($0/0ms) vs. active players to scout
+        player_reports_by_id: dict[str, PlayerReportCardOutput] = {}
+        active_player_bundles: list[dict] = []
+        for player in roster:
+            p_events = [
+                e.model_dump()
+                for e in verified_events
+                if any(s.player_id == player.player_id for s in e.players_involved)
+            ]
+            p_box = stats_by_num.get(player.jersey)
+            p_season = season_by_num.get(player.jersey)
+            if len(p_events) < 2 and not _has_meaningful_box_stats(p_box):
+                player_reports_by_id[player.player_id] = build_dnp_player_report(
                     player=player,
                     session_type=session_type,
-                    segments=seg_defs,
-                    player_events=p_events,
                     box_score=p_box,
                     season_avg=p_season,
-                    playbook_context=playbook_context,
+                )
+            else:
+                active_player_bundles.append(
+                    {
+                        "player": player,
+                        "events": p_events,
+                        "box_score": p_box,
+                        "season_avg": p_season,
+                    }
+                )
+
+        batch_size = max(1, settings.player_scout_batch_size)
+        player_batches = [
+            active_player_bundles[i : i + batch_size]
+            for i in range(0, len(active_player_bundles), batch_size)
+        ]
+
+        total_units = len(seg_defs) + len(player_batches)
+        units_done = 0
+        dnp_skipped = len(roster) - len(active_player_bundles)
+        skip_note = f" ({dnp_skipped} DNP/unverified instant N/A)" if dnp_skipped else ""
+        report(
+            "grading",
+            60,
+            f"Stage 3: Grading {len(seg_defs)} segments & {len(active_player_bundles)} active players in {len(player_batches)} batch(es){skip_note}...",
+        )
+
+        async def _grade_segment(seg: dict) -> SegmentGradeOutput:
+            nonlocal units_done
+            async with scout_sem:
+                seg_events = [e.model_dump() for e in verified_events if e.segment_id == str(seg["id"])]
+                prompt = self._build_segment_grader_prompt(
+                    seg, seg_events, session_type, playbook_context, report_style=report_style
                 )
                 res = await self.gemini.generate_structured(
                     prompt,
-                    PlayerReportCardOutput,
+                    SegmentGradeOutput,
                     settings.gemini_pro_model,
-                    thinking_level=settings.gemini_grader_thinking,
+                    thinking_level=settings.gemini_stage3_thinking,
                 )
-                graders_done += 1
-                pct = 60 + int((graders_done / max(1, total_graders)) * 29)
-                report("grading", pct, f"Stage 3: Completed {graders_done}/{total_graders} grades (#{player.jersey} {player.full_name})...")
+                units_done += 1
+                pct = 60 + int((units_done / max(1, total_units)) * 29)  # 60% -> 89%
+                report("grading", pct, f"Stage 3: Completed {units_done}/{total_units} grading tasks ({seg['drill_name']})...")
                 return res
 
-        segment_grades, player_reports = await asyncio.gather(
-            asyncio.gather(*[_grade_segment(s) for s in seg_defs]),
-            asyncio.gather(*[_grade_player(p) for p in roster]),
-        )
+        async def _grade_single_player(bundle: dict) -> PlayerReportCardOutput:
+            player: RosterEntry = bundle["player"]
+            prompt = self._build_player_scout_prompt(
+                player=player,
+                session_type=session_type,
+                segments=seg_defs,
+                player_events=bundle["events"],
+                box_score=bundle["box_score"],
+                season_avg=bundle["season_avg"],
+                playbook_context=playbook_context,
+                report_style=report_style,
+            )
+            return await self.gemini.generate_structured(
+                prompt,
+                PlayerReportCardOutput,
+                settings.gemini_pro_model,
+                thinking_level=settings.gemini_stage3_thinking,
+            )
 
-        # Stage 4 — Head Coach Synthesizer (Calibration & Team Summary)
+        async def _grade_player_batch(batch: list[dict]) -> list[PlayerReportCardOutput]:
+            nonlocal units_done
+            async with scout_sem:
+                if len(batch) == 1:
+                    cards = [await _grade_single_player(batch[0])]
+                else:
+                    prompt = self._build_batch_player_scout_prompt(
+                        player_bundles=batch,
+                        session_type=session_type,
+                        segments=seg_defs,
+                        playbook_context=playbook_context,
+                        report_style=report_style,
+                    )
+                    batch_out = await self.gemini.generate_structured(
+                        prompt,
+                        BatchPlayerReportOutput,
+                        settings.gemini_pro_model,
+                        thinking_level=settings.gemini_stage3_thinking,
+                    )
+                    by_id = {c.player_id: c for c in batch_out.reports}
+                    cards = []
+                    for bundle in batch:
+                        p: RosterEntry = bundle["player"]
+                        card = by_id.get(p.player_id)
+                        if card is None:
+                            # Defensive fallback if model omitted a player from the batch
+                            card = await _grade_single_player(bundle)
+                        cards.append(card)
+                units_done += 1
+                pct = 60 + int((units_done / max(1, total_units)) * 29)
+                jerseys = ", ".join(f"#{b['player'].jersey}" for b in batch)
+                report("grading", pct, f"Stage 3: Completed {units_done}/{total_units} grading tasks (Players {jerseys})...")
+                return cards
+
+        segment_grades, batched_player_cards = await asyncio.gather(
+            asyncio.gather(*[_grade_segment(s) for s in seg_defs]),
+            asyncio.gather(*[_grade_player_batch(b) for b in player_batches]),
+        )
+        for group in batched_player_cards:
+            for card in group:
+                player_reports_by_id[card.player_id] = card
+
+        # Preserve exact roster ordering
+        player_reports = [player_reports_by_id[p.player_id] for p in roster if p.player_id in player_reports_by_id]
+
+        # Stage 4 — Head Coach Synthesizer (HIGH thinking for final cross-player calibration & Team Summary)
         report("synthesizing", 91, "Stage 4: Head Coach Synthesizer calibrating grades & building Team Summary...")
         hc_prompt = self._build_head_coach_prompt(
             session_type=session_type,
@@ -398,6 +551,7 @@ class BasketballFilmSwarm:
             official_stats=official_stats,
             drill_library_names=drill_library_names or [],
             playbook_context=playbook_context,
+            report_style=report_style,
         )
         team_summary = await self.gemini.generate_structured(
             hc_prompt,
@@ -461,6 +615,7 @@ Return structured JSON matching WatcherWindowOutput. Be honest and concise; do n
         seg_events: list[dict],
         session_type: str,
         playbook_context: str = "",
+        report_style: str = "clipboard",
     ) -> str:
         playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
         return f"""
@@ -469,10 +624,12 @@ Coach's rubric prompt: {seg.get('prompt') or 'Standard varsity execution, defens
 {playbook_block}
 {CALIBRATED_RUBRIC_PROMPT}
 
-VERIFIED FILM EVENTS FOR THIS SEGMENT:
-{json.dumps(seg_events, indent=2)}
+{_style_prompt(report_style)}
 
-Return SegmentGradeOutput with segment_id='{seg['id']}', drill_name='{seg['drill_name']}', segment_type='{seg.get('segment_type', 'drill')}', time_range='{seg['start_ts']}–{seg['end_ts']}', calibrated team_grade (A+ through F), estimated success_rate_pct (for drills, or -1 if N/A), timestamped strengths, timestamped weak_points, and concrete coaching_adjustments.
+VERIFIED FILM EVENTS FOR THIS SEGMENT:
+{json.dumps(seg_events, separators=(",", ":"))}
+
+Return SegmentGradeOutput with segment_id='{seg['id']}', drill_name='{seg['drill_name']}', segment_type='{seg.get('segment_type', 'drill')}', time_range='{seg['start_ts']}–{seg['end_ts']}', calibrated team_grade (A+ through F), estimated success_rate_pct (for drills, or -1 if N/A), crisp summary, timestamped strengths, timestamped weak_points, and concrete coaching_adjustments.
 """.strip()
 
     def _build_player_scout_prompt(
@@ -484,28 +641,72 @@ Return SegmentGradeOutput with segment_id='{seg['id']}', drill_name='{seg['drill
         box_score: dict | None,
         season_avg: dict | None,
         playbook_context: str = "",
+        report_style: str = "clipboard",
     ) -> str:
         playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
+        seg_compact = [{'name': s['drill_name'], 'time': f"{s['start_ts']}-{s['end_ts']}", 'prompt': s.get('prompt', '')} for s in segments]
         return f"""
 You are an Individual Basketball Player Scout Agent grading #{player.jersey} {player.full_name} (player_id={player.player_id}) for a {session_type.upper()} session.
 
 {CALIBRATED_RUBRIC_PROMPT}
+
+{_style_prompt(report_style)}
 {playbook_block}
 If verified film events for this player are fewer than 2 AND official stats show all zeros (possible DNP), set overall_grade='N/A' and visibility_confidence='insufficient'.
 
 SESSION SEGMENTS & COACH PROMPTS:
-{json.dumps([{'name': s['drill_name'], 'time': f"{s['start_ts']}-{s['end_ts']}", 'prompt': s.get('prompt', '')} for s in segments], indent=2)}
+{json.dumps(seg_compact, separators=(",", ":"))}
 
 OFFICIAL BOX SCORE FOR THIS GAME (Ground Truth — do NOT contradict):
-{json.dumps(box_score, indent=2) if box_score else "N/A (Practice session — evaluate drill execution and habits rather than exact box score)."}
+{json.dumps(box_score, separators=(",", ":")) if box_score else "N/A (Practice session — evaluate drill execution and habits rather than exact box score)."}
 
 SEASON AVERAGES FOR COMPARISON:
-{json.dumps(season_avg, indent=2) if season_avg else "N/A"}
+{json.dumps(season_avg, separators=(",", ":")) if season_avg else "N/A"}
 
 VERIFIED FILM TIMELINE FOR #{player.jersey} {player.full_name}:
-{json.dumps(player_events, indent=2)}
+{json.dumps(player_events, separators=(",", ":"))}
 
-Return PlayerReportCardOutput with player_id='{player.player_id}', player_name='{player.full_name}', jersey_number='{player.jersey}', calibrated A-F overall_grade, 3-4 category_grades, timestamped strengths & growth_areas, stat_summary, drill_breakdown, and one clear next_step_focus.
+Return PlayerReportCardOutput with player_id='{player.player_id}', player_name='{player.full_name}', jersey_number='{player.jersey}', calibrated A-F overall_grade, category_grades, timestamped strengths & growth_areas, stat_summary, drill_breakdown, and one clear next_step_focus.
+""".strip()
+
+    def _build_batch_player_scout_prompt(
+        self,
+        player_bundles: list[dict],
+        session_type: str,
+        segments: list[dict],
+        playbook_context: str = "",
+        report_style: str = "clipboard",
+    ) -> str:
+        """Grade a small cohort (e.g. 4 players) in one call for 60%+ faster Stage 3 and better side-by-side calibration."""
+        playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
+        seg_compact = [{'name': s['drill_name'], 'time': f"{s['start_ts']}-{s['end_ts']}", 'prompt': s.get('prompt', '')} for s in segments]
+        players_payload = [
+            {
+                "player_id": b["player"].player_id,
+                "player_name": b["player"].full_name,
+                "jersey_number": b["player"].jersey,
+                "position": b["player"].position,
+                "box_score": b["box_score"] or "N/A (Practice)",
+                "season_avg": b["season_avg"] or "N/A",
+                "verified_events": b["events"],
+            }
+            for b in player_bundles
+        ]
+        return f"""
+You are a Varsity Basketball Player Scout Panel grading {len(player_bundles)} players side-by-side for a {session_type.upper()} session.
+Grading them together ensures consistent, fairly calibrated relative grades across the roster.
+
+{CALIBRATED_RUBRIC_PROMPT}
+
+{_style_prompt(report_style)}
+{playbook_block}
+SESSION SEGMENTS & COACH PROMPTS:
+{json.dumps(seg_compact, separators=(",", ":"))}
+
+PLAYERS TO GRADE (return EXACTLY one PlayerReportCardOutput per player, preserving exact player_id, player_name, and jersey_number):
+{json.dumps(players_payload, separators=(",", ":"))}
+
+Return BatchPlayerReportOutput with a `reports` array containing one crisp, evidence-backed PlayerReportCardOutput for every player listed above.
 """.strip()
 
     def _build_head_coach_prompt(
@@ -517,28 +718,33 @@ Return PlayerReportCardOutput with player_id='{player.player_id}', player_name='
         official_stats: dict | None,
         drill_library_names: list[str],
         playbook_context: str = "",
+        report_style: str = "clipboard",
     ) -> str:
         playbook_block = f"\n{playbook_context}\n" if playbook_context else ""
+        team_stats = {k: v for k, v in (official_stats or {}).items() if k not in ('players', 'season_averages')} if official_stats else "N/A (Practice)"
         return f"""
 You are the Head Coach Synthesizer Agent finalizing the '{title}' ({session_type.upper()}) Team Summary.
 
 {CALIBRATED_RUBRIC_PROMPT}
+
+{_style_prompt(report_style)}
 {playbook_block}
 TASK:
 1. Perform a cross-player calibration check so the team grade and individual player grades are internally consistent.
-2. Produce an executive summary, top 3 team strengths, top 3 priority weak points (all with exact timestamps), team statistical summary, roster grade rollup, and 3 concrete Next-Practice Recommendations referencing drills from the coach's Drill Library where relevant.
+2. Produce an executive summary, top 3 team strengths, top 3 priority weak points (all with exact timestamps), team statistical summary, compact roster grade rollup, and 3 concrete Next-Practice Recommendations referencing drills from the coach's Drill Library where relevant.
+3. Preserve each segment's grade cleanly without repeating segment weak points verbatim in top_weak_points.
 
 AVAILABLE DRILL LIBRARY:
 {json.dumps(drill_library_names)}
 
 OFFICIAL GAME TEAM STATS (if Game):
-{json.dumps({k: v for k, v in (official_stats or {}).items() if k not in ('players', 'season_averages')}, indent=2) if official_stats else "N/A (Practice)"}
+{json.dumps(team_stats, separators=(",", ":")) if isinstance(team_stats, dict) else team_stats}
 
 SEGMENT GRADES:
-{json.dumps([s.model_dump() for s in segment_grades], indent=2)}
+{json.dumps([s.model_dump() for s in segment_grades], separators=(",", ":"))}
 
 PLAYER REPORT CARDS:
-{json.dumps([p.model_dump() for p in player_reports], indent=2)}
+{json.dumps([p.model_dump() for p in player_reports], separators=(",", ":"))}
 
 Return TeamSummaryOutput.
 """.strip()
