@@ -17,6 +17,20 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
+def _is_daily_quota_error(exc: Exception) -> bool:
+    """Detect daily quota exhaustion (e.g. Free Tier 20 req/day) where sleeping 10s won't help."""
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "generaterequestsperday",
+            "requests per day",
+            "free_tier_requests",
+            "perdayperproject",
+        )
+    )
+
+
 def _is_retryable_gemini_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
@@ -35,6 +49,7 @@ def _is_retryable_gemini_error(exc: Exception) -> bool:
             "deadline",
             "timed out",
             "connection",
+            "video ingestion failed",
         )
     )
 
@@ -117,6 +132,10 @@ class GeminiClient:
                 return fn()
             except Exception as exc:
                 last_exc = exc
+                # Do NOT waste 30s retrying the same model if its daily quota (e.g. Free Tier 20/day) is exhausted
+                if _is_daily_quota_error(exc):
+                    logger.warning("Gemini %s hit daily quota limit — skipping retries on this model", label)
+                    raise
                 if attempt < max_attempts and _is_retryable_gemini_error(exc):
                     base_delay = min(40, 4 * (2 ** (attempt - 1)))
                     delay = base_delay + random.uniform(0.5, 2.5)
@@ -135,7 +154,7 @@ class GeminiClient:
         raise last_exc
 
     def _run_with_model_fallback(self, invoker, primary_model: str, label: str):
-        """Try primary model with retries; if still 503/unavailable, walk through the multi-tier fallback chain."""
+        """Try primary model with retries; if 503/429/quota, walk through the multi-tier fallback chain."""
         candidates = [primary_model] + [m for m in settings.fallback_model_chain if m != primary_model]
         last_exc: Exception | None = None
 
@@ -150,11 +169,12 @@ class GeminiClient:
                 )
             except Exception as exc:
                 last_exc = exc
-                if not _is_retryable_gemini_error(exc):
+                can_step = _is_retryable_gemini_error(exc) or is_fallback
+                if not can_step:
                     raise
                 if idx + 1 < len(candidates):
                     logger.warning(
-                        "Model %s remained unavailable for %s (%s); stepping to fallback %s",
+                        "Model %s failed for %s (%s); stepping to fallback %s",
                         target_model,
                         label,
                         exc,
@@ -166,28 +186,45 @@ class GeminiClient:
         assert last_exc is not None
         raise last_exc
 
-    def _upload_and_wait_sync(self, video_path: Path) -> tuple[str, str]:
-        """Upload a video to Gemini Files API, poll until ACTIVE, and return (name, uri)."""
+    def _upload_and_wait_sync(self, video_path: Path, max_upload_attempts: int = 3) -> tuple[str, str]:
+        """Upload a video to Gemini Files API, poll until ACTIVE (retrying intermittent FAILED states), and return (name, uri)."""
         client = self._get_client()
-        uploaded = self._call_with_retry(
-            lambda: client.files.upload(file=str(video_path), config={"mime_type": "video/mp4"}),
-            label=f"files.upload({video_path.name})",
-        )
-        deadline = time.time() + 420
-        while getattr(uploaded.state, "name", str(uploaded.state)) == "PROCESSING":
-            if time.time() > deadline:
-                raise TimeoutError(f"Gemini video processing timed out for {video_path.name}")
-            time.sleep(3)
-            uploaded = self._call_with_retry(
-                lambda: client.files.get(name=uploaded.name),
-                label=f"files.get({uploaded.name})",
-                max_attempts=5,
-            )
+        last_err_detail = ""
 
-        state_name = getattr(uploaded.state, "name", str(uploaded.state))
-        if state_name == "FAILED":
-            raise RuntimeError(f"Gemini video ingestion failed for {video_path.name}")
-        return str(uploaded.name), str(uploaded.uri)
+        for upload_attempt in range(1, max_upload_attempts + 1):
+            uploaded = self._call_with_retry(
+                lambda: client.files.upload(file=str(video_path), config={"mime_type": "video/mp4"}),
+                label=f"files.upload({video_path.name})",
+            )
+            deadline = time.time() + 420
+            while getattr(uploaded.state, "name", str(uploaded.state)) == "PROCESSING":
+                if time.time() > deadline:
+                    raise TimeoutError(f"Gemini video processing timed out for {video_path.name}")
+                time.sleep(3)
+                uploaded = self._call_with_retry(
+                    lambda: client.files.get(name=uploaded.name),
+                    label=f"files.get({uploaded.name})",
+                    max_attempts=5,
+                )
+
+            state_name = getattr(uploaded.state, "name", str(uploaded.state))
+            if state_name != "FAILED":
+                return str(uploaded.name), str(uploaded.uri)
+
+            err_obj = getattr(uploaded, "error", None)
+            last_err_detail = f" ({err_obj})" if err_obj else ""
+            logger.warning(
+                "Gemini Files API returned state=FAILED for %s%s (attempt %d/%d)",
+                video_path.name,
+                last_err_detail,
+                upload_attempt,
+                max_upload_attempts,
+            )
+            self._delete_remote_sync(str(uploaded.name))
+            if upload_attempt < max_upload_attempts:
+                time.sleep(4 * upload_attempt + random.uniform(0.5, 2.0))
+
+        raise RuntimeError(f"Gemini video ingestion failed for {video_path.name}{last_err_detail}")
 
     def _delete_remote_sync(self, remote_name: str) -> None:
         try:
@@ -236,18 +273,37 @@ class GeminiClient:
         def _invoke(target_model: str, is_fallback: bool):
             cfg = dict(base_cfg_kwargs)
             if (media_processing or "").upper() != "AGENTIC":
-                # On fallback after persistent 503 on HIGH res, step down to MEDIUM to ease serving load
+                # On fallback after persistent 503/429 on HIGH res, step down to MEDIUM to ease serving load
                 eff_res = (
                     "MEDIUM"
                     if is_fallback and (media_resolution or settings.gemini_video_resolution).upper() == "HIGH"
                     else media_resolution
                 )
                 cfg["media_resolution"] = _resolve_media_resolution(eff_res)
-            return client.models.generate_content(
-                model=target_model,
-                contents=contents,
-                config=types.GenerateContentConfig(**cfg),
-            )
+            try:
+                return client.models.generate_content(
+                    model=target_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**cfg),
+                )
+            except Exception as exc:
+                # Some fallback models reject optional thinking_config or media_resolution with HTTP 400; retry with minimal JSON config
+                if is_fallback and "400" in str(exc):
+                    logger.warning(
+                        "Fallback model %s returned 400 with full config (%s); retrying with minimal config",
+                        target_model,
+                        exc,
+                    )
+                    minimal_cfg = {
+                        "response_mime_type": "application/json",
+                        "response_schema": response_schema,
+                    }
+                    return client.models.generate_content(
+                        model=target_model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(**minimal_cfg),
+                    )
+                raise
 
         response = self._run_with_model_fallback(_invoke, model, label=label)
         if getattr(response, "parsed", None) is not None:
