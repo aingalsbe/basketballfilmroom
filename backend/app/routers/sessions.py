@@ -369,6 +369,22 @@ async def _execute_swarm_job(session_id: str) -> None:
             app_cfg = _load_app_settings(db)
             report_style = app_cfg.get("report_style", "clipboard")
 
+            def _on_remote_file_uploaded(file_name: str, file_uri: str) -> None:
+                with SessionLocal() as u_db:
+                    s_row = u_db.get(FilmSession, session_id)
+                    if s_row:
+                        s_row.gemini_file_name = file_name
+                        s_row.gemini_file_uri = file_uri
+                        s_row.gemini_file_expires_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=47)
+                        u_db.commit()
+
+            def _on_stage2_verified(events) -> None:
+                with SessionLocal() as v_db:
+                    s_row = v_db.get(FilmSession, session_id)
+                    if s_row:
+                        s_row.verified_events_json = [e.model_dump() for e in events]
+                        v_db.commit()
+
             # Check for non-expired 48h Gemini Files API upload cache (enables instant Re-Run Swarm!)
             cached_remote: tuple[str, str] | None = None
             now_utc = dt.datetime.now(dt.timezone.utc)
@@ -378,6 +394,20 @@ async def _execute_swarm_job(session_id: str) -> None:
                     exp = exp.replace(tzinfo=dt.timezone.utc)
                 if exp > now_utc:
                     cached_remote = (session.gemini_file_name or "", session.gemini_file_uri)
+
+            # If a previous run failed in Stage 3/4 after Stage 2 already checkpointed events, resume at Stage 3 ($0 video re-spend)
+            cached_verified = None
+            if (
+                session.verified_events_json
+                and not session.team_summary_json
+                and isinstance(session.verified_events_json, list)
+            ):
+                from app.schemas import ObservedEventSchema
+
+                try:
+                    cached_verified = [ObservedEventSchema.model_validate(e) for e in session.verified_events_json]
+                except Exception:
+                    cached_verified = None
 
             swarm = BasketballFilmSwarm()
             work_dir = settings.storage_path / "sessions" / session_id / "work"
@@ -398,6 +428,9 @@ async def _execute_swarm_job(session_id: str) -> None:
                 opponent_jersey_color=session.opponent_jersey_color or "",
                 first_half_basket=session.first_half_basket or "",
                 cached_remote_file=cached_remote,
+                cached_verified_events=cached_verified,
+                on_remote_file_uploaded=_on_remote_file_uploaded,
+                on_stage2_verified=_on_stage2_verified,
                 on_progress=_on_progress,
             )
 

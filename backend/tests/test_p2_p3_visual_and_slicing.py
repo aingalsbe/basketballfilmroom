@@ -322,3 +322,139 @@ async def test_p3_window_dedupe_adaptive_resolution_dead_time_filter_and_cached_
     assert len(stage1_calls) == 2
     # Visual Key PNG was composed and attached to Stage 1 Watchers!
     assert stage1_calls[0]["reference_image_bytes"].startswith(b"\x89PNG")
+
+
+@pytest.mark.asyncio
+async def test_503_resilience_fallback_chain_deferred_retry_and_stage2_resume(tmp_path: Path, monkeypatch):
+    """Verify Fixes 1-3: multi-tier model fallback chain, deferred 503 window recovery at MEDIUM res, instant upload cache, and Stage 2 resume."""
+    from app.services.gemini_client import GeminiClient
+
+    # 1. Verify multi-tier fallback chain walks past multiple 503 models to a healthy pool
+    monkeypatch.setattr("app.services.gemini_client.time.sleep", lambda _s: None)
+    gc = GeminiClient(api_key="test-key")
+    tried_models: list[tuple[str, bool]] = []
+
+    def _flaky_invoker(model_name: str, is_fallback: bool):
+        tried_models.append((model_name, is_fallback))
+        if model_name in ("gemini-3.8-flash", "gemini-3.6-flash"):
+            raise RuntimeError("503 UNAVAILABLE: high demand")
+        return f"ok:{model_name}"
+
+    res = gc._run_with_model_fallback(_flaky_invoker, "gemini-3.8-flash", label="test-503-chain")
+    assert res == "ok:gemini-3.5-flash-lite"
+    assert tried_models[0] == ("gemini-3.8-flash", False)
+    assert any(m == "gemini-3.6-flash" and fb for m, fb in tried_models)
+    assert tried_models[-1] == ("gemini-3.5-flash-lite", True)
+
+    # 2. Verify deferred 503 window recovers on sequential MEDIUM-res cooldown pass + callbacks fire
+    dummy_mp4 = tmp_path / "game_503.mp4"
+    dummy_mp4.write_bytes(b"fake-mp4")
+    roster = [RosterEntry(player_id="p1", full_name="Chase Miller", jersey="24")]
+
+    uploaded_callbacks: list[tuple[str, str]] = []
+    stage2_checkpoints: list[int] = []
+    window_attempts: dict[float, int] = {}
+    resolutions_used: list[tuple[float, str]] = []
+
+    class FakeGeminiDeferred:
+        is_live = True
+
+        async def upload_video_file(self, video_path: Path):
+            return ("files/up1", "https://generativelanguage.googleapis.com/v1beta/files/up1")
+
+        async def analyze_remote_video(self, **kwargs):
+            start_s = kwargs["start_sec"]
+            resolutions_used.append((start_s, kwargs["media_resolution"]))
+            window_attempts[start_s] = window_attempts.get(start_s, 0) + 1
+            # First window fails with 503 on first pass, then succeeds on deferred cooldown retry!
+            if start_s == 0.0 and window_attempts[start_s] == 1:
+                raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+            return WatcherWindowOutput(
+                events=[
+                    ObservedEventSchema(
+                        start_ts="00:10",
+                        end_ts="00:15",
+                        outcome="success",
+                        category="Defense",
+                        observation="Contested jumper",
+                        players_involved=[PlayerSighting(jersey_seen="24", confidence="high")],
+                    ),
+                    ObservedEventSchema(
+                        start_ts="00:40",
+                        end_ts="00:45",
+                        outcome="success",
+                        category="Offense",
+                        observation="Strong drive",
+                        players_involved=[PlayerSighting(jersey_seen="24", confidence="high")],
+                    ),
+                ]
+            )
+
+        async def generate_structured(self, prompt: str, response_schema, model=None, thinking_level=None):
+            if response_schema is SegmentGradeOutput:
+                return SegmentGradeOutput(
+                    segment_id="seg-1",
+                    drill_name="Game",
+                    segment_type="game_quarter",
+                    time_range="00:00–04:00",
+                    team_grade="B+",
+                    summary="Resilient effort.",
+                )
+            if response_schema is PlayerReportCardOutput:
+                return PlayerReportCardOutput(
+                    player_id="p1",
+                    player_name="Chase Miller",
+                    jersey_number="24",
+                    overall_grade="B+",
+                    headline="Steady two-way play.",
+                )
+            return TeamSummaryOutput(overall_team_grade="B+", executive_summary="Solid win.")
+
+    class FakeTwoWinPerception:
+        def prepare_windows(self, source_video, segments, session_type, work_dir, on_window_progress=None):
+            return [
+                VideoWindow(0, "seg-1", "Game", "game_quarter", 0.0, 120.0, "full", "", clip_path=source_video, use_remote_offset=True),
+                VideoWindow(1, "seg-1", "Game", "game_quarter", 112.0, 240.0, "full", "", clip_path=source_video, use_remote_offset=True),
+            ]
+
+    swarm = BasketballFilmSwarm(gemini=FakeGeminiDeferred(), perception=FakeTwoWinPerception())
+    result = await swarm.run(
+        session_type="game",
+        title="Game 503 Recovery",
+        roster=roster,
+        segments=[{"id": "seg-1", "start_ts": "00:00", "end_ts": "04:00", "segment_type": "game_quarter", "drill_name": "Game", "court_zone": "full", "prompt": ""}],
+        video_path=dummy_mp4,
+        work_dir=tmp_path / "work",
+        on_remote_file_uploaded=lambda n, u: uploaded_callbacks.append((n, u)),
+        on_stage2_verified=lambda evs: stage2_checkpoints.append(len(evs)),
+        deferred_retry_cooldown_sec=0.0,
+    )
+
+    assert uploaded_callbacks == [("files/up1", "https://generativelanguage.googleapis.com/v1beta/files/up1")]
+    assert len(stage2_checkpoints) == 1 and stage2_checkpoints[0] >= 2
+    assert window_attempts[0.0] == 2  # initial 503 + recovered on deferred pass
+    # Deferred retry stepped down to MEDIUM resolution
+    assert (0.0, "MEDIUM") in resolutions_used
+
+    # 3. Verify resuming from Stage 2 checkpoint skips Stage 1 completely (0 video calls!)
+    video_calls_on_resume = 0
+
+    class FakeResumeGemini(FakeGeminiDeferred):
+        async def analyze_remote_video(self, **kwargs):
+            nonlocal video_calls_on_resume
+            video_calls_on_resume += 1
+            raise AssertionError("Should not watch video when resuming from Stage 2 checkpoint!")
+
+    swarm_resume = BasketballFilmSwarm(gemini=FakeResumeGemini(), perception=FakeTwoWinPerception())
+    resumed = await swarm_resume.run(
+        session_type="game",
+        title="Game 503 Recovery",
+        roster=roster,
+        segments=[{"id": "seg-1", "start_ts": "00:00", "end_ts": "04:00", "segment_type": "game_quarter", "drill_name": "Game", "court_zone": "full", "prompt": ""}],
+        video_path=dummy_mp4,
+        work_dir=tmp_path / "work2",
+        cached_verified_events=result.verified_events,
+        deferred_retry_cooldown_sec=0.0,
+    )
+    assert video_calls_on_resume == 0
+    assert resumed.team_summary.overall_team_grade == "B+"

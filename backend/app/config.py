@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     gemini_pro_model: str = "gemini-3.8-flash"
     gemini_lite_model: str = "gemini-3.5-flash-lite"  # Pass 0 coarse dead-time scanner (2.5x cheaper)
     gemini_fallback_model: str = "gemini-3.6-flash"
+    gemini_fallback_models: str = "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-4-hydrogen"  # Multi-tier 503 fallback chain
     gemini_video_fps: float = 2.0            # Override 1 FPS default for fast basketball action
     gemini_video_resolution: str = "HIGH"    # Full-court resolution (HIGH sharpens distant Hudl jerseys)
     gemini_half_court_resolution: str = "MEDIUM"  # Half-court crops already zoom 1.72x -> ~45% fewer tokens
@@ -56,12 +57,22 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080"
 
     # Swarm / Media Tuning
-    practice_window_seconds: int = 180  # 3.0 min chunks for practice drills
-    game_window_seconds: int = 210      # 3.5 min chunks for games/scrimmages
+    practice_window_seconds: int = 150  # 2.5 min chunks for practice drills
+    game_window_seconds: int = 135      # 2.25 min chunks for full-court games (smaller payload avoids 503 spikes)
     window_overlap_seconds: int = 8     # 8s overlap so reps crossing boundaries aren't missed
-    max_parallel_watchers: int = 4
+    max_parallel_watchers: int = 2      # Keep to 2 concurrent high-res video streams to avoid Gemini 503 bursts
+    watcher_launch_stagger_sec: float = 2.0  # Gentle stagger between parallel video watcher launches
     max_parallel_scouts: int = 6
     player_scout_batch_size: int = 4    # Grade up to 4 active players per Stage 3 call for speed & side-by-side calibration
+
+    @property
+    def fallback_model_chain(self) -> list[str]:
+        ordered: list[str] = []
+        for raw in [self.gemini_fallback_model, *self.gemini_fallback_models.split(",")]:
+            cleaned = raw.strip()
+            if cleaned and cleaned not in ordered:
+                ordered.append(cleaned)
+        return ordered
 
     @property
     def cors_origin_list(self) -> list[str]:

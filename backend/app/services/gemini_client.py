@@ -135,25 +135,36 @@ class GeminiClient:
         raise last_exc
 
     def _run_with_model_fallback(self, invoker, primary_model: str, label: str):
-        """Try primary model with retries; if still 503/unavailable, automatically fall back to fallback model."""
-        try:
-            return self._call_with_retry(lambda: invoker(primary_model), label=f"{label}:{primary_model}")
-        except Exception as primary_exc:
-            fallback = (settings.gemini_fallback_model or "").strip()
-            if fallback and fallback != primary_model and _is_retryable_gemini_error(primary_exc):
-                logger.warning(
-                    "Primary model %s remained unavailable for %s (%s); falling back to %s",
-                    primary_model,
-                    label,
-                    primary_exc,
-                    fallback,
-                )
+        """Try primary model with retries; if still 503/unavailable, walk through the multi-tier fallback chain."""
+        candidates = [primary_model] + [m for m in settings.fallback_model_chain if m != primary_model]
+        last_exc: Exception | None = None
+
+        for idx, target_model in enumerate(candidates):
+            is_fallback = idx > 0
+            attempts = 4 if idx == 0 else 3
+            try:
                 return self._call_with_retry(
-                    lambda: invoker(fallback),
-                    label=f"{label}:fallback:{fallback}",
-                    max_attempts=3,
+                    lambda tm=target_model, fb=is_fallback: invoker(tm, fb),
+                    label=f"{label}:{target_model}" + (":fallback" if is_fallback else ""),
+                    max_attempts=attempts,
                 )
-            raise
+            except Exception as exc:
+                last_exc = exc
+                if not _is_retryable_gemini_error(exc):
+                    raise
+                if idx + 1 < len(candidates):
+                    logger.warning(
+                        "Model %s remained unavailable for %s (%s); stepping to fallback %s",
+                        target_model,
+                        label,
+                        exc,
+                        candidates[idx + 1],
+                    )
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
 
     def _upload_and_wait_sync(self, video_path: Path) -> tuple[str, str]:
         """Upload a video to Gemini Files API, poll until ACTIVE, and return (name, uri)."""
@@ -209,26 +220,33 @@ class GeminiClient:
             end_sec=end_sec,
             media_processing=media_processing,
         )
-        cfg_kwargs: dict = {
+        base_cfg_kwargs: dict = {
             "response_mime_type": "application/json",
             "response_schema": response_schema,
         }
-        if (media_processing or "").upper() != "AGENTIC":
-            cfg_kwargs["media_resolution"] = _resolve_media_resolution(media_resolution)
         thinking_cfg = _resolve_thinking_config(thinking_level or settings.gemini_watcher_thinking)
         if thinking_cfg is not None:
-            cfg_kwargs["thinking_config"] = thinking_cfg
+            base_cfg_kwargs["thinking_config"] = thinking_cfg
 
         contents: list = [video_part]
         if reference_image_bytes:
             contents.append(types.Part.from_bytes(data=reference_image_bytes, mime_type="image/png"))
         contents.append(prompt)
 
-        def _invoke(target_model: str):
+        def _invoke(target_model: str, is_fallback: bool):
+            cfg = dict(base_cfg_kwargs)
+            if (media_processing or "").upper() != "AGENTIC":
+                # On fallback after persistent 503 on HIGH res, step down to MEDIUM to ease serving load
+                eff_res = (
+                    "MEDIUM"
+                    if is_fallback and (media_resolution or settings.gemini_video_resolution).upper() == "HIGH"
+                    else media_resolution
+                )
+                cfg["media_resolution"] = _resolve_media_resolution(eff_res)
             return client.models.generate_content(
                 model=target_model,
                 contents=contents,
-                config=types.GenerateContentConfig(**cfg_kwargs),
+                config=types.GenerateContentConfig(**cfg),
             )
 
         response = self._run_with_model_fallback(_invoke, model, label=label)
@@ -283,7 +301,7 @@ class GeminiClient:
         if thinking_cfg is not None:
             cfg_kwargs["thinking_config"] = thinking_cfg
 
-        def _invoke(target_model: str):
+        def _invoke(target_model: str, _is_fallback: bool):
             return client.models.generate_content(
                 model=target_model,
                 contents=prompt,
@@ -319,7 +337,7 @@ class GeminiClient:
         if thinking_cfg is not None:
             cfg_kwargs["thinking_config"] = thinking_cfg
 
-        def _invoke(target_model: str):
+        def _invoke(target_model: str, _is_fallback: bool):
             return client.models.generate_content(
                 model=target_model,
                 contents=contents,

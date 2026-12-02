@@ -419,8 +419,17 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
         opponent_jersey_color: str = "",
         first_half_basket: str = "",
         cached_remote_file: tuple[str, str] | None = None,
+        cached_verified_events: list[ObservedEventSchema] | None = None,
+        on_remote_file_uploaded: Callable[[str, str], None] | None = None,
+        on_stage2_verified: Callable[[list[ObservedEventSchema]], None] | None = None,
+        deferred_retry_cooldown_sec: float = 20.0,
         on_progress: ProgressCallback | None = None,
     ) -> SwarmResult:
+        import logging
+        from app.services.gemini_client import _is_retryable_gemini_error
+
+        logger = logging.getLogger(__name__)
+
         def report(stage: str, pct: int, msg: str) -> None:
             if on_progress:
                 on_progress(stage, pct, msg)
@@ -457,104 +466,117 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
             )
 
         dnp_jerseys = _extract_dnp_jerseys(official_stats, session_type)
-        # Compose optional 1-image Roster Visual Key PNG (~258 tokens) if any active player has a reference photo
-        visual_key_png = await asyncio.to_thread(
-            compose_roster_visual_key,
-            [
-                {
-                    "full_name": p.full_name,
-                    "jersey": p.jersey,
-                    "position": p.position,
-                    "visual_notes": p.visual_notes,
-                    "photo_path": p.photo_path,
-                }
-                for p in roster
-                if p.jersey.lstrip("#").strip() not in dnp_jerseys
-            ],
-            session_type,
-            our_jersey_color,
-        )
+        shared_remote_name = cached_remote_file[0] if cached_remote_file else ""
+        shared_remote_uri = cached_remote_file[1] if cached_remote_file else ""
 
-        roster_prompt = build_visual_roster_prompt(
-            roster=roster,
-            session_type=session_type,
-            our_jersey_color=our_jersey_color,
-            opponent_jersey_color=opponent_jersey_color,
-            first_half_basket=first_half_basket,
-            dnp_jerseys=dnp_jerseys,
-            has_visual_key=bool(visual_key_png),
-        )
-        leads = (official_stats or {}).get("investigation_leads", [])
+        # Resume directly at Stage 3 if Stage 2 already checkpointed verified events on an interrupted run!
+        if cached_verified_events:
+            verified_events = list(cached_verified_events)
+            report(
+                "grading",
+                58,
+                f"Resuming from Stage 2 checkpoint ({len(verified_events)} verified events; skipping video re-watch)...",
+            )
+        else:
+            # Compose optional 1-image Roster Visual Key PNG (~258 tokens) if any active player has a reference photo
+            visual_key_png = await asyncio.to_thread(
+                compose_roster_visual_key,
+                [
+                    {
+                        "full_name": p.full_name,
+                        "jersey": p.jersey,
+                        "position": p.position,
+                        "visual_notes": p.visual_notes,
+                        "photo_path": p.photo_path,
+                    }
+                    for p in roster
+                    if p.jersey.lstrip("#").strip() not in dnp_jerseys
+                ],
+                session_type,
+                our_jersey_color,
+            )
 
-        # Stage 1 — Upload Once (or reuse 48h cached Gemini File URI) + Optional Pass 0 Dead-Time Filter
-        shared_remote_name = ""
-        shared_remote_uri = ""
-        needs_shared_upload = any(w.use_remote_offset for w in windows)
-        if needs_shared_upload and video_path is not None:
-            if cached_remote_file and cached_remote_file[1]:
-                shared_remote_name, shared_remote_uri = cached_remote_file
-                report("watching", 27, f"Reusing cached Gemini upload for {video_path.name} (instant start)...")
-            else:
-                report(
-                    "watching",
-                    26,
-                    f"Uploading {video_path.name} once to Gemini Files API for zero-CPU offset analysis...",
-                )
-                shared_remote_name, shared_remote_uri = await self.gemini.upload_video_file(video_path)
+            roster_prompt = build_visual_roster_prompt(
+                roster=roster,
+                session_type=session_type,
+                our_jersey_color=our_jersey_color,
+                opponent_jersey_color=opponent_jersey_color,
+                first_half_basket=first_half_basket,
+                dnp_jerseys=dnp_jerseys,
+                has_visual_key=bool(visual_key_png),
+            )
+            leads = (official_stats or {}).get("investigation_leads", [])
 
-            # Pass 0: On long unsegmented full-court film (> 10 min), skip halftime/timeouts via gemini-3.5-flash-lite AGENTIC
-            total_span_sec = max((w.end_sec for w in windows), default=0.0)
-            if (
-                settings.enable_dead_time_filter
-                and not segments
-                and total_span_sec >= 600.0
-                and shared_remote_uri
-            ):
-                report(
-                    "watching",
-                    28,
-                    f"Pass 0: Scanning with {settings.gemini_lite_model} (Agentic) to skip dead time & breaks...",
-                )
-                scan = await self._run_coarse_activity_scan(shared_remote_uri, session_type, total_span_sec)
-                if scan and scan.active_intervals:
-                    filtered_windows = build_windows_from_active_intervals(
-                        intervals=[i.model_dump() for i in scan.active_intervals],
-                        session_type=session_type,
-                        total_duration_sec=total_span_sec,
-                        source_video=video_path,
-                        base_segment={
-                            "id": "full-game",
-                            "drill_name": title,
-                            "segment_type": "game_quarter" if session_type == "game" else "scrimmage",
-                            "prompt": "",
-                        },
+            # Stage 1 — Upload Once (or reuse 48h cached Gemini File URI) + Optional Pass 0 Dead-Time Filter
+            needs_shared_upload = any(w.use_remote_offset for w in windows)
+            if needs_shared_upload and video_path is not None:
+                if shared_remote_uri:
+                    report("watching", 27, f"Reusing cached Gemini upload for {video_path.name} (instant start)...")
+                else:
+                    report(
+                        "watching",
+                        26,
+                        f"Uploading {video_path.name} once to Gemini Files API for zero-CPU offset analysis...",
                     )
-                    if filtered_windows and len(filtered_windows) < len(windows):
-                        windows = filtered_windows
+                    shared_remote_name, shared_remote_uri = await self.gemini.upload_video_file(video_path)
+                    # Persist uploaded URI immediately so retries NEVER have to re-upload the MP4!
+                    if on_remote_file_uploaded and shared_remote_uri:
+                        on_remote_file_uploaded(shared_remote_name, shared_remote_uri)
 
-        # Deduplicate identical (start_sec, end_sec, court_zone) windows (e.g., 2 drills on same clip -> 1 Watcher call!)
-        window_groups = group_overlapping_windows(windows)
-        total_groups = len(window_groups)
-        groups_done = 0
-        dedupe_note = f" (merged from {len(windows)} overlapping slots)" if len(window_groups) < len(windows) else ""
-        report(
-            "watching",
-            30,
-            f"Stage 1: Running {total_groups} {settings.gemini_flash_model} watcher(s){dedupe_note}...",
-        )
-        sem = asyncio.Semaphore(settings.max_parallel_watchers)
+                # Pass 0: On long unsegmented full-court film (> 10 min), skip halftime/timeouts via gemini-3.5-flash-lite AGENTIC
+                total_span_sec = max((w.end_sec for w in windows), default=0.0)
+                if (
+                    settings.enable_dead_time_filter
+                    and not segments
+                    and total_span_sec >= 600.0
+                    and shared_remote_uri
+                ):
+                    report(
+                        "watching",
+                        28,
+                        f"Pass 0: Scanning with {settings.gemini_lite_model} (Agentic) to skip dead time & breaks...",
+                    )
+                    scan = await self._run_coarse_activity_scan(shared_remote_uri, session_type, total_span_sec)
+                    if scan and scan.active_intervals:
+                        filtered_windows = build_windows_from_active_intervals(
+                            intervals=[i.model_dump() for i in scan.active_intervals],
+                            session_type=session_type,
+                            total_duration_sec=total_span_sec,
+                            source_video=video_path,
+                            base_segment={
+                                "id": "full-game",
+                                "drill_name": title,
+                                "segment_type": "game_quarter" if session_type == "game" else "scrimmage",
+                                "prompt": "",
+                            },
+                        )
+                        if filtered_windows and len(filtered_windows) < len(windows):
+                            windows = filtered_windows
 
-        async def _watch_group(group: list[VideoWindow]) -> list[ObservedEventSchema]:
-            nonlocal groups_done
-            primary = group[0]
-            async with sem:
+            # Deduplicate identical (start_sec, end_sec, court_zone) windows (e.g., 2 drills on same clip -> 1 Watcher call!)
+            window_groups = group_overlapping_windows(windows)
+            total_groups = len(window_groups)
+            groups_done = 0
+            dedupe_note = f" (merged from {len(windows)} overlapping slots)" if len(window_groups) < len(windows) else ""
+            report(
+                "watching",
+                30,
+                f"Stage 1: Running {total_groups} {settings.gemini_flash_model} watcher(s){dedupe_note}...",
+            )
+            sem = asyncio.Semaphore(settings.max_parallel_watchers)
+
+            async def _execute_group_call(
+                group: list[VideoWindow],
+                force_resolution: str | None = None,
+            ) -> list[ObservedEventSchema]:
+                primary = group[0]
                 if len(group) == 1:
                     prompt = self._build_watcher_prompt(primary, session_type, roster_prompt, leads, playbook_context)
                 else:
                     prompt = self._build_multi_segment_watcher_prompt(group, session_type, roster_prompt, leads, playbook_context)
 
                 # Adaptive resolution: half-court cropped clips zoom 1.72x closer -> MEDIUM resolution saves ~45% tokens
-                win_resolution = (
+                win_resolution = force_resolution or (
                     settings.gemini_half_court_resolution
                     if primary.court_zone in ("left_half", "right_half")
                     else settings.gemini_video_resolution
@@ -606,28 +628,100 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
                             }
                         )
                     )
-                groups_done += 1
-                pct = 30 + int((groups_done / max(1, total_groups)) * 24)  # 30% -> 54%
-                label_names = " + ".join(w.segment_name for w in group)
-                report(
-                    "watching",
-                    pct,
-                    f"Stage 1: Analyzed {groups_done}/{total_groups} video windows ({label_names})...",
-                )
                 return adjusted
 
-        watcher_results = await asyncio.gather(*[_watch_group(g) for g in window_groups])
-        raw_events = [ev for group in watcher_results for ev in group]
+            deferred_groups: list[tuple[list[VideoWindow], Exception]] = []
 
-        # Stage 2 — Film Coordinator (Dedupe & Jersey + Uniform Color + DNP + Lookalike Confidence Gate)
-        report("verifying", 56, f"Stage 2: Film Coordinator verifying {len(raw_events)} observed events...")
-        verified_events = coordinate_and_verify_events(
-            raw_events,
-            roster,
-            our_jersey_color=our_jersey_color,
-            opponent_jersey_color=opponent_jersey_color,
-            dnp_jerseys=dnp_jerseys,
-        )
+            async def _watch_group(group_idx: int, group: list[VideoWindow]) -> list[ObservedEventSchema]:
+                nonlocal groups_done
+                # Gentle launch stagger prevents simultaneous burst spikes on Gemini's video serving pool
+                if group_idx > 0 and settings.watcher_launch_stagger_sec > 0 and deferred_retry_cooldown_sec > 0:
+                    await asyncio.sleep(min(settings.watcher_launch_stagger_sec * min(group_idx, 2), 4.0))
+                async with sem:
+                    try:
+                        adjusted = await _execute_group_call(group)
+                    except Exception as exc:
+                        if _is_retryable_gemini_error(exc):
+                            logger.warning(
+                                "Stage 1 window %d (%s) hit transient error after inline fallbacks (%s); deferring for end-of-stage cooldown retry",
+                                group_idx,
+                                group[0].segment_name,
+                                exc,
+                            )
+                            deferred_groups.append((group, exc))
+                            return []
+                        raise
+                    groups_done += 1
+                    pct = 30 + int((groups_done / max(1, total_groups)) * 22)  # 30% -> 52%
+                    label_names = " + ".join(w.segment_name for w in group)
+                    report(
+                        "watching",
+                        pct,
+                        f"Stage 1: Analyzed {groups_done}/{total_groups} video windows ({label_names})...",
+                    )
+                    return adjusted
+
+            watcher_results = await asyncio.gather(
+                *[_watch_group(idx, g) for idx, g in enumerate(window_groups)]
+            )
+
+            # End-of-stage cooldown retry for any windows deferred due to temporary 503 demand spikes
+            permanently_failed: list[tuple[list[VideoWindow], Exception]] = []
+            if deferred_groups:
+                report(
+                    "watching",
+                    53,
+                    f"Stage 1: Cooling down {int(deferred_retry_cooldown_sec)}s before retrying {len(deferred_groups)} high-demand window(s)...",
+                )
+                if deferred_retry_cooldown_sec > 0:
+                    await asyncio.sleep(deferred_retry_cooldown_sec)
+
+                for group, _orig_exc in deferred_groups:
+                    try:
+                        # Retry sequentially at MEDIUM resolution so payload schedules smoothly
+                        recovered = await _execute_group_call(group, force_resolution="MEDIUM")
+                        watcher_results.append(recovered)
+                        groups_done += 1
+                        report(
+                            "watching",
+                            54,
+                            f"Stage 1: Recovered deferred window ({groups_done}/{total_groups} complete)...",
+                        )
+                    except Exception as retry_exc:
+                        logger.warning(
+                            "Stage 1 deferred window (%s %s–%s) still failed after cooldown: %s",
+                            group[0].segment_name,
+                            format_seconds_to_ts(group[0].start_sec),
+                            format_seconds_to_ts(group[0].end_sec),
+                            retry_exc,
+                        )
+                        permanently_failed.append((group, retry_exc))
+
+            # If > 25% of windows failed (or all windows failed on short runs), surface the error cleanly
+            if permanently_failed:
+                fail_ratio = len(permanently_failed) / max(1, total_groups)
+                if total_groups < 4 or fail_ratio > 0.25:
+                    raise permanently_failed[0][1]
+                logger.warning(
+                    "Proceeding with %d/%d completed Stage 1 windows (%d isolated window(s) skipped due to persistent 503)",
+                    groups_done,
+                    total_groups,
+                    len(permanently_failed),
+                )
+
+            raw_events = [ev for group in watcher_results for ev in group]
+
+            # Stage 2 — Film Coordinator (Dedupe & Jersey + Uniform Color + DNP + Lookalike Confidence Gate)
+            report("verifying", 56, f"Stage 2: Film Coordinator verifying {len(raw_events)} observed events...")
+            verified_events = coordinate_and_verify_events(
+                raw_events,
+                roster,
+                our_jersey_color=our_jersey_color,
+                opponent_jersey_color=opponent_jersey_color,
+                dnp_jerseys=dnp_jerseys,
+            )
+            if on_stage2_verified:
+                on_stage2_verified(verified_events)
 
         # Stage 3 — Parallel Specialist Graders (MEDIUM thinking + DNP fast-path + batched player scouting)
         scout_sem = asyncio.Semaphore(settings.max_parallel_scouts)
