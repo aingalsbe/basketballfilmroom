@@ -492,6 +492,7 @@ class SessionDetailOut(BaseModel):
     opponent_jersey_color: str = ""
     first_half_basket: str = ""
     video_filename: str
+    gcs_uri: str = ""
     duration_sec: float
     status: str
     progress_pct: int
@@ -510,6 +511,41 @@ class SessionDetailOut(BaseModel):
     report_cards: list[ReportCardOut] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
+
+
+class VideoUrlImportRequest(BaseModel):
+    video_url: str = Field(..., min_length=8)
+
+
+class VideoImportJobStatus(BaseModel):
+    job_id: str
+    session_id: str
+    status: Literal["running", "ready", "failed"]
+    progress_pct: int = 0
+    bytes_transferred: int = 0
+    total_bytes: int = 0
+    message: str = ""
+    error: str | None = None
+    gcs_uri: str = ""
+    video_filename: str = ""
+    duration_sec: float = 0.0
+
+
+class GcsUploadUrlRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = "video/mp4"
+
+
+class GcsUploadUrlResponse(BaseModel):
+    upload_url: str
+    gcs_uri: str
+    blob_name: str
+    filename: str
+
+
+class GcsUploadCompleteRequest(BaseModel):
+    gcs_uri: str = Field(..., min_length=6)
+    filename: str = Field(..., min_length=1, max_length=255)
 
 
 class CoachNotesUpdate(BaseModel):

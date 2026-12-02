@@ -113,6 +113,7 @@ def _run_lightweight_migrations() -> None:
             ("our_jersey_color", "VARCHAR(48) DEFAULT ''"),
             ("opponent_jersey_color", "VARCHAR(48) DEFAULT ''"),
             ("first_half_basket", "VARCHAR(24) DEFAULT ''"),
+            ("gcs_uri", "TEXT DEFAULT ''"),
             ("gemini_file_name", "VARCHAR(200) DEFAULT ''"),
             ("gemini_file_uri", "TEXT DEFAULT ''"),
             ("gemini_file_expires_at", "DATETIME"),

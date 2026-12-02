@@ -194,12 +194,30 @@ export function SettingsView({ settings, onRefresh }: Props) {
 
         <div className="form-grid">
           <div className="stat-cell" style={{ padding: 16 }}>
-            <div className="stat-cell-label">Gemini API</div>
+            <div className="stat-cell-label">Gemini AI Engine</div>
             <div style={{ marginTop: 6, fontWeight: 700, fontSize: 15 }}>
-              {settings?.gemini_configured ? 'Connected (Live Video Mode)' : 'Demo Mode (GEMINI_API_KEY unset)'}
+              {settings?.vertex_ai_enabled
+                ? `Vertex AI Connected (${settings.gcp_project_id} / ${settings.gcp_location || 'global'})`
+                : settings?.gemini_configured
+                  ? 'Google AI Studio Connected (Live Video Mode)'
+                  : 'Demo Mode (Set GEMINI_API_KEY or Vertex AI)'}
             </div>
             <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>
               Watchers: {settings?.gemini_flash_model} • Graders: {settings?.gemini_pro_model}
+            </div>
+          </div>
+
+          <div className="stat-cell" style={{ padding: 16 }}>
+            <div className="stat-cell-label">Cloud Video Storage (GCS + Direct Hudl Stream)</div>
+            <div style={{ marginTop: 6, fontWeight: 700, fontSize: 15 }}>
+              {settings?.gcs_enabled
+                ? `Active — gs://${settings.gcs_bucket_name}`
+                : 'Local Server Storage (2 GB AI Studio cap)'}
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 4 }}>
+              {settings?.gcs_enabled
+                ? 'Hudl export links stream straight to GCS; Vertex AI reads gs:// natively for full games & practice segments.'
+                : 'Hudl export links still stream directly to your server. Enable USE_VERTEX_AI + GCS_BUCKET_NAME in .env to remove the 2 GB cap.'}
             </div>
           </div>
 

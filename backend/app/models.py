@@ -119,9 +119,10 @@ class FilmSession(Base):
     opponent_jersey_color: Mapped[str] = mapped_column(String(48), default="")
     first_half_basket: Mapped[str] = mapped_column(String(24), default="")  # "" | left | right
 
-    # Media metadata + 48h Gemini Files API reuse cache (Priority 3)
+    # Media metadata + GCS URI + 48h Gemini Files API reuse cache
     video_filename: Mapped[str] = mapped_column(String(255), default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
+    gcs_uri: Mapped[str] = mapped_column(Text, default="")
     duration_sec: Mapped[float] = mapped_column(Float, default=0.0)
     gemini_file_name: Mapped[str] = mapped_column(String(200), default="")
     gemini_file_uri: Mapped[str] = mapped_column(Text, default="")

@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   BookOpen,
   Clock,
+  Cloud,
   FileSpreadsheet,
   Film,
+  Link2,
   Plus,
   Sparkles,
   Trash2,
@@ -73,6 +75,8 @@ export function NewSessionView({
   const [opponentJerseyColor, setOpponentJerseyColor] = useState('');
   const [firstHalfBasket, setFirstHalfBasket] = useState('');
 
+  const [videoSourceMode, setVideoSourceMode] = useState<'hudl_url' | 'local_file'>('hudl_url');
+  const [hudlVideoUrl, setHudlVideoUrl] = useState('');
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [segments, setSegments] = useState<DraftSegment[]>([
     {
@@ -280,16 +284,35 @@ export function NewSessionView({
         official_stats: officialPayload,
       });
 
-      if (videoFile) {
+      if (videoSourceMode === 'hudl_url' && hudlVideoUrl.trim()) {
+        setUploadPct(2);
+        setLaunchStatus(
+          settings?.gcs_enabled
+            ? 'Streaming Hudl export directly to Google Cloud Storage…'
+            : 'Streaming Hudl export directly to CourtIQ server…',
+        );
+        await api.importSessionVideoUrl(created.id, hudlVideoUrl.trim(), (job) => {
+          setUploadPct(job.progress_pct);
+          setLaunchStatus(job.message || `Streaming Hudl video… ${job.progress_pct}%`);
+        });
+      } else if (videoSourceMode === 'local_file' && videoFile) {
         const totalMb = (videoFile.size / (1024 * 1024)).toFixed(0);
+        const useGcs = Boolean(settings?.gcs_enabled);
         setUploadPct(0);
         setLaunchStatus(`Uploading ${videoFile.name} (0 / ${totalMb} MB)…`);
-        await api.uploadSessionVideo(created.id, videoFile, (pct, loaded, total) => {
-          setUploadPct(pct);
-          const loadedMb = (loaded / (1024 * 1024)).toFixed(0);
-          const totMb = (total / (1024 * 1024)).toFixed(0);
-          setLaunchStatus(`Uploading Hudl MP4… ${pct}% (${loadedMb} / ${totMb} MB)`);
-        });
+        await api.uploadSessionVideo(
+          created.id,
+          videoFile,
+          (pct, loaded, total) => {
+            setUploadPct(pct);
+            const loadedMb = (loaded / (1024 * 1024)).toFixed(0);
+            const totMb = (total / (1024 * 1024)).toFixed(0);
+            setLaunchStatus(
+              `Uploading Hudl MP4${useGcs ? ' → GCS' : ''}… ${pct}% (${loadedMb} / ${totMb} MB)`,
+            );
+          },
+          useGcs,
+        );
       }
 
       setUploadPct(null);
@@ -451,29 +474,95 @@ export function NewSessionView({
           )}
         </div>
 
-        <div className="dropzone">
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 14 }}>
-              {videoFile ? videoFile.name : 'Exported Hudl MP4 Video'}
+        <div style={{ marginTop: 4 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              marginBottom: 10,
+            }}
+          >
+            <div className="segmented" role="tablist" aria-label="Hudl Video Source">
+              <button
+                id="btn-video-source-url"
+                type="button"
+                className={videoSourceMode === 'hudl_url' ? 'active' : ''}
+                onClick={() => setVideoSourceMode('hudl_url')}
+              >
+                <Link2 size={14} /> Paste Hudl Export Link
+              </button>
+              <button
+                id="btn-video-source-file"
+                type="button"
+                className={videoSourceMode === 'local_file' ? 'active' : ''}
+                onClick={() => setVideoSourceMode('local_file')}
+              >
+                <Upload size={14} /> Upload Local MP4
+              </button>
             </div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
-              {videoFile
-                ? `${(videoFile.size / (1024 * 1024)).toFixed(1)} MB ready for FFmpeg Tier-1 slicing`
-                : settings?.gemini_configured
-                  ? 'Attach the exported Hudl MP4 file (audio preserved for whistles & defensive talk).'
-                  : 'Optional in Demo Mode — attach an MP4 when ready to run live Gemini video+audio grading.'}
-            </div>
+
+            {settings?.gcs_enabled ? (
+              <span className="tag tag-accent" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Cloud size={13} /> Cloud Stream → GCS + Vertex AI (No 2 GB Cap)
+              </span>
+            ) : (
+              <span className="tag" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Cloud size={13} /> Direct Server Stream (No Local Download)
+              </span>
+            )}
           </div>
-          <label className="btn btn-secondary" style={{ cursor: 'pointer' }}>
-            <Upload size={15} /> {videoFile ? 'Change MP4' : 'Choose Hudl MP4'}
-            <input
-              id="input-video-file"
-              type="file"
-              accept="video/mp4,video/*"
-              style={{ display: 'none' }}
-              onChange={(e) => setVideoFile(e.target.files?.[0] || null)}
-            />
-          </label>
+
+          {videoSourceMode === 'hudl_url' ? (
+            <div className="dropzone" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+              <div className="field" style={{ margin: 0 }}>
+                <label htmlFor="input-hudl-url">Hudl Export Download Link (from your Hudl Email)</label>
+                <input
+                  id="input-hudl-url"
+                  type="url"
+                  className="input mono"
+                  value={hudlVideoUrl}
+                  onChange={(e) => setHudlVideoUrl(e.target.value)}
+                  placeholder="https://www.hudl.com/notifications-tracking/... or https://vtemp.hudl.com/...mp4"
+                />
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                Right-click the download button in your Hudl <strong>&ldquo;Download Ready&rdquo;</strong> email →{' '}
+                <strong>Copy Link Address</strong> and paste here. Works for both{' '}
+                <strong>Game Film</strong> and <strong>Practice Segments</strong> (full-court + half-court crops) —
+                zero downloading to your computer.
+              </div>
+            </div>
+          ) : (
+            <div className="dropzone">
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>
+                  {videoFile ? videoFile.name : 'Exported Hudl MP4 Video'}
+                </div>
+                <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                  {videoFile
+                    ? `${(videoFile.size / (1024 * 1024)).toFixed(1)} MB ready (${
+                        settings?.gcs_enabled ? 'Direct Browser → GCS upload' : 'Chunked server upload'
+                      })`
+                    : settings?.gemini_configured
+                      ? 'Attach the exported Hudl MP4 file (audio preserved for whistles & defensive talk).'
+                      : 'Optional in Demo Mode — attach an MP4 when ready to run live Gemini video+audio grading.'}
+                </div>
+              </div>
+              <label className="btn btn-secondary" style={{ cursor: 'pointer' }}>
+                <Upload size={15} /> {videoFile ? 'Change MP4' : 'Choose Hudl MP4'}
+                <input
+                  id="input-video-file"
+                  type="file"
+                  accept="video/mp4,video/*"
+                  style={{ display: 'none' }}
+                  onChange={(e) => setVideoFile(e.target.files?.[0] || null)}
+                />
+              </label>
+            </div>
+          )}
         </div>
       </section>
 
@@ -792,7 +881,13 @@ export function NewSessionView({
       <div className="cost-bar" style={{ marginTop: 20 }}>
         <div>
           <div style={{ fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.06em', opacity: 0.72, fontWeight: 700 }}>
-            Pre-Flight Tier 1 Estimate ({settings?.gemini_configured ? 'Live Gemini API' : 'Demo Simulation Mode'})
+            Pre-Flight Tier 1 Estimate (
+            {settings?.gcs_enabled
+              ? 'Live Vertex AI + GCS'
+              : settings?.gemini_configured
+                ? 'Live Gemini API'
+                : 'Demo Simulation Mode'}
+            )
           </div>
           <div style={{ fontSize: 15, fontWeight: 700, marginTop: 2 }}>
             {costEst ? (

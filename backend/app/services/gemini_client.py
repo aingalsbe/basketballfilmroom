@@ -108,21 +108,41 @@ def build_video_part(
 
 
 class GeminiClient:
-    """Thin async-friendly wrapper over the official google-genai SDK with automatic backoff & fallback."""
+    """Thin async-friendly wrapper over the official google-genai SDK (AI Studio OR Vertex AI) with automatic backoff & fallback."""
 
-    def __init__(self, api_key: str | None = None) -> None:
+    def __init__(self, api_key: str | None = None, use_vertex_ai: bool | None = None) -> None:
         self.api_key = (api_key if api_key is not None else settings.gemini_api_key).strip()
+        self._use_vertex_override = use_vertex_ai
         self._client = None
 
     @property
+    def is_vertex_ai(self) -> bool:
+        if self._use_vertex_override is not None:
+            return bool(self._use_vertex_override)
+        return settings.has_vertex_ai
+
+    @property
     def is_live(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.is_vertex_ai or self.api_key)
 
     def _get_client(self):
         if self._client is None:
             from google import genai  # lazy import keeps startup crisp
 
-            self._client = genai.Client(api_key=self.api_key)
+            if self.is_vertex_ai:
+                from app.services.gcs_storage import load_gcp_credentials
+
+                creds = load_gcp_credentials()
+                kwargs: dict = {
+                    "vertexai": True,
+                    "project": settings.gcp_project_id.strip(),
+                    "location": (settings.gcp_location or "global").strip(),
+                }
+                if creds is not None:
+                    kwargs["credentials"] = creds
+                self._client = genai.Client(**kwargs)
+            else:
+                self._client = genai.Client(api_key=self.api_key)
         return self._client
 
     def _call_with_retry(self, fn, label: str, max_attempts: int = 5):
@@ -187,7 +207,21 @@ class GeminiClient:
         raise last_exc
 
     def _upload_and_wait_sync(self, video_path: Path, max_upload_attempts: int = 3) -> tuple[str, str]:
-        """Upload a video to Gemini Files API, poll until ACTIVE (retrying intermittent FAILED states), and return (name, uri)."""
+        """Upload a video to GCS (Vertex AI mode — instant, zero ingestion wait) or Gemini Files API (AI Studio mode)."""
+        if self.is_vertex_ai:
+            if not settings.has_gcs_storage:
+                raise RuntimeError(
+                    "USE_VERTEX_AI=true requires GCS_BUCKET_NAME so CourtIQ can stage video clips at gs:// URIs."
+                )
+            from app.services.gcs_storage import upload_local_file_to_gcs
+
+            gcs_uri = self._call_with_retry(
+                lambda: upload_local_file_to_gcs(video_path, session_id="_tmp", subdir="clips"),
+                label=f"gcs.upload({video_path.name})",
+                max_attempts=3,
+            )
+            return gcs_uri, gcs_uri
+
         client = self._get_client()
         last_err_detail = ""
 
@@ -227,6 +261,13 @@ class GeminiClient:
         raise RuntimeError(f"Gemini video ingestion failed for {video_path.name}{last_err_detail}")
 
     def _delete_remote_sync(self, remote_name: str) -> None:
+        if not remote_name:
+            return
+        if remote_name.startswith("gs://"):
+            from app.services.gcs_storage import delete_gcs_uri
+
+            delete_gcs_uri(remote_name)
+            return
         try:
             self._get_client().files.delete(name=remote_name)
         except Exception:

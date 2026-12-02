@@ -57,6 +57,11 @@ def get_settings(db: Session = Depends(get_db)):
         "gemini_configured": settings.has_gemini_key,
         "gemini_flash_model": settings.gemini_flash_model,
         "gemini_pro_model": settings.gemini_pro_model,
+        "vertex_ai_enabled": settings.has_vertex_ai,
+        "gcp_project_id": settings.gcp_project_id.strip(),
+        "gcp_location": settings.gcp_location.strip() or "global",
+        "gcs_enabled": settings.use_cloud_video_pipeline,
+        "gcs_bucket_name": settings.gcs_bucket_name.strip(),
         "google_oauth_configured": bool(settings.google_client_id and settings.google_client_secret),
         "google_connected": pub.is_connected(),
     }

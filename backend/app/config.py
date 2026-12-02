@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     gemini_direct_upload_max_mb: int = 1800  # Full-court MP4s <= 1.8 GB upload once & slice via video_metadata offsets
     enable_dead_time_filter: bool = True     # Pass 0 skips halftime, timeouts, water breaks on long unsegmented film
 
+    # Google Cloud Storage & Vertex AI (optional cloud-native upgrade — removes 2 GB Files API cap & local slicing)
+    use_vertex_ai: bool = False
+    gcp_project_id: str = ""
+    gcp_location: str = "global"
+    gcs_bucket_name: str = ""
+    gcs_prefix: str = "courtiq"
+    google_application_credentials: str = ""
+
     # Database & Storage
     database_url: str = "sqlite:///./data/courtiq.db"
     storage_dir: str = "./data/storage"
@@ -88,8 +96,21 @@ class Settings(BaseSettings):
         return path
 
     @property
+    def has_vertex_ai(self) -> bool:
+        return bool(self.use_vertex_ai and self.gcp_project_id.strip())
+
+    @property
+    def has_gcs_storage(self) -> bool:
+        return bool(self.gcs_bucket_name.strip())
+
+    @property
+    def use_cloud_video_pipeline(self) -> bool:
+        """True when both Vertex AI and a GCS bucket are configured for native gs:// video ingestion."""
+        return self.has_vertex_ai and self.has_gcs_storage
+
+    @property
     def has_gemini_key(self) -> bool:
-        return bool(self.gemini_api_key and self.gemini_api_key.strip())
+        return bool((self.gemini_api_key and self.gemini_api_key.strip()) or self.has_vertex_ai)
 
     def target_drive_folder_path(self, session_type: str) -> list[str]:
         """Return the Google Drive folder hierarchy for a session type."""

@@ -54,10 +54,17 @@ class VideoWindow:
     use_remote_offset: bool = False
 
 
-def probe_video_metadata(video_path: Path) -> dict:
-    """Probe MP4 duration, resolution, fps, and audio stream presence via ffprobe."""
-    if not video_path.exists():
-        return {"duration_sec": 0.0, "width": 0, "height": 0, "has_audio": False}
+def probe_video_metadata(video_path: Path | str) -> dict:
+    """Probe MP4 duration, resolution, fps, and audio stream presence via ffprobe (local Path or HTTPS signed URL)."""
+    is_url = isinstance(video_path, str) and video_path.startswith(("http://", "https://"))
+    if not is_url:
+        p = Path(video_path)
+        if not p.exists():
+            return {"duration_sec": 0.0, "width": 0, "height": 0, "has_audio": False}
+        source_arg = str(p)
+    else:
+        source_arg = video_path
+
     cmd = [
         "ffprobe",
         "-v",
@@ -66,7 +73,7 @@ def probe_video_metadata(video_path: Path) -> dict:
         "json",
         "-show_format",
         "-show_streams",
-        str(video_path),
+        source_arg,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0 or not result.stdout.strip():
@@ -192,11 +199,11 @@ def build_windows_from_active_intervals(
 
 
 def slice_window_with_ffmpeg(
-    source_video: Path,
+    source_video: Path | str,
     window: VideoWindow,
     output_dir: Path,
 ) -> Path:
-    """Slice a specific time window from Hudl MP4, preserving audio and applying optional half-court crop.
+    """Slice a specific time window from Hudl MP4 (local Path or signed HTTPS URL), preserving audio and optional half-court crop.
 
     Static half-court crop (`left_half` / `right_half`) uses 58% of frame width so the paint/midcourt
     seam stays visible while effectively boosting jersey pixel resolution for the VLM.
@@ -204,6 +211,7 @@ def slice_window_with_ffmpeg(
     output_dir.mkdir(parents=True, exist_ok=True)
     out_path = output_dir / f"win_{window.window_index:03d}_{window.segment_id[:8]}.mp4"
     duration = max(1.0, window.end_sec - window.start_sec)
+    is_http = isinstance(source_video, str) and source_video.startswith(("http://", "https://"))
 
     vf_filters: list[str] = []
     if window.court_zone == "left_half":
@@ -211,14 +219,15 @@ def slice_window_with_ffmpeg(
     elif window.court_zone == "right_half":
         vf_filters.append("crop=iw*0.58:ih:iw*0.42:0")
 
-    # Gemini samples video at 1 FPS; encoding at 2 FPS + 960px wide with ultrafast preset is ~15x faster
+    # Gemini samples video at 1-2 FPS; encoding at 2 FPS + 960px wide with ultrafast preset is ~15x faster
     # on CPU-only droplets and 10x smaller to upload while keeping crisp jersey edges and full audio.
     vf_filters.append("fps=2")
     vf_filters.append("scale='min(960,iw)':-2")
 
-    cmd = [
-        "ffmpeg",
-        "-y",
+    cmd = ["ffmpeg", "-y"]
+    if is_http:
+        cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
+    cmd.extend([
         "-ss",
         f"{window.start_sec:.2f}",
         "-i",
@@ -250,7 +259,7 @@ def slice_window_with_ffmpeg(
         "-movflags",
         "+faststart",
         str(out_path),
-    ]
+    ])
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg slice failed for window {window.window_index}: {res.stderr[-400:]}")

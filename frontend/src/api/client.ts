@@ -13,6 +13,7 @@ import type {
   SessionDetail,
   SessionListItem,
   SessionType,
+  VideoImportJobStatus,
 } from '../types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -258,11 +259,87 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
+  importSessionVideoUrl: async (
+    sessionId: string,
+    videoUrl: string,
+    onProgress?: (job: VideoImportJobStatus) => void,
+  ): Promise<VideoImportJobStatus> => {
+    const started = await request<VideoImportJobStatus>(`/api/sessions/${sessionId}/import-video-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ video_url: videoUrl }),
+    });
+    if (onProgress) onProgress(started);
+
+    const deadline = Date.now() + 20 * 60 * 1000; // up to 20 min for huge multi-GB exports
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const job = await request<VideoImportJobStatus>(
+        `/api/sessions/${sessionId}/import-video-url/${started.job_id}`,
+      );
+      if (onProgress) onProgress(job);
+      if (job.status === 'ready') return job;
+      if (job.status === 'failed') {
+        throw new Error(job.error || job.message || 'Hudl video import failed.');
+      }
+    }
+    throw new Error('Hudl video import timed out after 20 minutes.');
+  },
   uploadSessionVideo: async (
     sessionId: string,
     file: File,
     onProgress?: (pct: number, loadedBytes: number, totalBytes: number) => void,
+    useGcsDirect = false,
   ): Promise<SessionDetail> => {
+    // Fast-path: Direct Browser -> GCS V4 Signed PUT (zero droplet bandwidth/disk) when GCS + Vertex AI is active.
+    // Automatically falls back to 16 MB server-chunked upload if bucket CORS isn't configured yet.
+    if (useGcsDirect) {
+      try {
+        const contentType = file.type || 'video/mp4';
+        const signed = await request<{
+          upload_url: string;
+          gcs_uri: string;
+          blob_name: string;
+          filename: string;
+        }>(`/api/sessions/${sessionId}/gcs-upload-url`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: file.name || 'hudl_film.mp4', content_type: contentType }),
+        });
+
+        await new Promise<void>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('PUT', signed.upload_url, true);
+          xhr.setRequestHeader('Content-Type', contentType);
+          xhr.upload.onprogress = (evt) => {
+            if (evt.lengthComputable && onProgress) {
+              const pct = Math.min(99, Math.round((evt.loaded / Math.max(1, evt.total)) * 100));
+              onProgress(pct, evt.loaded, evt.total);
+            }
+          };
+          xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve();
+            } else {
+              reject(new Error(`GCS upload returned HTTP ${xhr.status}`));
+            }
+          };
+          xhr.onerror = () => reject(new Error('GCS direct upload blocked (CORS or network)'));
+          xhr.send(file);
+        });
+
+        const finalized = await request<SessionDetail>(`/api/sessions/${sessionId}/gcs-upload-complete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ gcs_uri: signed.gcs_uri, filename: signed.filename }),
+        });
+        if (onProgress) onProgress(100, file.size, file.size);
+        return finalized;
+      } catch {
+        // Gracefully fall back to reliable 16 MB chunked upload (server mirrors to GCS automatically)
+      }
+    }
+
     const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB raw binary chunks — zero /tmp spooling, immune to proxy limits
     const totalSize = file.size;
     const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));

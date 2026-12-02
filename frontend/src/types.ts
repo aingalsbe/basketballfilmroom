@@ -237,6 +237,7 @@ export interface SessionDetail {
   opponent_jersey_color?: string;
   first_half_basket?: string;
   video_filename: string;
+  gcs_uri?: string;
   duration_sec: number;
   status: string;
   progress_pct: number;
@@ -267,6 +268,20 @@ export interface SessionDetail {
   report_cards: ReportCard[];
 }
 
+export interface VideoImportJobStatus {
+  job_id: string;
+  session_id: string;
+  status: 'running' | 'ready' | 'failed';
+  progress_pct: number;
+  bytes_transferred: number;
+  total_bytes: number;
+  message: string;
+  error: string | null;
+  gcs_uri: string;
+  video_filename: string;
+  duration_sec: number;
+}
+
 export interface AppSettings {
   team_name: string;
   coach_email: string;
@@ -279,6 +294,11 @@ export interface AppSettings {
   gemini_configured: boolean;
   gemini_flash_model: string;
   gemini_pro_model: string;
+  vertex_ai_enabled?: boolean;
+  gcp_project_id?: string;
+  gcp_location?: string;
+  gcs_enabled?: boolean;
+  gcs_bucket_name?: string;
   google_oauth_configured: boolean;
   google_connected: boolean;
 }

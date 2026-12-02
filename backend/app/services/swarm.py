@@ -418,6 +418,8 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
         our_jersey_color: str = "",
         opponent_jersey_color: str = "",
         first_half_basket: str = "",
+        gcs_uri: str = "",
+        video_duration_sec: float = 0.0,
         cached_remote_file: tuple[str, str] | None = None,
         cached_verified_events: list[ObservedEventSchema] | None = None,
         on_remote_file_uploaded: Callable[[str, str], None] | None = None,
@@ -434,7 +436,11 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
             if on_progress:
                 on_progress(stage, pct, msg)
 
-        use_live = self.gemini.is_live and video_path is not None and video_path.exists()
+        has_local_video = video_path is not None and video_path.exists()
+        has_gcs_video = bool(gcs_uri and gcs_uri.startswith("gs://"))
+        is_vertex = bool(getattr(self.gemini, "is_vertex_ai", False))
+        use_gcs_direct = has_gcs_video and is_vertex
+        use_live = self.gemini.is_live and (has_local_video or use_gcs_direct)
         mode = "live" if use_live else "demo"
 
         # Stage 0 — Deterministic Media & Context Prep
@@ -444,14 +450,26 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
             pct = 12 + int((done / max(1, total)) * 14)  # 12% -> 26%
             report("slicing", pct, msg)
 
-        windows = await asyncio.to_thread(
-            self.perception.prepare_windows,
-            video_path if use_live else None,
-            segments,
-            session_type,
-            work_dir,
-            _on_slice_progress,
-        )
+        if use_gcs_direct:
+            windows = await asyncio.to_thread(
+                self.perception.prepare_windows,
+                video_path if (use_live and has_local_video) else None,
+                segments,
+                session_type,
+                work_dir,
+                _on_slice_progress,
+                remote_gcs_uri=gcs_uri,
+                total_duration_hint=video_duration_sec,
+            )
+        else:
+            windows = await asyncio.to_thread(
+                self.perception.prepare_windows,
+                video_path if (use_live and has_local_video) else None,
+                segments,
+                session_type,
+                work_dir,
+                _on_slice_progress,
+            )
 
         if not use_live:
             return await self._run_demo_mode(
@@ -466,8 +484,8 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
             )
 
         dnp_jerseys = _extract_dnp_jerseys(official_stats, session_type)
-        shared_remote_name = cached_remote_file[0] if cached_remote_file else ""
-        shared_remote_uri = cached_remote_file[1] if cached_remote_file else ""
+        shared_remote_name = gcs_uri if use_gcs_direct else (cached_remote_file[0] if cached_remote_file else "")
+        shared_remote_uri = gcs_uri if use_gcs_direct else (cached_remote_file[1] if cached_remote_file else "")
 
         # Resume directly at Stage 3 if Stage 2 already checkpointed verified events on an interrupted run!
         if cached_verified_events:
@@ -507,16 +525,19 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
             )
             leads = (official_stats or {}).get("investigation_leads", [])
 
-            # Stage 1 — Upload Once (or reuse 48h cached Gemini File URI) + Optional Pass 0 Dead-Time Filter
+            # Stage 1 — Use native gs:// URI (Vertex AI) OR Upload Once / reuse 48h cached Gemini File URI + Optional Pass 0 Dead-Time Filter
             needs_shared_upload = any(w.use_remote_offset for w in windows)
-            if needs_shared_upload and video_path is not None:
-                if shared_remote_uri:
-                    report("watching", 27, f"Reusing cached Gemini upload for {video_path.name} (instant start)...")
-                else:
+            if needs_shared_upload:
+                if use_gcs_direct and shared_remote_uri:
+                    report("watching", 27, "Reading Hudl film natively from Google Cloud Storage (Vertex AI — zero upload wait)...")
+                elif shared_remote_uri:
+                    file_label = video_path.name if video_path is not None else "session video"
+                    report("watching", 27, f"Reusing cached Gemini upload for {file_label} (instant start)...")
+                elif video_path is not None and video_path.exists():
                     report(
                         "watching",
                         26,
-                        f"Uploading {video_path.name} once to Gemini Files API for zero-CPU offset analysis...",
+                        f"Uploading {video_path.name} once to {'GCS' if is_vertex else 'Gemini Files API'} for zero-CPU offset analysis...",
                     )
                     shared_remote_name, shared_remote_uri = await self.gemini.upload_video_file(video_path)
                     # Persist uploaded URI immediately so retries NEVER have to re-upload the MP4!
@@ -542,7 +563,7 @@ Return strict JSON matching CoarseActivityScanOutput with active_intervals (MM:S
                             intervals=[i.model_dump() for i in scan.active_intervals],
                             session_type=session_type,
                             total_duration_sec=total_span_sec,
-                            source_video=video_path,
+                            source_video=video_path if has_local_video else None,
                             base_segment={
                                 "id": "full-game",
                                 "drill_name": title,

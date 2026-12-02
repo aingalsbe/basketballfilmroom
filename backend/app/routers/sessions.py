@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 import shutil
+import threading
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
@@ -15,10 +18,26 @@ from app.db import SessionLocal, get_db
 from app.models import AppSetting, DrillTemplate, FilmSession, PlaybookEntry, Player, PlayerReportCard, SessionSegment
 from app.schemas import (
     CoachNotesUpdate,
+    GcsUploadCompleteRequest,
+    GcsUploadUrlRequest,
+    GcsUploadUrlResponse,
     ReportCardOut,
     SessionCreate,
     SessionDetailOut,
     SessionListItem,
+    VideoImportJobStatus,
+    VideoUrlImportRequest,
+)
+from app.services.gcs_storage import (
+    delete_gcs_uri,
+    delete_session_gcs_prefix,
+    gcs_blob_exists,
+    generate_signed_read_url,
+    generate_signed_upload_url,
+    resolve_hudl_video_url,
+    stream_video_url_to_destination,
+    upload_local_file_to_gcs,
+    validate_public_url,
 )
 from app.services.google_workspace import GoogleWorkspacePublisher
 from app.services.knowledge_extractor import format_playbook_context
@@ -26,7 +45,11 @@ from app.services.mailer import build_coach_email_html, send_coach_email
 from app.services.media_prep import estimate_tier1_cost, parse_timestamp_to_seconds, probe_video_metadata
 from app.services.swarm import BasketballFilmSwarm, RosterEntry
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+
+_video_import_lock = threading.Lock()
+_video_import_jobs: dict[str, dict] = {}
 
 
 def _load_app_settings(db: Session) -> dict[str, str]:
@@ -164,6 +187,15 @@ def _finalize_uploaded_video(session: FilmSession, dest_path: Path, safe_name: s
     session.gemini_file_name = ""
     session.gemini_file_uri = ""
     session.gemini_file_expires_at = None
+
+    # If Vertex AI + GCS mode is active and the upload came via fallback local chunks, stage it into GCS automatically
+    if settings.use_cloud_video_pipeline:
+        try:
+            session.gcs_uri = upload_local_file_to_gcs(dest_path, session_id=session.id)
+        except Exception as exc:
+            logger.warning("Failed mirroring local upload to GCS for session %s: %s", session.id, exc)
+            raise HTTPException(status_code=500, detail=f"Uploaded to server, but GCS upload failed: {exc}") from exc
+
     if session.duration_sec > 0 and session.session_type == "game":
         est = estimate_tier1_cost("game", session.duration_sec / 60.0)
         session.estimated_cost_usd = est["estimated_total_usd"]
@@ -171,6 +203,191 @@ def _finalize_uploaded_video(session: FilmSession, dest_path: Path, safe_name: s
     db.commit()
     db.refresh(session)
     return session
+
+
+@router.post("/{session_id}/gcs-upload-url", response_model=GcsUploadUrlResponse)
+def create_gcs_upload_url(
+    session_id: str,
+    payload: GcsUploadUrlRequest,
+    db: Session = Depends(get_db),
+):
+    """Issue a V4 Signed PUT URL so the browser can upload an MP4 directly to Google Cloud Storage."""
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if not settings.use_cloud_video_pipeline:
+        raise HTTPException(
+            status_code=400,
+            detail="Direct GCS uploads require USE_VERTEX_AI=true, GCP_PROJECT_ID, and GCS_BUCKET_NAME.",
+        )
+    try:
+        signed = generate_signed_upload_url(
+            session_id=session_id,
+            filename=payload.filename,
+            content_type=payload.content_type or "video/mp4",
+        )
+    except Exception as exc:
+        logger.exception("Failed generating GCS signed upload URL for session %s", session_id)
+        raise HTTPException(status_code=500, detail=f"Could not generate GCS signed upload URL: {exc}") from exc
+    return GcsUploadUrlResponse(**signed)
+
+
+@router.post("/{session_id}/gcs-upload-complete", response_model=SessionDetailOut)
+async def complete_gcs_upload(
+    session_id: str,
+    payload: GcsUploadCompleteRequest,
+    db: Session = Depends(get_db),
+):
+    """Verify a direct Browser -> GCS upload, probe duration via signed URL ffprobe, and attach gs:// URI."""
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if not payload.gcs_uri.startswith("gs://"):
+        raise HTTPException(status_code=400, detail="Invalid GCS URI.")
+
+    def _verify_and_probe() -> float:
+        if not gcs_blob_exists(payload.gcs_uri):
+            raise FileNotFoundError(f"Uploaded video not found at {payload.gcs_uri}")
+        signed_read = generate_signed_read_url(payload.gcs_uri, expires_sec=600)
+        meta = probe_video_metadata(signed_read)
+        return float(meta.get("duration_sec", 0.0) or 0.0)
+
+    try:
+        duration_sec = await asyncio.to_thread(_verify_and_probe)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("GCS finalize probe warning for %s: %s", session_id, exc)
+        duration_sec = 0.0
+
+    session.gcs_uri = payload.gcs_uri
+    session.video_filename = Path(payload.filename).name or "hudl_film.mp4"
+    session.video_path = ""
+    session.duration_sec = duration_sec
+    session.gemini_file_name = ""
+    session.gemini_file_uri = ""
+    session.gemini_file_expires_at = None
+    if session.duration_sec > 0 and session.session_type == "game":
+        est = estimate_tier1_cost("game", session.duration_sec / 60.0)
+        session.estimated_cost_usd = est["estimated_total_usd"]
+    session.status_message = f"Uploaded {session.video_filename} to GCS ({round(duration_sec / 60.0, 1)} min)."
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+def _run_video_url_import_worker(job_id: str, session_id: str, raw_url: str, use_gcs: bool) -> None:
+    dest_dir = settings.storage_path / "sessions" / session_id
+
+    def _on_progress(pct: int, done_bytes: int, total_bytes: int, msg: str) -> None:
+        with _video_import_lock:
+            job = _video_import_jobs.get(job_id)
+            if job:
+                job["progress_pct"] = pct
+                job["bytes_transferred"] = done_bytes
+                job["total_bytes"] = total_bytes
+                job["message"] = msg
+
+    try:
+        result = stream_video_url_to_destination(
+            raw_url=raw_url,
+            session_id=session_id,
+            local_dest_dir=dest_dir,
+            use_gcs=use_gcs,
+            on_progress=_on_progress,
+        )
+        with SessionLocal() as db:
+            session = db.get(FilmSession, session_id)
+            if session:
+                session.gcs_uri = result["gcs_uri"]
+                session.video_path = result["video_path"]
+                session.video_filename = result["video_filename"]
+                session.duration_sec = result["duration_sec"]
+                session.gemini_file_name = ""
+                session.gemini_file_uri = ""
+                session.gemini_file_expires_at = None
+                if session.duration_sec > 0 and session.session_type == "game":
+                    est = estimate_tier1_cost("game", session.duration_sec / 60.0)
+                    session.estimated_cost_usd = est["estimated_total_usd"]
+                target_label = "GCS" if result["gcs_uri"] else "Server"
+                session.status_message = (
+                    f"Imported {result['video_filename']} from Hudl → {target_label} "
+                    f"({round(result['duration_sec'] / 60.0, 1)} min)."
+                )
+                db.commit()
+
+        with _video_import_lock:
+            job = _video_import_jobs.get(job_id)
+            if job:
+                job["status"] = "ready"
+                job["progress_pct"] = 100
+                job["bytes_transferred"] = result["bytes_transferred"]
+                job["gcs_uri"] = result["gcs_uri"]
+                job["video_filename"] = result["video_filename"]
+                job["duration_sec"] = result["duration_sec"]
+                job["message"] = f"Imported {result['video_filename']} ({round(result['duration_sec'] / 60.0, 1)} min)."
+    except Exception as exc:
+        logger.exception("Hudl URL import failed for session %s (job %s)", session_id, job_id)
+        with _video_import_lock:
+            job = _video_import_jobs.get(job_id)
+            if job:
+                job["status"] = "failed"
+                job["error"] = str(exc)
+                job["message"] = "Hudl video import failed."
+
+
+@router.post("/{session_id}/import-video-url", response_model=VideoImportJobStatus, status_code=202)
+def start_video_url_import(
+    session_id: str,
+    payload: VideoUrlImportRequest,
+    db: Session = Depends(get_db),
+):
+    """Stream a Hudl export link (email tracker or direct vtemp.hudl.com MP4/ZIP) straight to GCS or server storage."""
+    session = db.get(FilmSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    try:
+        resolved = resolve_hudl_video_url(payload.video_url)
+        validate_public_url(resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_id = str(uuid.uuid4())
+    use_gcs = settings.use_cloud_video_pipeline
+    initial = {
+        "job_id": job_id,
+        "session_id": session_id,
+        "status": "running",
+        "progress_pct": 1,
+        "bytes_transferred": 0,
+        "total_bytes": 0,
+        "message": "Starting direct Hudl → GCS stream…" if use_gcs else "Starting direct Hudl → Server stream…",
+        "error": None,
+        "gcs_uri": "",
+        "video_filename": "",
+        "duration_sec": 0.0,
+    }
+    with _video_import_lock:
+        _video_import_jobs[job_id] = initial
+
+    t = threading.Thread(
+        target=_run_video_url_import_worker,
+        args=(job_id, session_id, payload.video_url, use_gcs),
+        daemon=True,
+    )
+    t.start()
+    return VideoImportJobStatus(**initial)
+
+
+@router.get("/{session_id}/import-video-url/{job_id}", response_model=VideoImportJobStatus)
+def get_video_url_import_status(session_id: str, job_id: str):
+    """Poll live transfer progress for an async Hudl URL video import job."""
+    with _video_import_lock:
+        job = _video_import_jobs.get(job_id)
+        if not job or job["session_id"] != session_id:
+            raise HTTPException(status_code=404, detail="Video import job not found.")
+        return VideoImportJobStatus(**job)
 
 
 @router.post("/{session_id}/upload-chunk")
@@ -267,7 +484,7 @@ async def upload_session_video(
 
 @router.delete("/{session_id}/video", response_model=SessionDetailOut)
 def delete_session_video(session_id: str, db: Session = Depends(get_db)):
-    """Delete the stored source MP4 to free disk space while preserving all grades, notes, and Google Docs."""
+    """Delete the stored source MP4 (local & GCS) to free storage while preserving grades, notes, and Google Docs."""
     session = db.get(FilmSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -278,6 +495,8 @@ def delete_session_video(session_id: str, db: Session = Depends(get_db)):
                 p.unlink()
             except OSError:
                 pass
+    if session.gcs_uri:
+        delete_gcs_uri(session.gcs_uri)
     if session.gemini_file_name:
         from app.services.gemini_client import GeminiClient
 
@@ -285,6 +504,7 @@ def delete_session_video(session_id: str, db: Session = Depends(get_db)):
     work_dir = settings.storage_path / "sessions" / session_id / "work"
     shutil.rmtree(work_dir, ignore_errors=True)
     session.video_path = ""
+    session.gcs_uri = ""
     session.video_filename = ""
     session.gemini_file_name = ""
     session.gemini_file_uri = ""
@@ -427,6 +647,8 @@ async def _execute_swarm_job(session_id: str) -> None:
                 our_jersey_color=session.our_jersey_color or "",
                 opponent_jersey_color=session.opponent_jersey_color or "",
                 first_half_basket=session.first_half_basket or "",
+                gcs_uri=session.gcs_uri or "",
+                video_duration_sec=session.duration_sec or 0.0,
                 cached_remote_file=cached_remote,
                 cached_verified_events=cached_verified,
                 on_remote_file_uploaded=_on_remote_file_uploaded,
@@ -434,8 +656,12 @@ async def _execute_swarm_job(session_id: str) -> None:
                 on_progress=_on_progress,
             )
 
-            # Persist 47-hour Gemini Files API cache if a remote file was uploaded
-            if result.gemini_file_uri and result.gemini_file_uri != session.gemini_file_uri:
+            # Persist 47-hour Gemini Files API cache if a non-GCS remote file was uploaded
+            if (
+                result.gemini_file_uri
+                and not result.gemini_file_uri.startswith("gs://")
+                and result.gemini_file_uri != session.gemini_file_uri
+            ):
                 session.gemini_file_name = result.gemini_file_name
                 session.gemini_file_uri = result.gemini_file_uri
                 session.gemini_file_expires_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=47)
@@ -466,30 +692,38 @@ async def _execute_swarm_job(session_id: str) -> None:
             session.team_summary_json = result.team_summary.model_dump()
             session.status = "ready"
             session.progress_pct = 100
-            session.status_message = (
-                "Swarm analysis complete (Live Gemini)."
-                if result.execution_mode == "live"
-                else "Swarm analysis complete (Demo Mode — add GEMINI_API_KEY + MP4 for live video grading)."
-            )
+            if result.execution_mode == "live":
+                live_label = "Live Vertex AI + GCS" if (settings.use_cloud_video_pipeline and session.gcs_uri) else "Live Gemini"
+                session.status_message = f"Swarm analysis complete ({live_label})."
+            else:
+                session.status_message = (
+                    "Swarm analysis complete (Demo Mode — add GEMINI_API_KEY or Vertex AI + MP4 for live video grading)."
+                )
             session.error_message = ""
 
-            # Optional disk-saver: auto-delete source MP4 after successful analysis if enabled in Settings
-            if app_cfg.get("auto_delete_video", "false").lower() == "true" and session.video_path:
-                src = Path(session.video_path)
-                if src.exists():
-                    try:
-                        src.unlink()
-                        session.video_path = ""
-                        session.video_filename = ""
-                        session.status_message += " Source MP4 auto-deleted to save disk space."
-                    except OSError:
-                        pass
+            # Optional storage-saver: auto-delete source MP4 (local & GCS) after successful analysis if enabled in Settings
+            if app_cfg.get("auto_delete_video", "false").lower() == "true":
+                deleted_any = False
+                if session.video_path:
+                    src = Path(session.video_path)
+                    if src.exists():
+                        try:
+                            src.unlink()
+                            session.video_path = ""
+                            deleted_any = True
+                        except OSError:
+                            pass
+                if session.gcs_uri:
+                    delete_gcs_uri(session.gcs_uri)
+                    session.gcs_uri = ""
+                    deleted_any = True
+                if deleted_any:
+                    session.video_filename = ""
+                    session.status_message += " Source MP4 auto-deleted to save storage."
 
             db.commit()
         except Exception as exc:
-            import logging
-
-            logging.getLogger(__name__).exception("Swarm pipeline failed for session %s", session_id)
+            logger.exception("Swarm pipeline failed for session %s", session_id)
             session.status = "failed"
             session.error_message = f"{type(exc).__name__}: {exc}"
             session.status_message = "Swarm pipeline failed."
@@ -639,6 +873,8 @@ def delete_session(session_id: str, db: Session = Depends(get_db)):
     session = db.get(FilmSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found.")
+    if session.gcs_uri:
+        delete_session_gcs_prefix(session_id)
     if session.gemini_file_name:
         from app.services.gemini_client import GeminiClient
 
