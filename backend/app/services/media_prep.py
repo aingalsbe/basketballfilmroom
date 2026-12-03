@@ -129,13 +129,17 @@ def build_analysis_windows(
         start_s = parse_timestamp_to_seconds(seg["start_ts"])
         end_s = parse_timestamp_to_seconds(seg["end_ts"])
         if total_duration_sec > 0:
-            end_s = min(end_s, total_duration_sec)
+            safe_max = float(max(1, int(math.floor(total_duration_sec))))
+            end_s = min(end_s, safe_max)
+            start_s = min(start_s, max(0.0, safe_max - 1.0))
         if end_s <= start_s:
             end_s = start_s + 60.0
 
         cursor = start_s
         while cursor < end_s:
             win_end = min(end_s, cursor + max_win)
+            if windows and (win_end - cursor) < 2.0:
+                break
             windows.append(
                 VideoWindow(
                     window_index=w_idx,

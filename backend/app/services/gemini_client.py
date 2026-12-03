@@ -90,10 +90,15 @@ def build_video_part(
     effective_fps = fps if fps is not None else settings.gemini_video_fps
     if effective_fps and effective_fps > 0 and (media_processing or "").upper() != "AGENTIC":
         meta_kwargs["fps"] = float(effective_fps)
+    start_int: int | None = None
     if start_sec is not None:
-        meta_kwargs["start_offset"] = f"{max(0, int(round(start_sec)))}s"
+        start_int = max(0, int(start_sec))
+        meta_kwargs["start_offset"] = f"{start_int}s"
     if end_sec is not None:
-        meta_kwargs["end_offset"] = f"{max(1, int(round(end_sec)))}s"
+        end_int = max(1, int(round(end_sec)))
+        if start_int is not None and end_int <= start_int:
+            end_int = start_int + 1
+        meta_kwargs["end_offset"] = f"{end_int}s"
 
     part_kwargs: dict = {
         "file_data": types.FileData(file_uri=file_uri, mime_type="video/mp4"),
@@ -328,6 +333,20 @@ class GeminiClient:
                     config=types.GenerateContentConfig(**cfg),
                 )
             except Exception as exc:
+                if "400" in str(exc) or "INVALID_ARGUMENT" in str(exc):
+                    logger.warning(
+                        "Gemini %s returned 400 INVALID_ARGUMENT (label=%s, file_uri=%s, start=%s, end=%s, fps=%s, res=%s, thinking=%s, schema=%s): %s",
+                        target_model,
+                        label,
+                        file_uri,
+                        start_sec,
+                        end_sec,
+                        fps,
+                        media_resolution,
+                        thinking_level,
+                        response_schema.__name__,
+                        exc,
+                    )
                 # Some fallback models reject optional thinking_config or media_resolution with HTTP 400; retry with minimal JSON config
                 if is_fallback and "400" in str(exc):
                     logger.warning(

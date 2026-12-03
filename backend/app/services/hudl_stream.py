@@ -516,6 +516,8 @@ def capture_hudl_stream_to_mp4(
             "error",
             "-progress",
             "pipe:1",
+            "-fflags",
+            "+genpts",
             "-reconnect",
             "1",
             "-reconnect_streamed",
@@ -533,6 +535,8 @@ def capture_hudl_stream_to_mp4(
                 [
                     "-c:v",
                     "libx264",
+                    "-profile:v",
+                    "main",
                     "-preset",
                     "ultrafast",
                     "-crf",
@@ -543,6 +547,8 @@ def capture_hudl_stream_to_mp4(
                     "aac",
                     "-b:a",
                     "96k",
+                    "-avoid_negative_ts",
+                    "make_zero",
                     "-movflags",
                     "+faststart",
                 ]
@@ -554,6 +560,8 @@ def capture_hudl_stream_to_mp4(
                     "copy",
                     "-bsf:a",
                     "aac_adtstoasc",
+                    "-avoid_negative_ts",
+                    "make_zero",
                     "-movflags",
                     "+faststart",
                 ]

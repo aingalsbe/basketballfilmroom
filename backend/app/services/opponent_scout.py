@@ -880,10 +880,30 @@ INSTRUCTIONS:
             )
         else:
             windows = build_analysis_windows(segments=[], session_type="game", total_duration_sec=effective_duration)
-            use_offset_mode = use_gcs_direct
-            if not use_offset_mode and has_local_video and video_path is not None:
-                size_mb = video_path.stat().st_size / (1024 * 1024)
-                use_offset_mode = size_mb <= settings.gemini_direct_upload_max_mb
+
+            # Vertex AI enforces a hard 2 GiB per-file gs:// cap and long/HLS-remuxed files (>1.5 GB or >90 min)
+            # can trigger 400 INVALID_ARGUMENT; automatically route oversized streams to clean 2 FPS yuv420p slices.
+            file_size_mb = 0.0
+            if has_local_video and video_path is not None:
+                file_size_mb = video_path.stat().st_size / (1024 * 1024)
+            elif use_gcs_direct and gcs_uri:
+                from app.services.gcs_storage import get_gcs_blob_size
+
+                file_size_mb = (await asyncio.to_thread(get_gcs_blob_size, gcs_uri)) / (1024 * 1024)
+
+            max_offset_mb = min(1500, settings.gemini_direct_upload_max_mb) if use_gcs_direct else settings.gemini_direct_upload_max_mb
+            oversized_for_offset = (file_size_mb > max_offset_mb) or (use_gcs_direct and effective_duration > 5400.0)
+            use_offset_mode = (use_gcs_direct or (has_local_video and file_size_mb <= max_offset_mb)) and not oversized_for_offset
+            force_clean_slices = not use_offset_mode
+            slice_dir = (work_dir or Path("./data/storage/_tmp_scout")) / "slices"
+            cached_signed_read_url: str | None = None
+
+            if oversized_for_offset:
+                logger.info(
+                    "Opponent scout video (%.1f MB, %.0fs) exceeds safe single-file offset cap; using clean 2 FPS FFmpeg window slices.",
+                    file_size_mb,
+                    effective_duration,
+                )
 
             if use_offset_mode:
                 for w in windows:
@@ -918,21 +938,49 @@ INSTRUCTIONS:
                         )
                         if filtered and len(filtered) < len(windows):
                             windows = filtered
-            else:
-                out_dir = (work_dir or Path("./data/storage/_tmp_scout")) / "slices"
-                for idx, w in enumerate(windows):
-                    pct = 26 + int((idx / max(1, len(windows))) * 8)
-                    report("watching", pct, f"Slicing local window {idx + 1}/{len(windows)} via FFmpeg…")
-                    await asyncio.to_thread(slice_window_with_ffmpeg, video_path, w, out_dir)
 
             total_windows = len(windows)
             windows_done = 0
             focus_summary = f" + {len(focus_specs)} focus(es)" if focus_specs else " (General Stats)"
-            report("watching", 36, f"Stage 1: Charting {total_windows} film window(s){focus_summary}…")
+            mode_note = " (clean 2 FPS slices)" if force_clean_slices else ""
+            report("watching", 36, f"Stage 1: Charting {total_windows} film window(s){focus_summary}{mode_note}…")
             sem = asyncio.Semaphore(settings.max_parallel_watchers)
             deferred: list[tuple[VideoWindow, Exception]] = []
 
+            async def _resolve_slice_source() -> Path | str:
+                nonlocal cached_signed_read_url
+                if has_local_video and video_path is not None and video_path.exists():
+                    return video_path
+                if has_gcs_video and gcs_uri:
+                    if not cached_signed_read_url:
+                        from app.services.gcs_storage import generate_signed_read_url
+
+                        cached_signed_read_url = await asyncio.to_thread(generate_signed_read_url, gcs_uri, 7200)
+                    return cached_signed_read_url
+                raise RuntimeError("No local video or GCS source available for FFmpeg window slicing.")
+
+            async def _analyze_via_clean_slice(
+                win: VideoWindow,
+                prompt: str,
+                win_res: str,
+            ) -> OpponentWatcherWindowOutput:
+                src = await _resolve_slice_source()
+                clip_path = await asyncio.to_thread(slice_window_with_ffmpeg, src, win, slice_dir)
+                try:
+                    return await self.gemini.analyze_video_window(
+                        video_path=clip_path,
+                        prompt=prompt,
+                        response_schema=OpponentWatcherWindowOutput,
+                        model=settings.gemini_flash_model,
+                        fps=settings.gemini_video_fps,
+                        media_resolution=win_res,
+                        thinking_level=settings.gemini_watcher_thinking,
+                    )
+                finally:
+                    clip_path.unlink(missing_ok=True)
+
             async def _watch_one(win: VideoWindow, force_resolution: str | None = None) -> OpponentWatcherWindowOutput:
+                nonlocal force_clean_slices
                 prompt = self._build_watcher_prompt(
                     win,
                     team_a_name,
@@ -944,29 +992,36 @@ INSTRUCTIONS:
                     custom_focus_notes=custom_focus_notes,
                 )
                 win_res = force_resolution or settings.gemini_video_resolution
-                if win.use_remote_offset and shared_remote_uri:
-                    return await self.gemini.analyze_remote_video(
-                        file_uri=shared_remote_uri,
-                        prompt=prompt,
-                        response_schema=OpponentWatcherWindowOutput,
-                        model=settings.gemini_flash_model,
-                        label=f"scout:{int(win.start_sec)}-{int(win.end_sec)}s",
-                        fps=settings.gemini_video_fps,
-                        start_sec=win.start_sec,
-                        end_sec=win.end_sec,
-                        media_resolution=win_res,
-                        thinking_level=settings.gemini_watcher_thinking,
-                    )
-                assert win.clip_path is not None
-                return await self.gemini.analyze_video_window(
-                    video_path=win.clip_path,
-                    prompt=prompt,
-                    response_schema=OpponentWatcherWindowOutput,
-                    model=settings.gemini_flash_model,
-                    fps=settings.gemini_video_fps,
-                    media_resolution=win_res,
-                    thinking_level=settings.gemini_watcher_thinking,
-                )
+                if win.use_remote_offset and shared_remote_uri and not force_clean_slices:
+                    try:
+                        return await self.gemini.analyze_remote_video(
+                            file_uri=shared_remote_uri,
+                            prompt=prompt,
+                            response_schema=OpponentWatcherWindowOutput,
+                            model=settings.gemini_flash_model,
+                            label=f"scout:{int(win.start_sec)}-{int(win.end_sec)}s",
+                            fps=settings.gemini_video_fps,
+                            start_sec=win.start_sec,
+                            end_sec=win.end_sec,
+                            media_resolution=win_res,
+                            thinking_level=settings.gemini_watcher_thinking,
+                        )
+                    except Exception as exc:
+                        err_text = str(exc)
+                        can_slice = has_local_video or has_gcs_video
+                        if can_slice and ("400" in err_text or "INVALID_ARGUMENT" in err_text):
+                            logger.warning(
+                                "Remote offset call returned 400 INVALID_ARGUMENT for window %s–%s (%s); "
+                                "switching to clean 2 FPS yuv420p FFmpeg window slices.",
+                                format_seconds_to_ts(win.start_sec),
+                                format_seconds_to_ts(win.end_sec),
+                                exc,
+                            )
+                            force_clean_slices = True
+                            return await _analyze_via_clean_slice(win, prompt, win_res)
+                        raise
+
+                return await _analyze_via_clean_slice(win, prompt, win_res)
 
             def _to_abs_sec(win: VideoWindow, ts_str: str, fallback_sec: float) -> float:
                 win_len = max(1.0, win.end_sec - win.start_sec)

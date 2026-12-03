@@ -131,6 +131,20 @@ def gcs_blob_exists(gcs_uri: str) -> bool:
     return bool(client.bucket(bucket_name).blob(blob_name).exists())
 
 
+def get_gcs_blob_size(gcs_uri: str) -> int:
+    """Return GCS object size in bytes (or 0 if unavailable)."""
+    if not gcs_uri or not gcs_uri.startswith("gs://"):
+        return 0
+    try:
+        bucket_name, blob_name = parse_gcs_uri(gcs_uri)
+        client = get_gcs_client()
+        blob = client.bucket(bucket_name).get_blob(blob_name)
+        return int(blob.size or 0) if blob is not None else 0
+    except Exception as exc:
+        logger.debug("Could not read GCS blob size for %s: %s", gcs_uri, exc)
+        return 0
+
+
 def upload_local_file_to_gcs(
     local_path: Path,
     session_id: str,

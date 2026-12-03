@@ -589,3 +589,80 @@ def test_focus_library_crud_and_configurable_scout_rerun_e2e(monkeypatch: pytest
         assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
         assert client.delete(f"/api/opponent-scouts/focus-templates/{custom_tpl_id}").status_code == 204
 
+
+@pytest.mark.asyncio
+async def test_opponent_scout_self_heals_on_vertex_400_with_clean_ffmpeg_slices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """If Vertex AI returns 400 INVALID_ARGUMENT on a gs:// offset call, Opponent Scout auto-falls back to clean FFmpeg slices."""
+    monkeypatch.setattr(settings, "use_vertex_ai", True)
+    monkeypatch.setattr(settings, "gcp_project_id", "test-gcp")
+    monkeypatch.setattr(settings, "gcs_bucket_name", "test-bucket")
+    monkeypatch.setattr(settings, "enable_dead_time_filter", False)
+
+    fake_gemini = MagicMock()
+    fake_gemini.is_vertex_ai = True
+    fake_gemini.is_live = True
+
+    remote_calls = 0
+    slice_calls = 0
+
+    async def _failing_remote(**kwargs):
+        nonlocal remote_calls
+        remote_calls += 1
+        raise RuntimeError("400 INVALID_ARGUMENT. {'error': {'code': 400, 'message': 'Request contains an invalid argument.'}}")
+
+    async def _working_window_clip(**kwargs):
+        nonlocal slice_calls
+        slice_calls += 1
+        return OpponentWatcherWindowOutput(
+            events=[
+                OpponentScoutEvent(
+                    timestamp="00:15",
+                    team="team_a",
+                    event_type="three_pt_make",
+                    player_jersey="14",
+                    confidence="high",
+                )
+            ]
+        )
+
+    async def _fake_structured(**kwargs):
+        return OpponentScoutingBriefOutput(
+            executive_summary="Recovered cleanly via 2 FPS FFmpeg window slices.",
+            game_plan_keys=["Close out high on #14."],
+        )
+
+    def _fake_slice(src, window, out_dir: Path) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        clip = out_dir / f"win_{window.window_index:03d}.mp4"
+        clip.write_bytes(b"clean-yuv420p-mp4")
+        return clip
+
+    fake_gemini.analyze_remote_video = _failing_remote
+    fake_gemini.analyze_video_window = _working_window_clip
+    fake_gemini.generate_structured = _fake_structured
+
+    local_mp4 = tmp_path / "hudl_4975772.mp4"
+    local_mp4.write_bytes(b"fake-hls-remux-mp4")
+
+    with patch("app.services.opponent_scout.slice_window_with_ffmpeg", side_effect=_fake_slice):
+        pipeline = OpponentScoutPipeline(gemini=fake_gemini)
+        res = await pipeline.run(
+            title="Perry Lecompton vs Doniphan West",
+            team_a_name="Perry Lecompton",
+            team_b_name="Doniphan West",
+            video_path=local_mp4,
+            gcs_uri="gs://test-bucket/courtiq/sessions/scout-1/hudl_4975772.mp4",
+            video_duration_sec=240.0,  # 2 windows
+            work_dir=tmp_path / "work",
+            deferred_retry_cooldown_sec=0.0,
+        )
+
+    assert res.execution_mode == "live"
+    assert remote_calls >= 1
+    assert slice_calls == 2
+    assert res.report.team_a.three_pt_made == 2
+    assert res.report.team_a.three_pt_shooters[0].jersey_number == "14"
+
+
