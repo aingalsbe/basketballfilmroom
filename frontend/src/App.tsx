@@ -4,6 +4,7 @@ import {
   BookOpen,
   ChevronRight,
   Clapperboard,
+  Crosshair,
   Film,
   Plus,
   Settings,
@@ -13,20 +14,29 @@ import {
 import { api } from './api/client';
 import { DrillLibraryView } from './components/DrillLibraryView';
 import { NewSessionView } from './components/NewSessionView';
+import { OpponentScoutView } from './components/OpponentScoutView';
 import { PlaybookView } from './components/PlaybookView';
 import { RosterView } from './components/RosterView';
 import { SessionDetailView } from './components/SessionDetailView';
 import { SettingsView } from './components/SettingsView';
 import { gradeClass } from './types';
-import type { AppSettings, DrillTemplate, PlaybookEntry, Player, SessionListItem } from './types';
+import type {
+  AppSettings,
+  DrillTemplate,
+  OpponentScoutListItem,
+  PlaybookEntry,
+  Player,
+  SessionListItem,
+} from './types';
 
-type Route = 'sessions' | 'new' | 'drills' | 'playbook' | 'roster' | 'settings';
+type Route = 'sessions' | 'new' | 'scout' | 'drills' | 'playbook' | 'roster' | 'settings';
 
 export function App() {
   const [route, setRoute] = useState<Route>('new');
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
+  const [opponentScouts, setOpponentScouts] = useState<OpponentScoutListItem[]>([]);
   const [drills, setDrills] = useState<DrillTemplate[]>([]);
   const [playbookEntries, setPlaybookEntries] = useState<PlaybookEntry[]>([]);
   const [players, setPlayers] = useState<Player[]>([]);
@@ -34,14 +44,16 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sess, dr, pb, pl, cfg] = await Promise.all([
+      const [sess, scouts, dr, pb, pl, cfg] = await Promise.all([
         api.listSessions(),
+        api.listOpponentScouts(),
         api.listDrills(),
         api.listPlaybook(),
         api.listRoster(),
         api.getSettings(),
       ]);
       setSessions(sess);
+      setOpponentScouts(scouts);
       setDrills(dr);
       setPlaybookEntries(pb);
       setPlayers(pl);
@@ -111,6 +123,18 @@ export function App() {
               }}
             >
               <Film size={15} /> Film Sessions ({sessions.length})
+            </button>
+            <button
+              id="nav-opponent-scout"
+              type="button"
+              className={`nav-tab ${route === 'scout' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveSessionId(null);
+                setRoute('scout');
+                refreshAll();
+              }}
+            >
+              <Crosshair size={15} /> Opponent Scout ({opponentScouts.length})
             </button>
             <button
               id="nav-drills"
@@ -255,6 +279,9 @@ export function App() {
           </div>
         )}
 
+        {route === 'scout' && (
+          <OpponentScoutView scouts={opponentScouts} settings={settings} onRefresh={refreshAll} />
+        )}
         {route === 'drills' && <DrillLibraryView drills={drills} onRefresh={refreshAll} />}
         {route === 'playbook' && <PlaybookView entries={playbookEntries} onRefresh={refreshAll} />}
         {route === 'roster' && <RosterView players={players} onRefresh={refreshAll} />}

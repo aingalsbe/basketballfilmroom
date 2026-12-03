@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     google_drive_root_folder: str = "Basketball"
     google_drive_game_reports_folder: str = "Game Film Reports"
     google_drive_practice_reports_folder: str = "Practice Film Reports"
+    google_drive_opponent_scout_folder: str = "Opponent Scout Reports"
 
     # Google Workspace OAuth 2.0
     google_client_id: str = ""
@@ -114,11 +115,12 @@ class Settings(BaseSettings):
 
     def target_drive_folder_path(self, session_type: str) -> list[str]:
         """Return the Google Drive folder hierarchy for a session type."""
-        sub = (
-            self.google_drive_game_reports_folder
-            if session_type == "game"
-            else self.google_drive_practice_reports_folder
-        )
+        if session_type == "opponent_scout":
+            sub = self.google_drive_opponent_scout_folder
+        elif session_type == "game":
+            sub = self.google_drive_game_reports_folder
+        else:
+            sub = self.google_drive_practice_reports_folder
         return [self.google_drive_root_folder, sub]
 
 

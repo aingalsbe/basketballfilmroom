@@ -320,3 +320,155 @@ export function gradeClass(grade: string): string {
   if (g.startsWith('D') || g === 'F') return 'grade-df';
   return 'grade-na';
 }
+
+// ---------------------------------------------------------------------------
+// Opponent Scout Types
+// ---------------------------------------------------------------------------
+
+export type ScoutEventType =
+  | 'two_pt_make'
+  | 'two_pt_miss'
+  | 'three_pt_make'
+  | 'three_pt_miss'
+  | 'offensive_rebound'
+  | 'defensive_rebound'
+  | 'turnover'
+  | 'steal'
+  | 'assist';
+
+export type TeamSide = 'team_a' | 'team_b';
+
+export interface HudlStreamVariant {
+  width: number;
+  height: number;
+  bandwidth: number;
+  url: string;
+}
+
+export interface HudlStreamInspectResponse {
+  hudl_url: string;
+  source_kind: 'hudl_fan' | 'vcloud' | 'hls' | 'direct_mp4';
+  broadcast_id: string;
+  title: string;
+  site_name: string;
+  game_date: string;
+  status: string;
+  duration_sec: number;
+  width: number;
+  height: number;
+  resolved_stream_url: string;
+  poster_url: string;
+  suggested_team_a: string;
+  suggested_team_b: string;
+  requires_login: boolean;
+  is_paywalled: boolean;
+  geoblocked: boolean;
+  warning: string;
+  variants: HudlStreamVariant[];
+}
+
+export interface OpponentScoutEvent {
+  timestamp: string;
+  timestamp_sec: number;
+  team: TeamSide;
+  event_type: ScoutEventType;
+  player_jersey: string;
+  jersey_color_seen: string;
+  confidence: 'high' | 'medium' | 'low';
+  description: string;
+}
+
+export interface ThreePointShooterStat {
+  jersey_number: string;
+  three_pt_made: number;
+  three_pt_attempted: number;
+  three_pt_pct: number;
+  made_timestamps: string[];
+  miss_timestamps: string[];
+}
+
+export interface TeamBoxStats {
+  team_key: TeamSide;
+  team_name: string;
+  jersey_color: string;
+  two_pt_made: number;
+  two_pt_attempted: number;
+  two_pt_pct: number | null;
+  three_pt_made: number;
+  three_pt_attempted: number;
+  three_pt_pct: number | null;
+  total_rebounds: number;
+  offensive_rebounds: number;
+  defensive_rebounds: number;
+  turnovers: number;
+  steals: number;
+  assists: number;
+  three_pt_shooters: ThreePointShooterStat[];
+  unattributed_three_pt_made: number;
+  unattributed_three_pt_attempted: number;
+}
+
+export interface OpponentScoutingBrief {
+  executive_summary: string;
+  team_a_tendencies: string[];
+  team_b_tendencies: string[];
+  perimeter_threat_notes: string[];
+  game_plan_keys: string[];
+}
+
+export interface OpponentScoutReport {
+  team_a: TeamBoxStats;
+  team_b: TeamBoxStats;
+  scouting_brief: OpponentScoutingBrief;
+  total_events_logged: number;
+  windows_analyzed: number;
+}
+
+export interface OpponentScoutListItem {
+  id: string;
+  title: string;
+  game_date: string;
+  hudl_url: string;
+  team_a_name: string;
+  team_b_name: string;
+  status: string;
+  progress_pct: number;
+  execution_mode: string;
+  duration_sec: number;
+  team_a_two_pt_pct: number | null;
+  team_a_three_pt_pct: number | null;
+  team_b_two_pt_pct: number | null;
+  team_b_three_pt_pct: number | null;
+  total_three_pt_shooters: number;
+  created_at: string;
+}
+
+export interface OpponentScoutDetail {
+  id: string;
+  title: string;
+  game_date: string;
+  hudl_url: string;
+  resolved_stream_url: string;
+  broadcast_id: string;
+  team_a_name: string;
+  team_a_color: string;
+  team_b_name: string;
+  team_b_color: string;
+  start_ts: string;
+  end_ts: string;
+  video_filename: string;
+  gcs_uri: string;
+  duration_sec: number;
+  status: string;
+  progress_pct: number;
+  status_message: string;
+  error_message: string;
+  execution_mode: string;
+  events_json: OpponentScoutEvent[] | null;
+  report_json: OpponentScoutReport | null;
+  drive_folder_url: string;
+  google_doc_url: string;
+  created_at: string;
+  updated_at: string;
+}
+

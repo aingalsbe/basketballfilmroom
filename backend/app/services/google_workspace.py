@@ -428,3 +428,66 @@ class GoogleWorkspacePublisher:
         drive_svc = build("drive", "v3", credentials=creds)
         raw = drive_svc.files().export(fileId=file_id, mimeType="text/csv").execute()
         return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+
+    def publish_opponent_scout_report(
+        self,
+        team_name: str,
+        scout_title: str,
+        game_date: str,
+        hudl_url: str,
+        report: dict[str, Any],
+        root_folder: str | None = None,
+        scout_folder: str | None = None,
+        local_export_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Publish an Opponent Scout Report to Basketball / Opponent Scout Reports / (or local text mirror)."""
+        from app.services.opponent_scout import build_opponent_scout_doc_requests
+
+        root = (root_folder or settings.google_drive_root_folder).strip() or "Basketball"
+        sub = (scout_folder or settings.google_drive_opponent_scout_folder).strip() or "Opponent Scout Reports"
+        safe_date = (game_date or "Undated").strip()
+        doc_title = re.sub(r'[\\/:*?"<>|]+', "-", f"{safe_date} - Opponent Scout - {scout_title}").strip()
+
+        full_text, doc_reqs = build_opponent_scout_doc_requests(
+            team_name=team_name,
+            title=scout_title,
+            game_date=game_date,
+            hudl_url=hudl_url,
+            report=report,
+        )
+
+        if local_export_dir:
+            mirror_dir = local_export_dir / root / sub
+            mirror_dir.mkdir(parents=True, exist_ok=True)
+            (mirror_dir / f"{doc_title}.txt").write_text(full_text, encoding="utf-8")
+
+        creds = self._load_credentials()
+        if creds is None:
+            return {
+                "published_to_drive": False,
+                "target_path": f"{root}/{sub}/{doc_title}",
+                "folder_url": "",
+                "doc_url": "",
+                "message": (
+                    f"Google OAuth not connected yet — saved formatted Opponent Scout mirror locally under "
+                    f"'{root}/{sub}/{doc_title}.txt'. Connect Google in Settings to publish live Google Docs."
+                ),
+            }
+
+        from googleapiclient.discovery import build
+
+        drive_svc = build("drive", "v3", credentials=creds)
+        docs_svc = build("docs", "v1", credentials=creds)
+
+        root_obj = self._find_or_create_folder(drive_svc, root, parent_id=None)
+        sub_obj = self._find_or_create_folder(drive_svc, sub, parent_id=root_obj["id"])
+        doc_obj = self._create_google_doc(drive_svc, docs_svc, doc_title, sub_obj["id"], doc_reqs)
+
+        return {
+            "published_to_drive": True,
+            "target_path": f"{root}/{sub}/{doc_title}",
+            "folder_url": sub_obj.get("webViewLink", f"https://drive.google.com/drive/folders/{sub_obj['id']}"),
+            "doc_url": doc_obj.get("webViewLink", f"https://docs.google.com/document/d/{doc_obj['id']}/edit"),
+            "message": f"Published Opponent Scout Google Doc to {root}/{sub}/{doc_title}.",
+        }
+

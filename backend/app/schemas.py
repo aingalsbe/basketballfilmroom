@@ -566,3 +566,194 @@ class CostEstimateResponse(BaseModel):
     estimated_total_usd: float
     window_count: int
     notes: str
+
+
+# ---------------------------------------------------------------------------
+# Opponent Scout Schemas (Hudl Fan Stream Ingestion & Two-Team Stat Charting)
+# ---------------------------------------------------------------------------
+
+ScoutEventType = Literal[
+    "two_pt_make",
+    "two_pt_miss",
+    "three_pt_make",
+    "three_pt_miss",
+    "offensive_rebound",
+    "defensive_rebound",
+    "turnover",
+    "steal",
+    "assist",
+]
+TeamSide = Literal["team_a", "team_b"]
+
+
+class HudlStreamVariant(BaseModel):
+    width: int = 0
+    height: int = 0
+    bandwidth: int = 0
+    url: str
+
+
+class HudlStreamInspectRequest(BaseModel):
+    hudl_url: str = Field(..., min_length=8)
+
+
+class HudlStreamInspectResponse(BaseModel):
+    hudl_url: str
+    source_kind: Literal["hudl_fan", "vcloud", "hls", "direct_mp4"] = "hudl_fan"
+    broadcast_id: str = ""
+    title: str = ""
+    site_name: str = ""
+    game_date: str = ""
+    status: str = ""
+    duration_sec: float = 0.0
+    width: int = 0
+    height: int = 0
+    resolved_stream_url: str = ""
+    poster_url: str = ""
+    suggested_team_a: str = ""
+    suggested_team_b: str = ""
+    requires_login: bool = False
+    is_paywalled: bool = False
+    geoblocked: bool = False
+    warning: str = ""
+    variants: list[HudlStreamVariant] = Field(default_factory=list)
+
+
+class OpponentScoutEvent(BaseModel):
+    timestamp: str = Field(..., description="Timestamp MM:SS or H:MM:SS within the analyzed video.")
+    timestamp_sec: float = 0.0
+    team: TeamSide = Field(..., description="team_a or team_b")
+    event_type: ScoutEventType
+    player_jersey: str = Field(
+        default="",
+        description="Digits-only jersey number (e.g. '14', '0', '00'). CRITICAL for all three_pt_make and three_pt_miss events.",
+    )
+    jersey_color_seen: str = Field(
+        default="",
+        description="Uniform jersey color visibly worn by this player (e.g. 'White', 'Blue', 'Red').",
+    )
+    confidence: ConfidenceLevel = "medium"
+    description: str = Field(default="", description="Brief 1-sentence play description.")
+
+
+class OpponentWatcherWindowOutput(BaseModel):
+    events: list[OpponentScoutEvent] = Field(default_factory=list)
+    team_a_observed_color: str = ""
+    team_b_observed_color: str = ""
+    window_notes: str = ""
+
+
+class ThreePointShooterStat(BaseModel):
+    jersey_number: str
+    three_pt_made: int
+    three_pt_attempted: int
+    three_pt_pct: float
+    made_timestamps: list[str] = Field(default_factory=list)
+    miss_timestamps: list[str] = Field(default_factory=list)
+
+
+class TeamBoxStats(BaseModel):
+    team_key: TeamSide
+    team_name: str
+    jersey_color: str = ""
+    two_pt_made: int = 0
+    two_pt_attempted: int = 0
+    two_pt_pct: float | None = None
+    three_pt_made: int = 0
+    three_pt_attempted: int = 0
+    three_pt_pct: float | None = None
+    total_rebounds: int = 0
+    offensive_rebounds: int = 0
+    defensive_rebounds: int = 0
+    turnovers: int = 0
+    steals: int = 0
+    assists: int = 0
+    three_pt_shooters: list[ThreePointShooterStat] = Field(default_factory=list)
+    unattributed_three_pt_made: int = 0
+    unattributed_three_pt_attempted: int = 0
+
+
+class OpponentScoutingBriefOutput(BaseModel):
+    executive_summary: str = Field(..., description="2-3 concise sentences summarizing the matchup and stat drivers.")
+    team_a_tendencies: list[str] = Field(default_factory=list, description="2-4 concise observations on Team A.")
+    team_b_tendencies: list[str] = Field(default_factory=list, description="2-4 concise observations on Team B.")
+    perimeter_threat_notes: list[str] = Field(
+        default_factory=list,
+        description="Specific closeout/scouting notes calling out identified 3PT shooters by jersey # and team.",
+    )
+    game_plan_keys: list[str] = Field(default_factory=list, description="3 concrete defensive/offensive keys for facing these teams.")
+
+
+class OpponentScoutReportOutput(BaseModel):
+    team_a: TeamBoxStats
+    team_b: TeamBoxStats
+    scouting_brief: OpponentScoutingBriefOutput
+    total_events_logged: int = 0
+    windows_analyzed: int = 0
+
+
+class OpponentScoutCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=240)
+    game_date: str = ""
+    hudl_url: str = ""
+    team_a_name: str = Field(..., min_length=1, max_length=140)
+    team_a_color: str = ""
+    team_b_name: str = Field(..., min_length=1, max_length=140)
+    team_b_color: str = ""
+    start_ts: str = ""
+    end_ts: str = ""
+
+
+class OpponentScoutEventsUpdate(BaseModel):
+    events: list[OpponentScoutEvent] = Field(default_factory=list)
+
+
+class OpponentScoutListItem(BaseModel):
+    id: str
+    title: str
+    game_date: str
+    hudl_url: str
+    team_a_name: str
+    team_b_name: str
+    status: str
+    progress_pct: int
+    execution_mode: str
+    duration_sec: float
+    team_a_two_pt_pct: float | None = None
+    team_a_three_pt_pct: float | None = None
+    team_b_two_pt_pct: float | None = None
+    team_b_three_pt_pct: float | None = None
+    total_three_pt_shooters: int = 0
+    created_at: dt.datetime
+
+
+class OpponentScoutDetailOut(BaseModel):
+    id: str
+    title: str
+    game_date: str
+    hudl_url: str
+    resolved_stream_url: str
+    broadcast_id: str
+    team_a_name: str
+    team_a_color: str
+    team_b_name: str
+    team_b_color: str
+    start_ts: str
+    end_ts: str
+    video_filename: str
+    gcs_uri: str
+    duration_sec: float
+    status: str
+    progress_pct: int
+    status_message: str
+    error_message: str
+    execution_mode: str
+    events_json: list[dict] | None = None
+    report_json: dict | None = None
+    drive_folder_url: str
+    google_doc_url: str
+    created_at: dt.datetime
+    updated_at: dt.datetime
+
+    model_config = {"from_attributes": True}
+

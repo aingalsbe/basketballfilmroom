@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db import init_db
-from app.routers import drills, playbook, roster, sessions, settings as settings_router, stats
+from app.routers import drills, opponent_scouts, playbook, roster, sessions, settings as settings_router, stats
 
 logging.basicConfig(
     level=logging.INFO,
@@ -42,6 +42,7 @@ app.include_router(drills.router)
 app.include_router(playbook.router)
 app.include_router(stats.router)
 app.include_router(sessions.router)
+app.include_router(opponent_scouts.router)
 app.include_router(settings_router.router)
 
 

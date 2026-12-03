@@ -5,6 +5,10 @@ import type {
   DrillEnhancementResult,
   DrillReference,
   DrillTemplate,
+  HudlStreamInspectResponse,
+  OpponentScoutDetail,
+  OpponentScoutEvent,
+  OpponentScoutListItem,
   ParsedStatsLedger,
   PlaybookEntry,
   Player,
@@ -428,4 +432,58 @@ export const api = {
       method: 'POST',
     }),
   deleteSession: (sessionId: string) => request<void>(`/api/sessions/${sessionId}`, { method: 'DELETE' }),
+
+  // Opponent Scout
+  inspectHudlStream: (hudl_url: string) =>
+    request<HudlStreamInspectResponse>('/api/opponent-scouts/inspect-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hudl_url }),
+    }),
+  listOpponentScouts: () => request<OpponentScoutListItem[]>('/api/opponent-scouts'),
+  getOpponentScout: (scoutId: string) => request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}`),
+  createOpponentScout: (body: {
+    title: string;
+    game_date: string;
+    hudl_url: string;
+    team_a_name: string;
+    team_a_color: string;
+    team_b_name: string;
+    team_b_color: string;
+    start_ts: string;
+    end_ts: string;
+  }) =>
+    request<OpponentScoutDetail>('/api/opponent-scouts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  uploadOpponentScoutVideo: (scoutId: string, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/upload-video`, {
+      method: 'POST',
+      body: fd,
+    });
+  },
+  runOpponentScout: (scoutId: string) =>
+    request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/run`, { method: 'POST' }),
+  updateOpponentScoutEvents: (scoutId: string, events: OpponentScoutEvent[]) =>
+    request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/events`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events }),
+    }),
+  publishOpponentScoutDrive: (scoutId: string) =>
+    request<{
+      published_to_drive: boolean;
+      target_path: string;
+      folder_url: string;
+      doc_url: string;
+      message: string;
+    }>(`/api/opponent-scouts/${scoutId}/publish-drive`, { method: 'POST' }),
+  deleteOpponentScoutVideo: (scoutId: string) =>
+    request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/video`, { method: 'DELETE' }),
+  deleteOpponentScout: (scoutId: string) =>
+    request<void>(`/api/opponent-scouts/${scoutId}`, { method: 'DELETE' }),
 };
