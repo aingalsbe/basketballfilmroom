@@ -211,6 +211,8 @@ def _run_lightweight_migrations() -> None:
             ("focus_target_team", "VARCHAR(16) DEFAULT 'both'"),
             ("selected_focuses_json", "JSON"),
             ("custom_focus_notes", "TEXT DEFAULT ''"),
+            ("official_score_team_a", "INTEGER"),
+            ("official_score_team_b", "INTEGER"),
         ],
     }
 

@@ -26,8 +26,10 @@ from app.schemas import (
     OpponentScoutEventsUpdate,
     OpponentScoutFocusUpdate,
     OpponentScoutListItem,
+    OpponentScoutOfficialScoreUpdate,
     OpponentScoutReportOutput,
     OpponentScoutingBriefOutput,
+    ScoreboardWindowAudit,
     ScoutFocusTemplateCreate,
     ScoutFocusTemplateOut,
 )
@@ -44,6 +46,7 @@ from app.services.opponent_scout import (
     FocusSpec,
     OpponentScoutPipeline,
     build_opponent_scout_csv,
+    build_scoreboard_verification,
     coordinate_and_calculate_opponent_stats,
 )
 
@@ -241,12 +244,85 @@ def create_opponent_scout(payload: OpponentScoutCreate, db: Session = Depends(ge
         focus_target_team=payload.focus_target_team or "both",
         selected_focuses_json=selected_focuses,
         custom_focus_notes=payload.custom_focus_notes.strip(),
+        official_score_team_a=payload.official_score_team_a,
+        official_score_team_b=payload.official_score_team_b,
         status="draft",
         progress_pct=0,
         status_message="Ready to capture Hudl stream and run Opponent Scout.",
         execution_mode="live" if settings.has_gemini_key else "demo",
     )
     db.add(scout)
+    db.commit()
+    db.refresh(scout)
+    return scout
+
+
+def _rebuild_scoreboard_verification(
+    scout: OpponentScout,
+    existing_report: dict,
+    charted_a: int,
+    charted_b: int,
+):
+    prev_sb = existing_report.get("scoreboard_verification") if isinstance(existing_report, dict) else None
+    prev_sb = prev_sb if isinstance(prev_sb, dict) else {}
+    prev_source = prev_sb.get("source")
+    video_a = prev_sb.get("scoreboard_team_a") if prev_source == "video_scoreboard" else None
+    video_b = prev_sb.get("scoreboard_team_b") if prev_source == "video_scoreboard" else None
+    unresolved_raw = prev_sb.get("unresolved_windows") or []
+    unresolved = []
+    for item in unresolved_raw:
+        try:
+            unresolved.append(ScoreboardWindowAudit.model_validate(item))
+        except Exception:
+            pass
+    return build_scoreboard_verification(
+        team_a_name=scout.team_a_name,
+        team_b_name=scout.team_b_name,
+        charted_team_a=charted_a,
+        charted_team_b=charted_b,
+        scoreboard_team_a=video_a,
+        scoreboard_team_b=video_b,
+        scoreboard_start_team_a=prev_sb.get("scoreboard_start_team_a"),
+        scoreboard_start_team_b=prev_sb.get("scoreboard_start_team_b"),
+        official_score_team_a=scout.official_score_team_a,
+        official_score_team_b=scout.official_score_team_b,
+        clip_started_midgame=bool((scout.start_ts or "").strip()),
+        windows_checked=int(prev_sb.get("windows_checked", 0) or 0),
+        windows_rewatched=int(prev_sb.get("windows_rewatched", 0) or 0),
+        gaps_backfilled=int(prev_sb.get("gaps_backfilled", 0) or 0),
+        failed_windows=int(prev_sb.get("failed_windows", 0) or 0),
+        unresolved_windows=unresolved,
+    )
+
+
+@router.patch("/{scout_id}/official-score", response_model=OpponentScoutDetailOut)
+def update_opponent_scout_official_score(
+    scout_id: str,
+    payload: OpponentScoutOfficialScoreUpdate,
+    db: Session = Depends(get_db),
+):
+    """Set or clear the coach-confirmed official final score and immediately recalculate scoreboard verification."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+
+    scout.official_score_team_a = payload.official_score_team_a
+    scout.official_score_team_b = payload.official_score_team_b
+
+    if isinstance(scout.report_json, dict):
+        rep = dict(scout.report_json)
+        ta = rep.get("team_a") or {}
+        tb = rep.get("team_b") or {}
+        pts_a = ta.get("points")
+        if pts_a is None:
+            pts_a = int(ta.get("two_pt_made", 0)) * 2 + int(ta.get("three_pt_made", 0)) * 3 + int(ta.get("ft_made", 0))
+        pts_b = tb.get("points")
+        if pts_b is None:
+            pts_b = int(tb.get("two_pt_made", 0)) * 2 + int(tb.get("three_pt_made", 0)) * 3 + int(tb.get("ft_made", 0))
+        sb_ver = _rebuild_scoreboard_verification(scout, rep, int(pts_a), int(pts_b))
+        rep["scoreboard_verification"] = sb_ver.model_dump()
+        scout.report_json = rep
+
     db.commit()
     db.refresh(scout)
     return scout
@@ -454,6 +530,9 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 video_duration_sec=scout.duration_sec or 0.0,
                 cached_remote_file=cached_remote,
                 cached_events=cached_events,
+                official_score_team_a=scout.official_score_team_a,
+                official_score_team_b=scout.official_score_team_b,
+                clip_started_midgame=bool((scout.start_ts or "").strip()),
                 on_remote_file_uploaded=_on_remote_uploaded,
                 on_stage2_verified=_on_stage2_verified,
                 on_progress=_on_progress,
@@ -579,10 +658,18 @@ def update_opponent_scout_events(
             executive_summary=f"Updated stat totals for {scout.team_a_name} vs {scout.team_b_name}.",
         )
 
+    rebuilt_sb = _rebuild_scoreboard_verification(
+        scout,
+        existing_report,
+        team_a_stats.points,
+        team_b_stats.points,
+    )
+
     rebuilt = OpponentScoutReportOutput(
         team_a=team_a_stats,
         team_b=team_b_stats,
         scouting_brief=brief,
+        scoreboard_verification=rebuilt_sb,
         focus_target_team=focus_target_team,  # type: ignore[arg-type]
         selected_focus_keys=selected_keys,
         selected_focus_labels=selected_labels,

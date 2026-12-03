@@ -236,6 +236,10 @@ class OpponentScout(Base):
     selected_focuses_json: Mapped[list | None] = mapped_column(JSON, nullable=True)  # list of ScoutFocusTemplate slugs
     custom_focus_notes: Mapped[str] = mapped_column(Text, default="")
 
+    # Optional coach-entered official final score for verification (works even without on-screen scoreboard)
+    official_score_team_a: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    official_score_team_b: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     # Captured media & Gemini / GCS cache
     video_filename: Mapped[str] = mapped_column(String(255), default="")
     video_path: Mapped[str] = mapped_column(Text, default="")

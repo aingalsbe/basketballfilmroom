@@ -688,6 +688,30 @@ class OpponentWatcherWindowOutput(BaseModel):
     focus_observations: list[FocusObservation] = Field(default_factory=list)
     team_a_observed_color: str = Field(default="", description="1-2 word jersey color (e.g., 'White', 'Navy').")
     team_b_observed_color: str = Field(default="", description="1-2 word jersey color (e.g., 'Red', 'Black').")
+    scoreboard_visible: bool = Field(
+        default=False,
+        description="True if an on-screen scoreboard or score bug showing both teams' scores is readable in this clip.",
+    )
+    scoreboard_start_team_a: int | None = Field(
+        default=None,
+        description="Team A score on the scoreboard at the START of this clip (first readable frame), or null if unreadable.",
+    )
+    scoreboard_start_team_b: int | None = Field(
+        default=None,
+        description="Team B score on the scoreboard at the START of this clip (first readable frame), or null if unreadable.",
+    )
+    scoreboard_end_team_a: int | None = Field(
+        default=None,
+        description="Team A score on the scoreboard at the END of this clip (last readable frame), or null if unreadable.",
+    )
+    scoreboard_end_team_b: int | None = Field(
+        default=None,
+        description="Team B score on the scoreboard at the END of this clip (last readable frame), or null if unreadable.",
+    )
+    scoreboard_period_end: str = Field(
+        default="",
+        description="Short period/quarter label at end of clip if shown on scoreboard (e.g., 'Q1', 'Q2', 'Q4', 'OT', 'Final').",
+    )
 
 
 class ThreePointShooterStat(BaseModel):
@@ -740,6 +764,7 @@ class TeamBoxStats(BaseModel):
     team_key: TeamSide
     team_name: str
     jersey_color: str = ""
+    points: int = 0
     two_pt_made: int = 0
     two_pt_attempted: int = 0
     two_pt_pct: float | None = None
@@ -748,6 +773,7 @@ class TeamBoxStats(BaseModel):
     three_pt_pct: float | None = None
     ft_made: int = 0
     ft_attempted: int = 0
+    ft_pct: float | None = None
     total_rebounds: int = 0
     offensive_rebounds: int = 0
     defensive_rebounds: int = 0
@@ -760,6 +786,45 @@ class TeamBoxStats(BaseModel):
     top_scorers: list[TopScorerStat] = Field(default_factory=list)
     top_rebounders: list[TopRebounderStat] = Field(default_factory=list)
     defenses_run: list[DefenseSchemeSummary] = Field(default_factory=list)
+
+
+class ScoreboardWindowAudit(BaseModel):
+    window_index: int
+    start_ts: str
+    end_ts: str
+    start_sec: float = 0.0
+    end_sec: float = 0.0
+    scoreboard_start_a: int | None = None
+    scoreboard_end_a: int | None = None
+    scoreboard_start_b: int | None = None
+    scoreboard_end_b: int | None = None
+    expected_delta_a: int = 0
+    expected_delta_b: int = 0
+    charted_delta_a: int = 0
+    charted_delta_b: int = 0
+    diff_a: int = 0
+    diff_b: int = 0
+    rewatched: bool = False
+    note: str = ""
+
+
+class ScoreboardVerification(BaseModel):
+    status: Literal["verified", "close", "mismatch", "no_scoreboard"] = "no_scoreboard"
+    source: Literal["video_scoreboard", "coach_override", "none"] = "none"
+    scoreboard_team_a: int | None = None
+    scoreboard_team_b: int | None = None
+    scoreboard_start_team_a: int | None = None
+    scoreboard_start_team_b: int | None = None
+    charted_team_a: int = 0
+    charted_team_b: int = 0
+    delta_team_a: int = 0
+    delta_team_b: int = 0
+    windows_checked: int = 0
+    windows_rewatched: int = 0
+    gaps_backfilled: int = 0
+    failed_windows: int = 0
+    summary: str = ""
+    unresolved_windows: list[ScoreboardWindowAudit] = Field(default_factory=list)
 
 
 class OpponentScoutingBriefOutput(BaseModel):
@@ -781,6 +846,7 @@ class OpponentScoutReportOutput(BaseModel):
     team_a: TeamBoxStats
     team_b: TeamBoxStats
     scouting_brief: OpponentScoutingBriefOutput
+    scoreboard_verification: ScoreboardVerification | None = None
     focus_target_team: FocusTargetTeam = "both"
     selected_focus_keys: list[str] = Field(default_factory=list)
     selected_focus_labels: list[str] = Field(default_factory=list)
@@ -802,12 +868,19 @@ class OpponentScoutCreate(BaseModel):
     focus_target_team: FocusTargetTeam = "both"
     selected_focuses: list[str] | None = None
     custom_focus_notes: str = ""
+    official_score_team_a: int | None = None
+    official_score_team_b: int | None = None
 
 
 class OpponentScoutFocusUpdate(BaseModel):
     focus_target_team: FocusTargetTeam = "both"
     selected_focuses: list[str] = Field(default_factory=list)
     custom_focus_notes: str = ""
+
+
+class OpponentScoutOfficialScoreUpdate(BaseModel):
+    official_score_team_a: int | None = Field(default=None, ge=0, le=250)
+    official_score_team_b: int | None = Field(default=None, ge=0, le=250)
 
 
 class OpponentScoutEventsUpdate(BaseModel):
@@ -851,6 +924,8 @@ class OpponentScoutDetailOut(BaseModel):
     focus_target_team: str = "both"
     selected_focuses_json: list[str] | None = None
     custom_focus_notes: str = ""
+    official_score_team_a: int | None = None
+    official_score_team_b: int | None = None
     video_filename: str
     gcs_uri: str
     duration_sec: float

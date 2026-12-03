@@ -442,6 +442,7 @@ export interface TeamBoxStats {
   team_key: TeamSide;
   team_name: string;
   jersey_color: string;
+  points?: number;
   two_pt_made: number;
   two_pt_attempted: number;
   two_pt_pct: number | null;
@@ -450,6 +451,7 @@ export interface TeamBoxStats {
   three_pt_pct: number | null;
   ft_made?: number;
   ft_attempted?: number;
+  ft_pct?: number | null;
   total_rebounds: number;
   offensive_rebounds: number;
   defensive_rebounds: number;
@@ -462,6 +464,45 @@ export interface TeamBoxStats {
   top_scorers?: TopScorerStat[];
   top_rebounders?: TopRebounderStat[];
   defenses_run?: DefenseSchemeSummary[];
+}
+
+export interface ScoreboardWindowAudit {
+  window_index: number;
+  start_ts: string;
+  end_ts: string;
+  start_sec: number;
+  end_sec: number;
+  scoreboard_start_a: number | null;
+  scoreboard_end_a: number | null;
+  scoreboard_start_b: number | null;
+  scoreboard_end_b: number | null;
+  expected_delta_a: number;
+  expected_delta_b: number;
+  charted_delta_a: number;
+  charted_delta_b: number;
+  diff_a: number;
+  diff_b: number;
+  rewatched: boolean;
+  note: string;
+}
+
+export interface ScoreboardVerification {
+  status: 'verified' | 'close' | 'mismatch' | 'no_scoreboard';
+  source: 'video_scoreboard' | 'coach_override' | 'none';
+  scoreboard_team_a: number | null;
+  scoreboard_team_b: number | null;
+  scoreboard_start_team_a: number | null;
+  scoreboard_start_team_b: number | null;
+  charted_team_a: number;
+  charted_team_b: number;
+  delta_team_a: number;
+  delta_team_b: number;
+  windows_checked: number;
+  windows_rewatched: number;
+  gaps_backfilled: number;
+  failed_windows: number;
+  summary: string;
+  unresolved_windows: ScoreboardWindowAudit[];
 }
 
 export interface OpponentScoutingBrief {
@@ -477,6 +518,7 @@ export interface OpponentScoutReport {
   team_a: TeamBoxStats;
   team_b: TeamBoxStats;
   scouting_brief: OpponentScoutingBrief;
+  scoreboard_verification?: ScoreboardVerification | null;
   focus_target_team?: FocusTargetTeam;
   selected_focus_keys?: string[];
   selected_focus_labels?: string[];
@@ -522,6 +564,8 @@ export interface OpponentScoutDetail {
   focus_target_team?: FocusTargetTeam;
   selected_focuses_json?: string[] | null;
   custom_focus_notes?: string;
+  official_score_team_a?: number | null;
+  official_score_team_b?: number | null;
   video_filename: string;
   gcs_uri: string;
   duration_sec: number;

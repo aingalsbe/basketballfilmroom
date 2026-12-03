@@ -447,11 +447,12 @@ def test_dynamic_watcher_prompt_respects_selected_focuses_and_custom_notes():
         prompt="",
     )
 
-    # General stats only -> no FT logging, no defense_observations
+    # General stats only -> always logs Free Throws + scoreboard self-check, no defense_observations
     prompt_gen = pipeline._build_watcher_prompt(
         win, "Team A", "Team B", "Blue", "White", focus_specs=[], focus_target_team="both", custom_focus_notes=""
     )
-    assert "DO NOT log free throws" in prompt_gen
+    assert "ft_make / ft_miss (ALWAYS CHART FREE THROWS" in prompt_gen
+    assert "ON-SCREEN SCOREBOARD READING & SELF-CHECK" in prompt_gen
     assert "[FOCUS: defenses_run]" not in prompt_gen
 
     # With top_scorers, defenses_run, custom saved focus, and general focus notes scoped to team_a
@@ -770,3 +771,266 @@ def test_gemini_client_falls_back_after_repeated_malformed_json(monkeypatch: pyt
 
     assert models_called == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.6-flash"]
     assert out.team_b_observed_color == "White"
+
+
+def test_window_aware_dedupe_preserves_rapid_same_window_baskets_while_merging_cross_window():
+    """Back-to-back baskets 4s apart in the SAME window stay distinct; duplicates across overlapping windows merge."""
+    events = [
+        # Same window (win 0): made layup + steal + another layup 4s later -> MUST keep both (4 PTS)!
+        OpponentScoutEvent(timestamp="01:10", team="team_a", event_type="two_pt_make", player_jersey="5"),
+        OpponentScoutEvent(timestamp="01:14", team="team_a", event_type="two_pt_make", player_jersey="5"),
+        # Overlapping window boundary (win 0 vs win 1, 2s apart) -> MUST merge into 1 (3 PTS)!
+        OpponentScoutEvent(timestamp="02:11", team="team_b", event_type="three_pt_make", player_jersey="12", confidence="medium"),
+        OpponentScoutEvent(timestamp="02:13", team="team_b", event_type="three_pt_make", player_jersey="12", confidence="high"),
+    ]
+    deduped, ta, tb = coordinate_and_calculate_opponent_stats(
+        events,
+        team_a_name="Blue",
+        team_b_name="White",
+        event_window_indices=[0, 0, 0, 1],
+    )
+    assert ta.two_pt_made == 2
+    assert ta.points == 4
+    assert tb.three_pt_made == 1
+    assert tb.points == 3
+    assert len(deduped) == 3
+
+
+def test_scoreboard_audit_filters_ocr_outliers_and_cancels_boundary_lag():
+    """OCR spikes (e.g. 14 -> 44 -> 18) are discarded and adjacent-window scoreboard lag (+3 / -3) cancels cleanly."""
+    from app.services.media_prep import VideoWindow
+    from app.services.opponent_scout import WindowChartRecord, audit_scoreboard_windows, detect_scoreboard_gaps
+
+    def _w(idx: int, s: float, e: float) -> VideoWindow:
+        return VideoWindow(idx, "g", "Game", "game_quarter", s, e, "full", "")
+
+    records = [
+        # Window 0: Team A scores 3 right before cut (charted +3), scoreboard hasn't clicked yet (0 -> 0 => diff +3)
+        WindowChartRecord(
+            window=_w(0, 0.0, 135.0),
+            events=[OpponentScoutEvent(timestamp="02:13", team="team_a", event_type="three_pt_make", player_jersey="4")],
+            defense_observations=[],
+            focus_observations=[],
+            scoreboard_visible=True,
+            scoreboard_start_a=0,
+            scoreboard_end_a=0,
+            scoreboard_start_b=0,
+            scoreboard_end_b=4,
+        ),
+        # Window 1: Scoreboard clicks +3 from previous window's shot (0 -> 3 => charted 0, diff -3 -> cancels with Window 0!)
+        # Team B has OCR spike on start (44 instead of 4), end is 8 -> spike filtered out cleanly
+        WindowChartRecord(
+            window=_w(1, 127.0, 262.0),
+            events=[OpponentScoutEvent(timestamp="03:10", team="team_b", event_type="two_pt_make", player_jersey="7")],
+            defense_observations=[],
+            focus_observations=[],
+            scoreboard_visible=True,
+            scoreboard_start_a=0,
+            scoreboard_end_a=3,
+            scoreboard_start_b=44,  # OCR glitch
+            scoreboard_end_b=8,
+        ),
+        # Window 2 after a skipped gap (360..495) where Team A jumped 3 -> 7 (+4 in gap!)
+        WindowChartRecord(
+            window=_w(2, 360.0, 495.0),
+            events=[OpponentScoutEvent(timestamp="06:30", team="team_a", event_type="two_pt_make", player_jersey="4")],
+            defense_observations=[],
+            focus_observations=[],
+            scoreboard_visible=True,
+            scoreboard_start_a=7,
+            scoreboard_end_a=9,
+            scoreboard_start_b=8,
+            scoreboard_end_b=8,
+        ),
+    ]
+
+    audits, mismatched, meta = audit_scoreboard_windows(records)
+    assert meta["visible"] is True
+    assert meta["end_a"] == 9
+    assert meta["end_b"] == 8
+    # Window 0 & 1 Team A lag (+3 / -3) canceled to 0; Window 0 still has Team B missing +4 -> only Window 0 mismatched
+    assert mismatched == [0]
+    aud0 = next(a for a in audits if a.window_index == 0)
+    aud1 = next(a for a in audits if a.window_index == 1)
+    assert aud0.diff_a == 0
+    assert aud1.diff_a == 0
+    assert aud0.diff_b == -4
+
+    # Gap detector catches the skipped interval between 262s and 360s where Team A jumped 3 -> 7
+    gaps = detect_scoreboard_gaps(records, meta["cleaned_scores"])
+    assert len(gaps) == 1
+    assert gaps[0][2] == 4  # Team A missing 4 pts in gap
+
+
+@pytest.mark.asyncio
+async def test_stage1_5_targeted_rewatch_reconciles_missed_points_to_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """When Pass 1 misses 3 points in Window 1, Stage 1.5 re-watches ONLY Window 1 with exact delta and reaches Verified."""
+    monkeypatch.setattr(settings, "use_vertex_ai", True)
+    monkeypatch.setattr(settings, "gcp_project_id", "test-gcp")
+    monkeypatch.setattr(settings, "gcs_bucket_name", "test-bucket")
+    monkeypatch.setattr(settings, "enable_dead_time_filter", False)
+
+    fake_gemini = MagicMock()
+    fake_gemini.is_vertex_ai = True
+    fake_gemini.is_live = True
+
+    calls: list[dict] = []
+
+    async def _fake_remote(**kwargs):
+        label = kwargs.get("label", "")
+        prompt = kwargs.get("prompt", "")
+        calls.append({"label": label, "prompt": prompt})
+        # Window 0 (0-135s): exact match (Team A +2, Team B +4)
+        if label.startswith("scout:0-"):
+            return OpponentWatcherWindowOutput(
+                team_a_observed_color="Blue",
+                team_b_observed_color="White",
+                scoreboard_visible=True,
+                scoreboard_start_team_a=0,
+                scoreboard_end_team_a=2,
+                scoreboard_start_team_b=0,
+                scoreboard_end_team_b=4,
+                events=[
+                    OpponentScoutEvent(timestamp="00:30", team="team_a", event_type="two_pt_make", player_jersey="10"),
+                    OpponentScoutEvent(timestamp="00:50", team="team_b", event_type="two_pt_make", player_jersey="2"),
+                    OpponentScoutEvent(timestamp="01:20", team="team_b", event_type="two_pt_make", player_jersey="2"),
+                ],
+            )
+        # Window 1 Pass 1 (127-240s): misses White's 3-pointer! Scoreboard says White 4 -> 9 (+5), Pass 1 only logs +2 (missing 3)
+        if label.startswith("scout:127-"):
+            return OpponentWatcherWindowOutput(
+                team_a_observed_color="Blue",
+                team_b_observed_color="White",
+                scoreboard_visible=True,
+                scoreboard_start_team_a=2,
+                scoreboard_end_team_a=5,
+                scoreboard_start_team_b=4,
+                scoreboard_end_team_b=9,
+                events=[
+                    OpponentScoutEvent(timestamp="00:25", team="team_a", event_type="three_pt_make", player_jersey="14"),
+                    OpponentScoutEvent(timestamp="00:45", team="team_b", event_type="two_pt_make", player_jersey="2"),
+                ],
+            )
+        # Stage 1.5 Re-Watch of Window 1: finds the missing White 3-pointer!
+        assert label.startswith("scout-audit:127-")
+        assert "MISSING +3 pts" in prompt
+        return OpponentWatcherWindowOutput(
+            team_a_observed_color="Blue",
+            team_b_observed_color="White",
+            scoreboard_visible=True,
+            scoreboard_start_team_a=2,
+            scoreboard_end_team_a=5,
+            scoreboard_start_team_b=4,
+            scoreboard_end_team_b=9,
+            events=[
+                OpponentScoutEvent(timestamp="00:25", team="team_a", event_type="three_pt_make", player_jersey="14"),
+                OpponentScoutEvent(timestamp="00:45", team="team_b", event_type="two_pt_make", player_jersey="2"),
+                OpponentScoutEvent(timestamp="01:15", team="team_b", event_type="three_pt_make", player_jersey="23"),
+            ],
+        )
+
+    async def _fake_structured(**kwargs):
+        return OpponentScoutingBriefOutput(executive_summary="Scoreboard verified 5-9.")
+
+    fake_gemini.analyze_remote_video = _fake_remote
+    fake_gemini.generate_structured = _fake_structured
+
+    with patch("app.services.gcs_storage.get_gcs_blob_size", return_value=25 * 1024 * 1024):
+        pipeline = OpponentScoutPipeline(gemini=fake_gemini)
+        res = await pipeline.run(
+            title="Scoreboard Audit Test",
+            team_a_name="Blue",
+            team_b_name="White",
+            gcs_uri="gs://test-bucket/courtiq/sessions/s1/game.mp4",
+            video_duration_sec=240.0,
+            work_dir=tmp_path / "work",
+            deferred_retry_cooldown_sec=0.0,
+        )
+
+    assert len(calls) == 3  # 2 Pass-1 windows + 1 targeted Stage 1.5 re-watch
+    assert res.report.team_a.points == 5
+    assert res.report.team_b.points == 9
+    sb = res.report.scoreboard_verification
+    assert sb is not None
+    assert sb.status == "verified"
+    assert sb.windows_rewatched == 1
+    assert sb.delta_team_a == 0
+    assert sb.delta_team_b == 0
+    assert sb.unresolved_windows == []
+
+
+def test_official_score_override_and_event_edit_live_verification_e2e(monkeypatch: pytest.MonkeyPatch):
+    """Coach can set official score and edit Play-by-Play to bring verification from mismatch -> verified live."""
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "use_vertex_ai", False)
+
+    with TestClient(app) as client:
+        create_res = client.post(
+            "/api/opponent-scouts",
+            json={
+                "title": "SMW Verification Test",
+                "game_date": "2026-12-03",
+                "team_a_name": "Blue",
+                "team_b_name": "Shawnee Mission West",
+            },
+        )
+        assert create_res.status_code == 201
+        scout_id = create_res.json()["id"]
+
+        client.post(f"/api/opponent-scouts/{scout_id}/run")
+        detail = None
+        for _ in range(30):
+            detail = client.get(f"/api/opponent-scouts/{scout_id}").json()
+            if detail["status"] == "ready":
+                break
+            time.sleep(0.05)
+
+        assert detail is not None and detail["status"] == "ready"
+        ta_pts = detail["report_json"]["team_a"]["points"]
+        tb_pts = detail["report_json"]["team_b"]["points"]
+        assert detail["report_json"]["team_a"]["ft_made"] == 3
+        assert detail["report_json"]["team_b"]["ft_made"] == 3
+        assert detail["report_json"]["scoreboard_verification"]["status"] == "verified"
+
+        # Set official final score 2 pts higher for Team B -> immediately flags close (-2 pts)
+        patch_res = client.patch(
+            f"/api/opponent-scouts/{scout_id}/official-score",
+            json={"official_score_team_a": ta_pts, "official_score_team_b": tb_pts + 2},
+        )
+        assert patch_res.status_code == 200
+        sb1 = patch_res.json()["report_json"]["scoreboard_verification"]
+        assert sb1["source"] == "coach_override"
+        assert sb1["status"] == "close"
+        assert sb1["delta_team_b"] == -2
+
+        # Coach adds the missing 2PT make in Play-by-Play -> verification flips back to verified!
+        updated_events = list(detail["events_json"])
+        updated_events.append(
+            {
+                "timestamp": "23:10",
+                "timestamp_sec": 1390.0,
+                "team": "team_b",
+                "event_type": "two_pt_make",
+                "player_jersey": "21",
+                "jersey_color_seen": "White",
+                "confidence": "high",
+                "description": "Added missing late layup",
+            }
+        )
+        edit_res = client.put(f"/api/opponent-scouts/{scout_id}/events", json={"events": updated_events})
+        assert edit_res.status_code == 200
+        sb2 = edit_res.json()["report_json"]["scoreboard_verification"]
+        assert sb2["status"] == "verified"
+        assert sb2["delta_team_b"] == 0
+
+        # CSV includes PTS, FT%, and Scoreboard Verification
+        csv_res = client.get(f"/api/opponent-scouts/{scout_id}/export-csv")
+        assert csv_res.status_code == 200
+        assert "PTS" in csv_res.text
+        assert "FT%" in csv_res.text
+        assert "Scoreboard Verification" in csv_res.text
+
+        assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
+

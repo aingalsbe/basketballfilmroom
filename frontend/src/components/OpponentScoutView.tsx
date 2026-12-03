@@ -31,6 +31,8 @@ import type {
   OpponentScoutDetail,
   OpponentScoutEvent,
   OpponentScoutListItem,
+  ScoreboardVerification,
+  ScoreboardWindowAudit,
   ScoutEventType,
   ScoutFocusTemplate,
   TeamBoxStats,
@@ -47,8 +49,10 @@ const RUNNING_STATUSES = ['queued', 'fetching_stream', 'watching', 'aggregating'
 const CORE_3_FOCUSES = ['three_pt_shooters', 'top_scorers', 'defenses_run'];
 
 const ALWAYS_ON_STATS = [
+  'Points (PTS)',
   '2PT %',
   '3PT %',
+  'FT %',
   'Total Rebounds',
   'Offensive Rebounds',
   'Defensive Rebounds',
@@ -739,6 +743,223 @@ function FocusPicker({
 }
 
 // ---------------------------------------------------------------------------
+// Scoreboard Verification & Discrepancy Drill-Down Banner
+// ---------------------------------------------------------------------------
+
+function ScoreboardVerificationBanner({
+  verification,
+  teamAName,
+  teamBName,
+  officialA,
+  officialB,
+  onSaveOfficialScore,
+  onInspectWindow,
+}: {
+  verification: ScoreboardVerification;
+  teamAName: string;
+  teamBName: string;
+  officialA: number | null | undefined;
+  officialB: number | null | undefined;
+  onSaveOfficialScore: (a: number | null, b: number | null) => Promise<void>;
+  onInspectWindow: (win: ScoreboardWindowAudit) => void;
+}) {
+  const [editingScore, setEditingScore] = useState(false);
+  const [scoreAInput, setScoreAInput] = useState('');
+  const [scoreBInput, setScoreBInput] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  function openEditor() {
+    setScoreAInput(
+      officialA !== null && officialA !== undefined
+        ? String(officialA)
+        : verification.scoreboard_team_a !== null
+          ? String(verification.scoreboard_team_a)
+          : '',
+    );
+    setScoreBInput(
+      officialB !== null && officialB !== undefined
+        ? String(officialB)
+        : verification.scoreboard_team_b !== null
+          ? String(verification.scoreboard_team_b)
+          : '',
+    );
+    setEditingScore(true);
+  }
+
+  async function handleSave() {
+    const aTrim = scoreAInput.trim();
+    const bTrim = scoreBInput.trim();
+    const parsedA = aTrim === '' ? null : Number.parseInt(aTrim, 10);
+    const parsedB = bTrim === '' ? null : Number.parseInt(bTrim, 10);
+    if ((parsedA !== null && Number.isNaN(parsedA)) || (parsedB !== null && Number.isNaN(parsedB))) {
+      return;
+    }
+    setSaving(true);
+    try {
+      await onSaveOfficialScore(parsedA, parsedB);
+      setEditingScore(false);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleClearOverride() {
+    setSaving(true);
+    try {
+      await onSaveOfficialScore(null, null);
+      setEditingScore(false);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const isVerified = verification.status === 'verified';
+  const isWarning = verification.status === 'close' || verification.status === 'mismatch';
+  const calloutClass = isVerified ? 'callout callout-success' : 'callout';
+  const warningStyle = isWarning
+    ? { borderColor: 'var(--accent)', background: 'rgba(217, 119, 6, 0.08)' }
+    : undefined;
+
+  const badgeTitle = isVerified
+    ? verification.source === 'coach_override'
+      ? 'Official Score Verified'
+      : 'Scoreboard Verified'
+    : verification.status === 'close'
+      ? 'Scoreboard Check: Minor Variance'
+      : verification.status === 'mismatch'
+        ? 'Scoreboard Discrepancy Detected'
+        : 'Scoreboard Check';
+
+  return (
+    <div className={calloutClass} style={{ marginBottom: 18, alignItems: 'flex-start', ...warningStyle }}>
+      {isVerified ? (
+        <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+      ) : (
+        <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2, color: isWarning ? 'var(--accent)' : undefined }} />
+      )}
+      <div style={{ flex: 1 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <strong>{badgeTitle}</strong>
+            {verification.scoreboard_team_a !== null && verification.scoreboard_team_b !== null && (
+              <span className="tag mono" style={{ fontWeight: 700 }}>
+                {verification.source === 'coach_override' ? 'Official' : 'Scoreboard'}: {verification.scoreboard_team_a}–
+                {verification.scoreboard_team_b}
+              </span>
+            )}
+            <span className="tag mono">
+              Charted: {verification.charted_team_a}–{verification.charted_team_b}
+            </span>
+            {verification.windows_rewatched > 0 && (
+              <span className="tag">
+                {verification.windows_rewatched} window{verification.windows_rewatched === 1 ? '' : 's'} auto-reconciled
+              </span>
+            )}
+            {verification.gaps_backfilled > 0 && (
+              <span className="tag">
+                {verification.gaps_backfilled} skipped gap{verification.gaps_backfilled === 1 ? '' : 's'} backfilled
+              </span>
+            )}
+            {verification.failed_windows > 0 && (
+              <span className="tag" style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}>
+                {verification.failed_windows} failed window{verification.failed_windows === 1 ? '' : 's'}
+              </span>
+            )}
+          </div>
+
+          {!editingScore && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={openEditor}>
+              <Edit3 size={13} /> {verification.source === 'coach_override' ? 'Edit Official Score' : 'Set Official Score'}
+            </button>
+          )}
+        </div>
+
+        <div style={{ fontSize: 13, marginTop: 4 }}>{verification.summary}</div>
+
+        {editingScore && (
+          <div
+            style={{
+              display: 'flex',
+              gap: 8,
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              marginTop: 10,
+              paddingTop: 10,
+              borderTop: '1px solid var(--border-subtle)',
+            }}
+          >
+            <label style={{ fontSize: 12.5, fontWeight: 600 }}>{teamAName}:</label>
+            <input
+              type="number"
+              min={0}
+              max={250}
+              className="input mono"
+              style={{ width: 78, padding: '5px 8px' }}
+              value={scoreAInput}
+              onChange={(e) => setScoreAInput(e.target.value)}
+              placeholder="PTS"
+            />
+            <label style={{ fontSize: 12.5, fontWeight: 600 }}>{teamBName}:</label>
+            <input
+              type="number"
+              min={0}
+              max={250}
+              className="input mono"
+              style={{ width: 78, padding: '5px 8px' }}
+              value={scoreBInput}
+              onChange={(e) => setScoreBInput(e.target.value)}
+              placeholder="PTS"
+            />
+            <button type="button" className="btn btn-primary btn-sm" onClick={handleSave} disabled={saving}>
+              {saving ? 'Saving…' : 'Verify Score'}
+            </button>
+            {verification.source === 'coach_override' && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={handleClearOverride} disabled={saving}>
+                Use Auto Scoreboard
+              </button>
+            )}
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingScore(false)}>
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {verification.unresolved_windows.length > 0 && (
+          <div style={{ marginTop: 10 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 6 }}>
+              Windows with remaining score variance (click to inspect in Play-by-Play):
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {verification.unresolved_windows.map((win) => {
+                const bits: string[] = [];
+                if (win.diff_a !== 0) {
+                  bits.push(`${teamAName} ${win.diff_a > 0 ? `+${win.diff_a}` : win.diff_a}`);
+                }
+                if (win.diff_b !== 0) {
+                  bits.push(`${teamBName} ${win.diff_b > 0 ? `+${win.diff_b}` : win.diff_b}`);
+                }
+                return (
+                  <button
+                    key={`${win.window_index}-${win.start_ts}`}
+                    type="button"
+                    className="ts-chip"
+                    style={{ cursor: 'pointer', border: '1px solid var(--border-strong)' }}
+                    onClick={() => onInspectWindow(win)}
+                    title={win.note || 'Filter Play-by-Play to this time window'}
+                  >
+                    {win.start_ts}–{win.end_ts} • {bits.join(', ')}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Main OpponentScoutView Component
 // ---------------------------------------------------------------------------
 
@@ -774,6 +995,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
   const [publishMsg, setPublishMsg] = useState<{ text: string; url?: string } | null>(null);
   const [eventTeamFilter, setEventTeamFilter] = useState<'all' | TeamSide>('all');
   const [eventCatFilter, setEventCatFilter] = useState<'all' | '3pt' | '2pt' | 'ft' | 'reb' | 'tov_stl' | 'ast'>('all');
+  const [timeWindowFilter, setTimeWindowFilter] = useState<{ startSec: number; endSec: number; label: string } | null>(null);
   const [editMode, setEditMode] = useState(false);
   const [draftEvents, setDraftEvents] = useState<OpponentScoutEvent[]>([]);
   const [savingEvents, setSavingEvents] = useState(false);
@@ -823,6 +1045,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     setPublishMsg(null);
     setEditMode(false);
     setEditingFocuses(false);
+    setTimeWindowFilter(null);
     setDetail(null);
     setActiveScoutId(id);
   }
@@ -834,6 +1057,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     setPublishMsg(null);
     setEditMode(false);
     setEditingFocuses(false);
+    setTimeWindowFilter(null);
   }
 
   useEffect(() => {
@@ -1043,14 +1267,42 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     }
   }
 
+  async function handleSaveOfficialScore(a: number | null, b: number | null) {
+    if (!detail) return;
+    setDetailError('');
+    try {
+      const updated = await api.updateOpponentScoutOfficialScore(detail.id, {
+        official_score_team_a: a,
+        official_score_team_b: b,
+      });
+      setDetail(updated);
+    } catch (e) {
+      setDetailError(e instanceof Error ? e.message : 'Failed to save official score');
+    }
+  }
+
+  function handleInspectWindow(win: ScoreboardWindowAudit) {
+    setEventTeamFilter('all');
+    setEventCatFilter('all');
+    setTimeWindowFilter({
+      startSec: Math.max(0, win.start_sec - 4),
+      endSec: win.end_sec + 4,
+      label: `${win.start_ts}–${win.end_ts}`,
+    });
+    const el = document.getElementById('scout-play-by-play');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
   function addManualEvent() {
     setDraftEvents((prev) => [
       ...prev,
       {
-        timestamp: '00:00',
-        timestamp_sec: 0,
+        timestamp: timeWindowFilter ? timeWindowFilter.label.split('–')[0] || '00:00' : '00:00',
+        timestamp_sec: timeWindowFilter ? timeWindowFilter.startSec : 0,
         team: 'team_a',
-        event_type: 'three_pt_make',
+        event_type: 'two_pt_make',
         player_jersey: '',
         jersey_color_seen: '',
         confidence: 'high',
@@ -1064,6 +1316,9 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     return src
       .map((ev, origIdx) => ({ ev, origIdx }))
       .filter(({ ev }) => {
+        if (timeWindowFilter && (ev.timestamp_sec < timeWindowFilter.startSec || ev.timestamp_sec > timeWindowFilter.endSec)) {
+          return false;
+        }
         if (eventTeamFilter !== 'all' && ev.team !== eventTeamFilter) return false;
         if (eventCatFilter === '3pt') return ev.event_type === 'three_pt_make' || ev.event_type === 'three_pt_miss';
         if (eventCatFilter === '2pt') return ev.event_type === 'two_pt_make' || ev.event_type === 'two_pt_miss';
@@ -1073,7 +1328,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
         if (eventCatFilter === 'ast') return ev.event_type === 'assist';
         return true;
       });
-  }, [editMode, draftEvents, detail?.events_json, eventTeamFilter, eventCatFilter]);
+  }, [editMode, draftEvents, detail?.events_json, eventTeamFilter, eventCatFilter, timeWindowFilter]);
 
   const templateNameBySlug = useMemo(() => {
     const map: Record<string, string> = {};
@@ -1103,6 +1358,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     const teamA = report?.team_a;
     const teamB = report?.team_b;
     const brief = report?.scouting_brief;
+    const sbVerification = report?.scoreboard_verification;
     const activeKeys = new Set(
       report?.selected_focus_keys ?? detail.selected_focuses_json ?? ['three_pt_shooters'],
     );
@@ -1111,9 +1367,24 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
       report?.selected_focus_labels ||
       (detail.selected_focuses_json || []).map((slug) => templateNameBySlug[slug] || slug);
 
+    const ptsA = teamA ? (teamA.points ?? teamA.two_pt_made * 2 + teamA.three_pt_made * 3 + (teamA.ft_made ?? 0)) : 0;
+    const ptsB = teamB ? (teamB.points ?? teamB.two_pt_made * 2 + teamB.three_pt_made * 3 + (teamB.ft_made ?? 0)) : 0;
+    const ftMadeA = teamA?.ft_made ?? 0;
+    const ftAttA = teamA?.ft_attempted ?? 0;
+    const ftPctA = teamA?.ft_pct !== undefined ? teamA.ft_pct : ftAttA > 0 ? Math.round((ftMadeA / ftAttA) * 1000) / 10 : null;
+    const ftMadeB = teamB?.ft_made ?? 0;
+    const ftAttB = teamB?.ft_attempted ?? 0;
+    const ftPctB = teamB?.ft_pct !== undefined ? teamB.ft_pct : ftAttB > 0 ? Math.round((ftMadeB / ftAttB) * 1000) / 10 : null;
+
     const statRows =
       teamA && teamB
         ? [
+            {
+              label: 'Total Points (PTS)',
+              a: `${ptsA} PTS`,
+              b: `${ptsB} PTS`,
+              highlight: true,
+            },
             {
               label: '2PT %',
               a: `${teamA.two_pt_made}/${teamA.two_pt_attempted} (${fmtPct(teamA.two_pt_pct)})`,
@@ -1124,6 +1395,12 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
               label: '3PT %',
               a: `${teamA.three_pt_made}/${teamA.three_pt_attempted} (${fmtPct(teamA.three_pt_pct)})`,
               b: `${teamB.three_pt_made}/${teamB.three_pt_attempted} (${fmtPct(teamB.three_pt_pct)})`,
+              highlight: true,
+            },
+            {
+              label: 'Free Throws (FT %)',
+              a: `${ftMadeA}/${ftAttA} (${fmtPct(ftPctA)})`,
+              b: `${ftMadeB}/${ftAttB} (${fmtPct(ftPctB)})`,
               highlight: true,
             },
             {
@@ -1344,6 +1621,36 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
 
         {report && teamA && teamB && (
           <>
+            {/* Scoreboard Verification & Discrepancy Drill-Down */}
+            <ScoreboardVerificationBanner
+              verification={
+                sbVerification || {
+                  status: 'no_scoreboard',
+                  source: 'none',
+                  scoreboard_team_a: null,
+                  scoreboard_team_b: null,
+                  scoreboard_start_team_a: null,
+                  scoreboard_start_team_b: null,
+                  charted_team_a: ptsA,
+                  charted_team_b: ptsB,
+                  delta_team_a: 0,
+                  delta_team_b: 0,
+                  windows_checked: 0,
+                  windows_rewatched: 0,
+                  gaps_backfilled: 0,
+                  failed_windows: 0,
+                  summary: 'Enter an official final score to check it against the charted box score.',
+                  unresolved_windows: [],
+                }
+              }
+              teamAName={teamA.team_name}
+              teamBName={teamB.team_name}
+              officialA={detail.official_score_team_a}
+              officialB={detail.official_score_team_b}
+              onSaveOfficialScore={handleSaveOfficialScore}
+              onInspectWindow={handleInspectWindow}
+            />
+
             {/* Always-On General Team Stats Comparison */}
             <section className="panel">
               <div className="panel-header">
@@ -1539,12 +1846,12 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
             )}
 
             {/* Charted Play-by-Play Verification & Coach Correction Table */}
-            <section className="panel" style={{ marginTop: 18 }}>
+            <section id="scout-play-by-play" className="panel" style={{ marginTop: 18 }}>
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">Charted Play-by-Play Log ({filteredEvents.length})</h2>
                   <p className="panel-subtitle">
-                    Verify any shot, jersey #, or stat — edits immediately recalculate General Stats, 3PT Shooters, Top 2 Scorers, and Top Rebounders.
+                    Verify any shot, jersey #, or stat — edits immediately recalculate General Stats, Points, Scoreboard Verification, 3PT Shooters, Top 2 Scorers, and Top Rebounders.
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -1587,7 +1894,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                 </div>
               </div>
 
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 14 }}>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 14 }}>
                 <div className="segmented">
                   <button type="button" className={eventTeamFilter === 'all' ? 'active' : ''} onClick={() => setEventTeamFilter('all')}>
                     Both Teams
@@ -1614,6 +1921,18 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                   <option value="tov_stl">Turnovers &amp; Steals</option>
                   <option value="ast">Assists Only</option>
                 </select>
+
+                {timeWindowFilter && (
+                  <button
+                    type="button"
+                    className="tag tag-accent mono"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => setTimeWindowFilter(null)}
+                    title="Clear time window filter"
+                  >
+                    Window: {timeWindowFilter.label} ×
+                  </button>
+                )}
               </div>
 
               <div className="table-wrap">

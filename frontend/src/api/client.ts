@@ -471,9 +471,23 @@ export const api = {
     focus_target_team: FocusTargetTeam;
     selected_focuses: string[];
     custom_focus_notes: string;
+    official_score_team_a?: number | null;
+    official_score_team_b?: number | null;
   }) =>
     request<OpponentScoutDetail>('/api/opponent-scouts', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  updateOpponentScoutOfficialScore: (
+    scoutId: string,
+    body: {
+      official_score_team_a: number | null;
+      official_score_team_b: number | null;
+    },
+  ) =>
+    request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/official-score`, {
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),

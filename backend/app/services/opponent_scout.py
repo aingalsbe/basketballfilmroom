@@ -24,6 +24,8 @@ from app.schemas import (
     OpponentScoutReportOutput,
     OpponentScoutingBriefOutput,
     OpponentWatcherWindowOutput,
+    ScoreboardVerification,
+    ScoreboardWindowAudit,
     TeamBoxStats,
     TeamSide,
     ThreePointShooterStat,
@@ -257,6 +259,381 @@ def deduplicate_focus_observations(raw_observations: list[FocusObservation]) -> 
     return deduped
 
 
+def _event_points(event_type: str) -> int:
+    if event_type == "two_pt_make":
+        return 2
+    if event_type == "three_pt_make":
+        return 3
+    if event_type == "ft_make":
+        return 1
+    return 0
+
+
+@dataclass
+class WindowChartRecord:
+    """Holds one Stage 1 (or Stage 1.5 re-watched) window's charted outputs and scoreboard readings."""
+
+    window: VideoWindow
+    events: list[OpponentScoutEvent]
+    defense_observations: list[DefenseSchemeObservation]
+    focus_observations: list[FocusObservation]
+    scoreboard_visible: bool = False
+    scoreboard_start_a: int | None = None
+    scoreboard_start_b: int | None = None
+    scoreboard_end_a: int | None = None
+    scoreboard_end_b: int | None = None
+    scoreboard_period_end: str = ""
+    rewatched: bool = False
+
+
+def _sanitize_score_val(val: int | None) -> int | None:
+    if val is None:
+        return None
+    if val < 0 or val > 220:
+        return None
+    return int(val)
+
+
+def _clean_single_team_scores(pairs: list[tuple[int | None, int | None]]) -> list[tuple[int | None, int | None]]:
+    """Filter single-frame OCR spikes while preserving true monotonic basketball score progressions."""
+    flat: list[int | None] = []
+    for s, e in pairs:
+        flat.append(_sanitize_score_val(s))
+        flat.append(_sanitize_score_val(e))
+
+    # Pass 1: Reject isolated readings that contradict BOTH nearest valid neighbors (e.g. 14 -> 44 -> 18)
+    n = len(flat)
+    cleaned = list(flat)
+    for i in range(n):
+        val = cleaned[i]
+        if val is None:
+            continue
+        prev_v = next((cleaned[j] for j in range(i - 1, -1, -1) if cleaned[j] is not None), None)
+        next_v = next((cleaned[j] for j in range(i + 1, n) if cleaned[j] is not None), None)
+        if prev_v is not None and next_v is not None and prev_v <= next_v + 3:
+            if val > next_v + 3 or val < prev_v - 3:
+                cleaned[i] = None
+                continue
+        if prev_v is None and next_v is not None and val > next_v + 25:
+            cleaned[i] = None
+        elif next_v is None and prev_v is not None and (val < prev_v - 3 or val > prev_v + 28):
+            cleaned[i] = None
+
+    # Pass 2: Reject impossible single-window deltas (> 28 pts or < -3 pts in ~2.25 min)
+    result: list[tuple[int | None, int | None]] = []
+    for idx in range(0, n, 2):
+        s_val = cleaned[idx]
+        e_val = cleaned[idx + 1]
+        if s_val is not None and e_val is not None:
+            delta = e_val - s_val
+            if delta > 28 or delta < -3:
+                prev_v = next((cleaned[j] for j in range(idx - 1, -1, -1) if cleaned[j] is not None), None)
+                next_v = next((cleaned[j] for j in range(idx + 2, n) if cleaned[j] is not None), None)
+                s_ok = (prev_v is None or (prev_v - 3 <= s_val <= prev_v + 20))
+                e_ok = (next_v is None or (next_v - 20 <= e_val <= next_v + 3))
+                if s_ok and not e_ok:
+                    e_val = None
+                elif e_ok and not s_ok:
+                    s_val = None
+                else:
+                    s_val, e_val = None, None
+        result.append((s_val, e_val))
+    return result
+
+
+def _clean_scoreboard_sequence(
+    records: list[WindowChartRecord],
+) -> list[tuple[int | None, int | None, int | None, int | None]]:
+    """Return OCR-filtered (start_a, end_a, start_b, end_b) tuples aligned with chronological records."""
+    pairs_a = [(r.scoreboard_start_a, r.scoreboard_end_a) if r.scoreboard_visible else (None, None) for r in records]
+    pairs_b = [(r.scoreboard_start_b, r.scoreboard_end_b) if r.scoreboard_visible else (None, None) for r in records]
+    clean_a = _clean_single_team_scores(pairs_a)
+    clean_b = _clean_single_team_scores(pairs_b)
+    return [(sa, ea, sb, eb) for (sa, ea), (sb, eb) in zip(clean_a, clean_b)]
+
+
+def detect_scoreboard_gaps(
+    records: list[WindowChartRecord],
+    cleaned_scores: list[tuple[int | None, int | None, int | None, int | None]],
+) -> list[tuple[float, float, int, int]]:
+    """Detect Pass 0 skipped intervals where the scoreboard incremented between consecutive watched windows."""
+    gaps: list[tuple[float, float, int, int]] = []
+    for i in range(len(records) - 1):
+        curr_rec = records[i]
+        next_rec = records[i + 1]
+        if next_rec.window.start_sec <= curr_rec.window.end_sec + 5.0:
+            continue
+        _, prev_end_a, _, prev_end_b = cleaned_scores[i]
+        next_start_a, _, next_start_b, _ = cleaned_scores[i + 1]
+        gap_a = (next_start_a - prev_end_a) if (prev_end_a is not None and next_start_a is not None) else 0
+        gap_b = (next_start_b - prev_end_b) if (prev_end_b is not None and next_start_b is not None) else 0
+        if gap_a > 0 or gap_b > 0:
+            gap_start = max(0.0, curr_rec.window.end_sec - 4.0)
+            gap_end = next_rec.window.start_sec + 4.0
+            gaps.append((gap_start, gap_end, max(0, gap_a), max(0, gap_b)))
+    return gaps
+
+
+def _window_charted_points(
+    events: list[OpponentScoutEvent],
+    team_a_color: str = "",
+    team_b_color: str = "",
+) -> tuple[int, int]:
+    pts_a = 0
+    pts_b = 0
+    for ev in events:
+        pts = _event_points(ev.event_type)
+        if pts <= 0:
+            continue
+        side = _reconcile_team_by_color(ev.team, ev.jersey_color_seen, team_a_color, team_b_color)
+        if side == "team_a":
+            pts_a += pts
+        else:
+            pts_b += pts
+    return pts_a, pts_b
+
+
+def audit_scoreboard_windows(
+    records: list[WindowChartRecord],
+    team_a_color: str = "",
+    team_b_color: str = "",
+) -> tuple[list[ScoreboardWindowAudit], list[int], dict]:
+    """Deterministically compare each window's charted points against its cleaned on-screen scoreboard delta.
+
+    Returns (all_audits, mismatched_record_indices_sorted_by_severity, summary_meta).
+    """
+    if not records:
+        return [], [], {"visible": False, "start_a": None, "start_b": None, "end_a": None, "end_b": None, "windows_checked": 0}
+
+    cleaned = _clean_scoreboard_sequence(records)
+    any_valid = any(any(v is not None for v in quad) for quad in cleaned)
+    if not any_valid:
+        return [], [], {"visible": False, "start_a": None, "start_b": None, "end_a": None, "end_b": None, "windows_checked": 0}
+
+    raw_audits: list[ScoreboardWindowAudit | None] = []
+    eff_diff_a: list[int] = [0] * len(records)
+    eff_diff_b: list[int] = [0] * len(records)
+    checked_flags: list[bool] = [False] * len(records)
+
+    first_a: int | None = None
+    first_b: int | None = None
+    last_a: int | None = None
+    last_b: int | None = None
+
+    for idx, (rec, (sa, ea, sb, eb)) in enumerate(zip(records, cleaned)):
+        for val in (sa, ea):
+            if val is not None:
+                if first_a is None:
+                    first_a = val
+                last_a = val
+        for val in (sb, eb):
+            if val is not None:
+                if first_b is None:
+                    first_b = val
+                last_b = val
+
+        charted_a, charted_b = _window_charted_points(rec.events, team_a_color, team_b_color)
+        has_a = sa is not None and ea is not None
+        has_b = sb is not None and eb is not None
+        if not has_a and not has_b:
+            raw_audits.append(None)
+            continue
+
+        checked_flags[idx] = True
+        exp_a = max(0, (ea - sa)) if has_a else 0  # type: ignore[operator]
+        exp_b = max(0, (eb - sb)) if has_b else 0  # type: ignore[operator]
+        da = (charted_a - exp_a) if has_a else 0
+        db_val = (charted_b - exp_b) if has_b else 0
+        eff_diff_a[idx] = da
+        eff_diff_b[idx] = db_val
+        raw_audits.append(
+            ScoreboardWindowAudit(
+                window_index=rec.window.window_index,
+                start_ts=format_seconds_to_ts(rec.window.start_sec),
+                end_ts=format_seconds_to_ts(rec.window.end_sec),
+                start_sec=rec.window.start_sec,
+                end_sec=rec.window.end_sec,
+                scoreboard_start_a=sa,
+                scoreboard_end_a=ea,
+                scoreboard_start_b=sb,
+                scoreboard_end_b=eb,
+                expected_delta_a=exp_a,
+                expected_delta_b=exp_b,
+                charted_delta_a=charted_a,
+                charted_delta_b=charted_b,
+                diff_a=da,
+                diff_b=db_val,
+                rewatched=rec.rewatched,
+            )
+        )
+
+    # Cancel adjacent-window scoreboard-operator lag (e.g., basket scored 2s before window cut, score bug clicks +3 in next window)
+    for i in range(len(records) - 1):
+        if not (checked_flags[i] and checked_flags[i + 1]):
+            continue
+        if records[i + 1].window.start_sec > records[i].window.end_sec + 5.0:
+            continue
+        if eff_diff_a[i] != 0 and eff_diff_a[i + 1] != 0 and (eff_diff_a[i] + eff_diff_a[i + 1]) == 0 and abs(eff_diff_a[i]) <= 6:
+            eff_diff_a[i] = 0
+            eff_diff_a[i + 1] = 0
+        if eff_diff_b[i] != 0 and eff_diff_b[i + 1] != 0 and (eff_diff_b[i] + eff_diff_b[i + 1]) == 0 and abs(eff_diff_b[i]) <= 6:
+            eff_diff_b[i] = 0
+            eff_diff_b[i + 1] = 0
+
+    all_audits: list[ScoreboardWindowAudit] = []
+    mismatched: list[tuple[int, int]] = []
+    for idx, aud in enumerate(raw_audits):
+        if aud is None:
+            continue
+        updated = aud.model_copy(update={"diff_a": eff_diff_a[idx], "diff_b": eff_diff_b[idx]})
+        err = abs(updated.diff_a) + abs(updated.diff_b)
+        if err > 0:
+            notes: list[str] = []
+            if updated.diff_a != 0:
+                notes.append(f"Team A scoreboard +{updated.expected_delta_a} vs charted +{updated.charted_delta_a}")
+            if updated.diff_b != 0:
+                notes.append(f"Team B scoreboard +{updated.expected_delta_b} vs charted +{updated.charted_delta_b}")
+            updated = updated.model_copy(update={"note": "; ".join(notes)})
+            mismatched.append((err, idx))
+        all_audits.append(updated)
+
+    mismatched.sort(key=lambda pair: (-pair[0], pair[1]))
+    mismatched_indices = [idx for _, idx in mismatched]
+
+    meta = {
+        "visible": True,
+        "start_a": first_a,
+        "start_b": first_b,
+        "end_a": last_a,
+        "end_b": last_b,
+        "windows_checked": sum(1 for f in checked_flags if f),
+        "cleaned_scores": cleaned,
+    }
+    return all_audits, mismatched_indices, meta
+
+
+def build_scoreboard_verification(
+    *,
+    team_a_name: str,
+    team_b_name: str,
+    charted_team_a: int,
+    charted_team_b: int,
+    scoreboard_team_a: int | None = None,
+    scoreboard_team_b: int | None = None,
+    scoreboard_start_team_a: int | None = None,
+    scoreboard_start_team_b: int | None = None,
+    official_score_team_a: int | None = None,
+    official_score_team_b: int | None = None,
+    clip_started_midgame: bool = False,
+    windows_checked: int = 0,
+    windows_rewatched: int = 0,
+    gaps_backfilled: int = 0,
+    failed_windows: int = 0,
+    unresolved_windows: list[ScoreboardWindowAudit] | None = None,
+) -> ScoreboardVerification:
+    """Build a crisp ScoreboardVerification summary from video scoreboard readings or coach final-score override."""
+    unresolved = [w for w in (unresolved_windows or []) if (abs(w.diff_a) + abs(w.diff_b)) > 0]
+
+    if official_score_team_a is not None and official_score_team_b is not None:
+        target_a = int(official_score_team_a)
+        target_b = int(official_score_team_b)
+        delta_a = charted_team_a - target_a
+        delta_b = charted_team_b - target_b
+        max_err = max(abs(delta_a), abs(delta_b))
+        status = "verified" if max_err == 0 else ("close" if max_err <= 3 else "mismatch")
+        if status == "verified":
+            summary = f"Charted box score matches official final score ({target_a}–{target_b})."
+        else:
+            parts = []
+            if delta_a != 0:
+                parts.append(f"{team_a_name} {delta_a:+d} pts")
+            if delta_b != 0:
+                parts.append(f"{team_b_name} {delta_b:+d} pts")
+            summary = f"Official score {target_a}–{target_b} vs. charted {charted_team_a}–{charted_team_b} ({', '.join(parts)})."
+        return ScoreboardVerification(
+            status=status,
+            source="coach_override",
+            scoreboard_team_a=target_a,
+            scoreboard_team_b=target_b,
+            scoreboard_start_team_a=scoreboard_start_team_a,
+            scoreboard_start_team_b=scoreboard_start_team_b,
+            charted_team_a=charted_team_a,
+            charted_team_b=charted_team_b,
+            delta_team_a=delta_a,
+            delta_team_b=delta_b,
+            windows_checked=windows_checked,
+            windows_rewatched=windows_rewatched,
+            gaps_backfilled=gaps_backfilled,
+            failed_windows=failed_windows,
+            summary=summary,
+            unresolved_windows=unresolved,
+        )
+
+    if scoreboard_team_a is not None and scoreboard_team_b is not None:
+        base_a = (scoreboard_start_team_a or 0) if clip_started_midgame else 0
+        base_b = (scoreboard_start_team_b or 0) if clip_started_midgame else 0
+        expected_a = max(0, int(scoreboard_team_a) - base_a)
+        expected_b = max(0, int(scoreboard_team_b) - base_b)
+        delta_a = charted_team_a - expected_a
+        delta_b = charted_team_b - expected_b
+        max_err = max(abs(delta_a), abs(delta_b))
+        status = "verified" if max_err == 0 else ("close" if max_err <= 3 else "mismatch")
+
+        audit_bits: list[str] = []
+        if windows_rewatched > 0:
+            audit_bits.append(f"{windows_rewatched} window(s) auto-reconciled")
+        if gaps_backfilled > 0:
+            audit_bits.append(f"{gaps_backfilled} skipped gap(s) backfilled")
+        if failed_windows > 0:
+            audit_bits.append(f"{failed_windows} window(s) failed during analysis")
+        audit_suffix = f" ({', '.join(audit_bits)})" if audit_bits else ""
+
+        if status == "verified":
+            summary = f"Scoreboard Verified: {scoreboard_team_a}–{scoreboard_team_b}{audit_suffix}."
+        else:
+            parts = []
+            if delta_a != 0:
+                parts.append(f"{team_a_name} {delta_a:+d} pts")
+            if delta_b != 0:
+                parts.append(f"{team_b_name} {delta_b:+d} pts")
+            summary = (
+                f"Scoreboard {scoreboard_team_a}–{scoreboard_team_b} vs. charted {charted_team_a}–{charted_team_b} "
+                f"({', '.join(parts)}){audit_suffix}."
+            )
+        return ScoreboardVerification(
+            status=status,
+            source="video_scoreboard",
+            scoreboard_team_a=int(scoreboard_team_a),
+            scoreboard_team_b=int(scoreboard_team_b),
+            scoreboard_start_team_a=scoreboard_start_team_a,
+            scoreboard_start_team_b=scoreboard_start_team_b,
+            charted_team_a=charted_team_a,
+            charted_team_b=charted_team_b,
+            delta_team_a=delta_a,
+            delta_team_b=delta_b,
+            windows_checked=windows_checked,
+            windows_rewatched=windows_rewatched,
+            gaps_backfilled=gaps_backfilled,
+            failed_windows=failed_windows,
+            summary=summary,
+            unresolved_windows=unresolved,
+        )
+
+    fail_note = f" ({failed_windows} window(s) failed during analysis.)" if failed_windows > 0 else ""
+    return ScoreboardVerification(
+        status="no_scoreboard",
+        source="none",
+        charted_team_a=charted_team_a,
+        charted_team_b=charted_team_b,
+        windows_checked=windows_checked,
+        windows_rewatched=windows_rewatched,
+        gaps_backfilled=gaps_backfilled,
+        failed_windows=failed_windows,
+        summary=f"No on-screen scoreboard detected in feed. Enter an official final score below to verify.{fail_note}",
+        unresolved_windows=[],
+    )
+
+
 def coordinate_and_calculate_opponent_stats(
     raw_events: list[OpponentScoutEvent],
     team_a_name: str,
@@ -266,13 +643,15 @@ def coordinate_and_calculate_opponent_stats(
     selected_focus_keys: list[str] | None = None,
     focus_target_team: FocusTargetTeam = "both",
     defense_observations: list[DefenseSchemeObservation] | None = None,
+    event_window_indices: list[int] | None = None,
 ) -> tuple[list[OpponentScoutEvent], TeamBoxStats, TeamBoxStats]:
     """Stage 2 Deterministic Coordinator: deduplicate overlapping windows & compute General Stats + enabled focus stats."""
     active_focuses = set(selected_focus_keys) if selected_focus_keys is not None else {"three_pt_shooters"}
     target_sides = target_sides_for_scope(focus_target_team)
 
-    normalized: list[OpponentScoutEvent] = []
-    for ev in raw_events:
+    has_window_ids = event_window_indices is not None and len(event_window_indices) == len(raw_events)
+    normalized_pairs: list[tuple[OpponentScoutEvent, int | None]] = []
+    for idx_ev, ev in enumerate(raw_events):
         try:
             ts_sec = ev.timestamp_sec if ev.timestamp_sec > 0 else parse_timestamp_to_seconds(ev.timestamp)
         except ValueError:
@@ -280,29 +659,33 @@ def coordinate_and_calculate_opponent_stats(
 
         team = _reconcile_team_by_color(ev.team, ev.jersey_color_seen, team_a_color, team_b_color)
         jersey = normalize_jersey_number(ev.player_jersey)
-        normalized.append(
-            ev.model_copy(
-                update={
-                    "timestamp_sec": ts_sec,
-                    "timestamp": format_seconds_to_ts(ts_sec),
-                    "team": team,
-                    "player_jersey": jersey,
-                }
-            )
+        norm_ev = ev.model_copy(
+            update={
+                "timestamp_sec": ts_sec,
+                "timestamp": format_seconds_to_ts(ts_sec),
+                "team": team,
+                "player_jersey": jersey,
+            }
         )
+        win_id = event_window_indices[idx_ev] if has_window_ids else None
+        normalized_pairs.append((norm_ev, win_id))
 
-    normalized.sort(key=lambda e: (e.timestamp_sec, e.team, e.event_type))
+    normalized_pairs.sort(key=lambda pair: (pair[0].timestamp_sec, pair[0].team, pair[0].event_type))
 
-    # Deduplicate overlapping 8-second window boundary duplicates
-    deduped: list[OpponentScoutEvent] = []
-    for ev in normalized:
+    # Deduplicate ONLY overlapping 8-second window boundary duplicates (never collapse two genuine plays from the same window)
+    deduped_pairs: list[tuple[OpponentScoutEvent, int | None]] = []
+    for ev, curr_win in normalized_pairs:
         merged = False
-        for idx in range(len(deduped) - 1, -1, -1):
-            prev = deduped[idx]
+        for idx in range(len(deduped_pairs) - 1, -1, -1):
+            prev, prev_win = deduped_pairs[idx]
             dt_sec = ev.timestamp_sec - prev.timestamp_sec
             if dt_sec > 6.0:
                 break
             if prev.team != ev.team or prev.event_type != ev.event_type:
+                continue
+
+            # Never merge two distinct plays charted inside the exact same video window
+            if prev_win is not None and curr_win is not None and prev_win == curr_win:
                 continue
 
             # Keep consecutive free throws by the same shooter (e.g. 2-shot foul ~4s apart) distinct if >= 3s apart
@@ -327,19 +710,24 @@ def coordinate_and_calculate_opponent_stats(
             )
             best_conf = ev.confidence if curr_rank > prev_rank else prev.confidence
             best_color = prev.jersey_color_seen or ev.jersey_color_seen
-            deduped[idx] = prev.model_copy(
-                update={
-                    "player_jersey": best_jersey,
-                    "description": best_desc,
-                    "confidence": best_conf,
-                    "jersey_color_seen": best_color,
-                }
+            deduped_pairs[idx] = (
+                prev.model_copy(
+                    update={
+                        "player_jersey": best_jersey,
+                        "description": best_desc,
+                        "confidence": best_conf,
+                        "jersey_color_seen": best_color,
+                    }
+                ),
+                prev_win,
             )
             merged = True
             break
 
         if not merged:
-            deduped.append(ev)
+            deduped_pairs.append((ev, curr_win))
+
+    deduped = [ev for ev, _ in deduped_pairs]
 
     def_a, def_b = aggregate_defense_observations(defense_observations or [])
     def_by_side: dict[TeamSide, list[DefenseSchemeSummary]] = {"team_a": def_a, "team_b": def_b}
@@ -536,6 +924,7 @@ def coordinate_and_calculate_opponent_stats(
             team_key=team_key,
             team_name=team_name,
             jersey_color=jersey_color,
+            points=two_m * 2 + three_m * 3 + ft_m,
             two_pt_made=two_m,
             two_pt_attempted=two_a,
             two_pt_pct=_pct(two_m, two_a),
@@ -544,6 +933,7 @@ def coordinate_and_calculate_opponent_stats(
             three_pt_pct=_pct(three_m, three_a),
             ft_made=ft_m,
             ft_attempted=ft_a,
+            ft_pct=_pct(ft_m, ft_a),
             total_rebounds=oreb + dreb,
             offensive_rebounds=oreb,
             defensive_rebounds=dreb,
@@ -613,7 +1003,7 @@ class OpponentScoutPipeline:
         if "top_scorers" in active_slugs:
             extra_blocks.append(
                 "- [FOCUS: top_scorers] CRITICAL: Read the shooter's jersey number on ALL 2-point shots, 3-point shots, AND Free Throws "
-                "for the target team(s). Log free throws strictly as event_type='ft_make' or 'ft_miss' (NEVER as two_pt_make/miss) so exact total points can be calculated."
+                "for the target team(s) so exact individual point totals can be calculated."
             )
 
         if "top_rebounders" in active_slugs:
@@ -641,12 +1031,6 @@ class OpponentScoutPipeline:
                 f"answering: {custom_focus_notes.strip()}"
             )
 
-        ft_rule = (
-            "Log Free Throws strictly as 'ft_make' or 'ft_miss' (NEVER as two_pt_make/miss)."
-            if "top_scorers" in active_slugs
-            else "DO NOT log free throws as two_pt_make or two_pt_miss (leave free throws out unless Top 2 Scorers is enabled)."
-        )
-
         focus_section = (
             f"\nADDITIONAL SELECTED SCOUTING FOCUSES (Target Scope: {target_desc}):\n" + "\n".join(extra_blocks)
             if extra_blocks
@@ -662,39 +1046,120 @@ TEAMS & UNIFORM GROUNDING (CRITICAL — NEVER SWAP TEAMS):
 - Populate team_a_observed_color and team_b_observed_color with the actual jersey colors you observe on court.
 - For EVERY logged event, fill jersey_color_seen with the visible jersey color of the player involved.
 
+ON-SCREEN SCOREBOARD READING & SELF-CHECK (CRITICAL FOR ACCURACY):
+- Check if an on-screen scoreboard / score bug is visible in the video overlay or gym scoreboard.
+- If readable, set scoreboard_visible=true and record:
+  * scoreboard_start_team_a & scoreboard_start_team_b = scores at the START of this clip (first readable frame).
+  * scoreboard_end_team_a & scoreboard_end_team_b = scores at the END of this clip (last readable frame).
+  * Match each scoreboard slot carefully to team_a ("{team_a_name}", {color_a}) vs team_b ("{team_b_name}", {color_b}) by name/abbreviation/color — NEVER swap them.
+- USE THE SCOREBOARD TO VERIFY EVERY MADE SHOT:
+  * When the scoreboard increments by +1 -> log ft_make; +2 -> log two_pt_make; +3 -> log three_pt_make.
+  * Before returning JSON, verify that your charted made points for each team (2*two_pt_make + 3*three_pt_make + 1*ft_make) match (scoreboard_end - scoreboard_start)!
+- If no scoreboard is visible/readable in this clip, set scoreboard_visible=false and leave scoreboard start/end fields null.
+
 ALWAYS-ON GENERAL STATS CHARTING RULES (BOTH TEAMS — LOG EVERY LIVE PLAY CHRONOLOGICALLY):
 1. two_pt_make / two_pt_miss:
    - Log EVERY field goal attempt taken INSIDE the 3-point arc (layups, dunks, runners, floaters, paint finishes, mid-range jumpers).
-   - {ft_rule}
+   - NEVER log free throws as two_pt_make or two_pt_miss.
 2. three_pt_make / three_pt_miss:
    - Log EVERY field goal attempt taken with BOTH feet behind the 3-point arc.
    - Put digits only in player_jersey (e.g., "14", "0", "00") whenever readable; leave "" only if occluded.
-3. offensive_rebound / defensive_rebound:
-   - After every missed field goal that stays live, log who secures the board:
+3. ft_make / ft_miss (ALWAYS CHART FREE THROWS FOR BOTH TEAMS):
+   - Log EVERY free throw attempt separately as ft_make (1 pt) or ft_miss (0 pts) so total team points reconcile with the scoreboard (free throws stay strictly separate from 2PT% and 3PT%).
+   - On a 2-shot or 3-shot foul trip, log EACH free throw attempt as its own event with its own timestamp.
+4. offensive_rebound / defensive_rebound:
+   - After every missed field goal (or final missed FT) that stays live, log who secures the board:
      * offensive_rebound (same team that missed)
      * defensive_rebound (defending team)
-4. turnover:
+5. turnover:
    - Offensive team loses possession without a shot (bad pass, travel, double dribble, offensive foul, out of bounds, violation, or stripped/picked).
-5. steal:
+6. steal:
    - DEFENSIVE team actively intercepts a pass or strips the ball handler (live-ball steal produces BOTH a 'turnover' for offense AND a 'steal' for defense).
-6. assist:
+7. assist:
    - Scoring team's pass directly leading to a made 2PT or 3PT field goal.
 {focus_section}
 
 TIMESTAMP & OUTPUT RULES:
 - Report event timestamps relative to the start of this video clip (MM:SS) or absolute game time (MM:SS); be consistent and accurate to the second.
-- If this window contains only halftime, timeout, or dead time, return empty lists.
+- If this window contains only halftime, timeout, or dead time, return empty lists (still record scoreboard start/end if visible).
 - Keep team_a_observed_color and team_b_observed_color to 1-2 words (e.g., "White", "Blue"). Keep every description, note, and observation concise (<= 12 words) with zero repeated text.
 
 Return strict JSON matching OpponentWatcherWindowOutput.
 """.strip()
 
+    def _build_reconciliation_prompt(
+        self,
+        window: VideoWindow,
+        team_a_name: str,
+        team_b_name: str,
+        team_a_color: str,
+        team_b_color: str,
+        audit: ScoreboardWindowAudit,
+        prev_events: list[OpponentScoutEvent],
+        focus_specs: list[FocusSpec] | None = None,
+        focus_target_team: FocusTargetTeam = "both",
+        custom_focus_notes: str = "",
+    ) -> str:
+        """Build a laser-focused Stage 1.5 re-watch prompt anchored to exact scoreboard point deltas."""
+        base_prompt = self._build_watcher_prompt(
+            window,
+            team_a_name,
+            team_b_name,
+            team_a_color,
+            team_b_color,
+            focus_specs=focus_specs,
+            focus_target_team=focus_target_team,
+            custom_focus_notes=custom_focus_notes,
+        )
+        scoring_summary = [
+            f"  - [{ev.timestamp}] {team_a_name if ev.team == 'team_a' else team_b_name} {ev.event_type} #{ev.player_jersey or '?'}: {ev.description}"
+            for ev in prev_events
+            if _event_points(ev.event_type) > 0
+        ]
+        prev_block = "\n".join(scoring_summary) if scoring_summary else "  - (None charted in first pass)"
+
+        discrepancy_lines: list[str] = []
+        if audit.scoreboard_start_a is not None and audit.scoreboard_end_a is not None:
+            status_a = (
+                f"MISSING +{audit.expected_delta_a - audit.charted_delta_a} pts"
+                if audit.diff_a < 0
+                else (f"OVER-COUNTED by +{audit.diff_a} pts" if audit.diff_a > 0 else "EXACT MATCH")
+            )
+            discrepancy_lines.append(
+                f"- team_a ({team_a_name}): Scoreboard went {audit.scoreboard_start_a} -> {audit.scoreboard_end_a} "
+                f"(+{audit.expected_delta_a} pts). First pass charted +{audit.charted_delta_a} pts ({status_a})."
+            )
+        if audit.scoreboard_start_b is not None and audit.scoreboard_end_b is not None:
+            status_b = (
+                f"MISSING +{audit.expected_delta_b - audit.charted_delta_b} pts"
+                if audit.diff_b < 0
+                else (f"OVER-COUNTED by +{audit.diff_b} pts" if audit.diff_b > 0 else "EXACT MATCH")
+            )
+            discrepancy_lines.append(
+                f"- team_b ({team_b_name}): Scoreboard went {audit.scoreboard_start_b} -> {audit.scoreboard_end_b} "
+                f"(+{audit.expected_delta_b} pts). First pass charted +{audit.charted_delta_b} pts ({status_b})."
+            )
+
+        reconcile_header = (
+            "SCOREBOARD AUDIT RE-WATCH (CRITICAL CORRECTION PASS):\n"
+            "Our first pass on this window did NOT match the on-screen scoreboard delta:\n"
+            + "\n".join(discrepancy_lines)
+            + "\n\nFirst-pass scoring plays found:\n"
+            + prev_block
+            + "\n\nYOUR MANDATE ON THIS RE-WATCH:\n"
+            "- Watch EVERY SINGLE TIME the on-screen scoreboard increments (+1 FT, +2 2PT, +3 3PT) for both teams.\n"
+            "- Find any missed free throws, fast-break layups, putbacks, or 2PT-vs-3PT misclassifications (or remove any false make where the scoreboard did not change).\n"
+            "- Return the COMPLETE corrected list of ALL events (makes, misses, FTs, rebounds, turnovers, steals, assists, plus focus observations) for this entire window so scored points match the scoreboard delta EXACTLY.\n\n"
+        )
+        return reconcile_header + base_prompt
+
     async def _run_dead_time_scan(self, remote_uri: str, total_duration_sec: float) -> CoarseActivityScanOutput | None:
         prompt = f"""
-You are scanning a basketball game film ({format_seconds_to_ts(total_duration_sec)} total) to locate ACTIVE BASKETBALL PLAY intervals so we skip dead time.
+You are scanning a basketball game film ({format_seconds_to_ts(total_duration_sec)} total) to locate ACTIVE BASKETBALL PLAY intervals so we only skip extended dead time.
 
-Identify contiguous [start_ts, end_ts] intervals of live game play (quarters, live possessions).
-SKIP long dead time (>= 45 seconds): pre-game warmups, halftime, timeouts, between-quarter breaks, post-game handshakes, or empty court.
+Identify contiguous [start_ts, end_ts] intervals of live game play (quarters, live possessions, free throws).
+ONLY SKIP extended dead time (>= 90 seconds): pre-game warmups, halftime, long delays, or post-game empty court.
+DO NOT skip short timeouts, free throws, or between-quarter breaks (< 90s) — when in doubt, INCLUDE the interval so no baskets are missed.
 
 Return strict JSON matching CoarseActivityScanOutput.
 """.strip()
@@ -815,6 +1280,10 @@ INSTRUCTIONS:
         video_duration_sec: float = 0.0,
         cached_remote_file: tuple[str, str] | None = None,
         cached_events: list[OpponentScoutEvent] | None = None,
+        official_score_team_a: int | None = None,
+        official_score_team_b: int | None = None,
+        clip_started_midgame: bool = False,
+        max_audit_rewatches: int = 6,
         on_remote_file_uploaded: Callable[[str, str], None] | None = None,
         on_stage2_verified: Callable[[list[OpponentScoutEvent]], None] | None = None,
         deferred_retry_cooldown_sec: float = 20.0,
@@ -845,6 +1314,8 @@ INSTRUCTIONS:
                 focus_specs=focus_specs,
                 focus_target_team=focus_target_team,
                 custom_focus_notes=custom_focus_notes,
+                official_score_team_a=official_score_team_a,
+                official_score_team_b=official_score_team_b,
                 report=report,
             )
 
@@ -862,6 +1333,7 @@ INSTRUCTIONS:
         observed_color_b = team_b_color
         all_defense_obs: list[DefenseSchemeObservation] = []
         all_focus_obs: list[FocusObservation] = []
+        scoreboard_verification: ScoreboardVerification | None = None
 
         if cached_events:
             verified_events = list(cached_events)
@@ -878,6 +1350,14 @@ INSTRUCTIONS:
                 team_b_color=team_b_color,
                 selected_focus_keys=selected_keys,
                 focus_target_team=focus_target_team,
+            )
+            scoreboard_verification = build_scoreboard_verification(
+                team_a_name=team_a_name,
+                team_b_name=team_b_name,
+                charted_team_a=team_a_stats.points,
+                charted_team_b=team_b_stats.points,
+                official_score_team_a=official_score_team_a,
+                official_score_team_b=official_score_team_b,
             )
         else:
             windows = build_analysis_windows(segments=[], session_type="game", total_duration_sec=effective_duration)
@@ -922,11 +1402,23 @@ INSTRUCTIONS:
                         on_remote_file_uploaded(shared_remote_name, shared_remote_uri)
 
                 if settings.enable_dead_time_filter and effective_duration >= 600.0 and shared_remote_uri:
-                    report("watching", 33, f"Pass 0: Scanning with {settings.gemini_lite_model} to skip dead time & halftime…")
+                    report("watching", 33, f"Pass 0: Scanning with {settings.gemini_lite_model} to skip extended dead time…")
                     scan = await self._run_dead_time_scan(shared_remote_uri, effective_duration)
                     if scan and scan.active_intervals:
+                        # Pad Pass 0 active intervals by ±10s so quarter starts and buzzer-beaters are never clipped
+                        padded_intervals: list[dict] = []
+                        for item in scan.active_intervals:
+                            d = item.model_dump()
+                            try:
+                                s_sec = max(0.0, parse_timestamp_to_seconds(str(d.get("start_ts", "00:00"))) - 10.0)
+                                e_sec = min(effective_duration, parse_timestamp_to_seconds(str(d.get("end_ts", "00:00"))) + 10.0)
+                                d["start_ts"] = format_seconds_to_ts(s_sec)
+                                d["end_ts"] = format_seconds_to_ts(e_sec)
+                            except ValueError:
+                                pass
+                            padded_intervals.append(d)
                         filtered = build_windows_from_active_intervals(
-                            intervals=[i.model_dump() for i in scan.active_intervals],
+                            intervals=padded_intervals,
                             session_type="game",
                             total_duration_sec=effective_duration,
                             source_video=video_path if has_local_video else None,
@@ -980,9 +1472,14 @@ INSTRUCTIONS:
                 finally:
                     clip_path.unlink(missing_ok=True)
 
-            async def _watch_one(win: VideoWindow, force_resolution: str | None = None) -> OpponentWatcherWindowOutput:
+            async def _watch_one(
+                win: VideoWindow,
+                force_resolution: str | None = None,
+                prompt_override: str | None = None,
+                label_prefix: str = "scout",
+            ) -> OpponentWatcherWindowOutput:
                 nonlocal force_clean_slices
-                prompt = self._build_watcher_prompt(
+                prompt = prompt_override or self._build_watcher_prompt(
                     win,
                     team_a_name,
                     team_b_name,
@@ -1000,7 +1497,7 @@ INSTRUCTIONS:
                             prompt=prompt,
                             response_schema=OpponentWatcherWindowOutput,
                             model=settings.gemini_flash_model,
-                            label=f"scout:{int(win.start_sec)}-{int(win.end_sec)}s",
+                            label=f"{label_prefix}:{int(win.start_sec)}-{int(win.end_sec)}s",
                             fps=settings.gemini_video_fps,
                             start_sec=win.start_sec,
                             end_sec=win.end_sec,
@@ -1033,8 +1530,10 @@ INSTRUCTIONS:
                 return (win.start_sec + local_s) if local_s <= (win_len + 5.0) else local_s
 
             def _adjust_window_output(
-                win: VideoWindow, out: OpponentWatcherWindowOutput
-            ) -> tuple[list[OpponentScoutEvent], list[DefenseSchemeObservation], list[FocusObservation]]:
+                win: VideoWindow,
+                out: OpponentWatcherWindowOutput,
+                rewatched: bool = False,
+            ) -> WindowChartRecord:
                 nonlocal observed_color_a, observed_color_b
                 if not observed_color_a and out.team_a_observed_color:
                     observed_color_a = out.team_a_observed_color.strip()
@@ -1062,11 +1561,21 @@ INSTRUCTIONS:
                         fo.model_copy(update={"timestamp_sec": abs_s, "timestamp": format_seconds_to_ts(abs_s)})
                     )
 
-                return adj_events, adj_defs, adj_focus
+                return WindowChartRecord(
+                    window=win,
+                    events=adj_events,
+                    defense_observations=adj_defs,
+                    focus_observations=adj_focus,
+                    scoreboard_visible=bool(out.scoreboard_visible),
+                    scoreboard_start_a=out.scoreboard_start_team_a,
+                    scoreboard_start_b=out.scoreboard_start_team_b,
+                    scoreboard_end_a=out.scoreboard_end_team_a,
+                    scoreboard_end_b=out.scoreboard_end_team_b,
+                    scoreboard_period_end=out.scoreboard_period_end or "",
+                    rewatched=rewatched,
+                )
 
-            async def _run_window(
-                idx: int, win: VideoWindow
-            ) -> tuple[list[OpponentScoutEvent], list[DefenseSchemeObservation], list[FocusObservation]]:
+            async def _run_window(idx: int, win: VideoWindow) -> WindowChartRecord | None:
                 nonlocal windows_done
                 if idx > 0 and settings.watcher_launch_stagger_sec > 0 and deferred_retry_cooldown_sec > 0:
                     await asyncio.sleep(min(settings.watcher_launch_stagger_sec * min(idx, 2), 4.0))
@@ -1077,10 +1586,10 @@ INSTRUCTIONS:
                         if _is_retryable_gemini_error(exc):
                             logger.warning("Opponent scout window %d deferred on transient error: %s", idx, exc)
                             deferred.append((win, exc))
-                            return [], [], []
+                            return None
                         raise
                     windows_done += 1
-                    pct = 36 + int((windows_done / max(1, total_windows)) * 36)
+                    pct = 36 + int((windows_done / max(1, total_windows)) * 32)
                     report(
                         "watching",
                         pct,
@@ -1088,17 +1597,18 @@ INSTRUCTIONS:
                     )
                     return _adjust_window_output(win, out)
 
-            results = list(await asyncio.gather(*[_run_window(i, w) for i, w in enumerate(windows)]))
+            raw_records = list(await asyncio.gather(*[_run_window(i, w) for i, w in enumerate(windows)]))
+            records: list[WindowChartRecord] = [r for r in raw_records if r is not None]
 
             permanently_failed: list[tuple[VideoWindow, Exception]] = []
             if deferred:
-                report("watching", 73, f"Cooling down {int(deferred_retry_cooldown_sec)}s before retrying {len(deferred)} window(s)…")
+                report("watching", 70, f"Cooling down {int(deferred_retry_cooldown_sec)}s before retrying {len(deferred)} window(s)…")
                 if deferred_retry_cooldown_sec > 0:
                     await asyncio.sleep(deferred_retry_cooldown_sec)
                 for win, _orig in deferred:
                     try:
                         out = await _watch_one(win, force_resolution="MEDIUM")
-                        results.append(_adjust_window_output(win, out))
+                        records.append(_adjust_window_output(win, out))
                         windows_done += 1
                     except Exception as retry_exc:
                         permanently_failed.append((win, retry_exc))
@@ -1108,12 +1618,175 @@ INSTRUCTIONS:
                 if total_windows < 4 or fail_ratio > 0.25:
                     raise permanently_failed[0][1]
 
-            windows_analyzed = windows_done
-            raw_events = [ev for evs, _, _ in results for ev in evs]
-            all_defense_obs = [d for _, defs, _ in results for d in defs]
-            all_focus_obs = deduplicate_focus_observations([fo for _, _, fos in results for fo in fos])
+            records.sort(key=lambda r: (r.window.start_sec, r.window.window_index))
 
-            report("aggregating", 78, f"Stage 2: Deduplicating & calculating stats from {len(raw_events)} events…")
+            # ------------------------------------------------------------------
+            # Stage 1.5: Deterministic Scoreboard Audit, Gap Backfill & Re-Watch
+            # ------------------------------------------------------------------
+            gaps_backfilled = 0
+            windows_rewatched = 0
+            next_win_idx = max((r.window.window_index for r in records), default=-1) + 1
+
+            audits, mismatched_indices, audit_meta = audit_scoreboard_windows(records, observed_color_a, observed_color_b)
+
+            # Stage 1.5A: Backfill any Pass 0 skipped time gaps where scoreboard jumped
+            if audit_meta.get("visible"):
+                gaps = detect_scoreboard_gaps(records, audit_meta.get("cleaned_scores") or [])
+                if gaps:
+                    report(
+                        "watching",
+                        72,
+                        f"Stage 1.5: Scoreboard jumped across {len(gaps)} skipped gap(s) — backfilling missed play…",
+                    )
+                    for gap_start, gap_end, _ga, _gb in gaps[:3]:
+                        gap_wins = build_analysis_windows(
+                            segments=[
+                                {
+                                    "id": "gap-backfill",
+                                    "drill_name": title,
+                                    "segment_type": "game_quarter",
+                                    "start_ts": format_seconds_to_ts(gap_start),
+                                    "end_ts": format_seconds_to_ts(min(effective_duration, gap_end)),
+                                    "court_zone": "full",
+                                    "prompt": "",
+                                }
+                            ],
+                            session_type="game",
+                            total_duration_sec=effective_duration,
+                        )
+                        for gw in gap_wins:
+                            gw.window_index = next_win_idx
+                            next_win_idx += 1
+                            gw.use_remote_offset = use_offset_mode
+                            gw.clip_path = video_path if has_local_video else None
+                            try:
+                                async with sem:
+                                    g_out = await _watch_one(gw, label_prefix="scout-gap")
+                                records.append(_adjust_window_output(gw, g_out))
+                                gaps_backfilled += 1
+                                windows_done += 1
+                            except Exception as gap_exc:
+                                logger.warning("Stage 1.5 gap backfill failed (%s–%s): %s", format_seconds_to_ts(gw.start_sec), format_seconds_to_ts(gw.end_sec), gap_exc)
+                    if gaps_backfilled > 0:
+                        records.sort(key=lambda r: (r.window.start_sec, r.window.window_index))
+                        audits, mismatched_indices, audit_meta = audit_scoreboard_windows(
+                            records, observed_color_a, observed_color_b
+                        )
+
+            # Stage 1.5B: Targeted re-watch of up to max_audit_rewatches mismatched windows
+            if audit_meta.get("visible") and mismatched_indices and max_audit_rewatches > 0:
+                audit_by_win_idx = {a.window_index: a for a in audits}
+                target_rec_indices = mismatched_indices[:max_audit_rewatches]
+                report(
+                    "watching",
+                    74,
+                    f"Stage 1.5: Scoreboard audit re-watching {len(target_rec_indices)} mismatched window(s)…",
+                )
+
+                async def _rewatch_record(rec_idx: int) -> None:
+                    nonlocal windows_rewatched
+                    rec = records[rec_idx]
+                    aud = audit_by_win_idx.get(rec.window.window_index)
+                    if aud is None:
+                        return
+                    old_err = abs(aud.diff_a) + abs(aud.diff_b)
+                    padded_end = min(effective_duration, rec.window.end_sec + 6.0)
+                    padded_win = VideoWindow(
+                        window_index=rec.window.window_index,
+                        segment_id=rec.window.segment_id,
+                        segment_name=rec.window.segment_name,
+                        segment_type=rec.window.segment_type,
+                        start_sec=rec.window.start_sec,
+                        end_sec=padded_end,
+                        court_zone=rec.window.court_zone,
+                        prompt=rec.window.prompt,
+                        clip_path=rec.window.clip_path,
+                        use_remote_offset=rec.window.use_remote_offset,
+                    )
+                    reconcile_prompt = self._build_reconciliation_prompt(
+                        window=padded_win,
+                        team_a_name=team_a_name,
+                        team_b_name=team_b_name,
+                        team_a_color=observed_color_a,
+                        team_b_color=observed_color_b,
+                        audit=aud,
+                        prev_events=rec.events,
+                        focus_specs=focus_specs,
+                        focus_target_team=focus_target_team,
+                        custom_focus_notes=custom_focus_notes,
+                    )
+                    try:
+                        async with sem:
+                            new_out = await _watch_one(
+                                padded_win,
+                                prompt_override=reconcile_prompt,
+                                label_prefix="scout-audit",
+                            )
+                    except Exception as rw_exc:
+                        logger.warning(
+                            "Stage 1.5 scoreboard re-watch failed for window %s–%s: %s",
+                            aud.start_ts,
+                            aud.end_ts,
+                            rw_exc,
+                        )
+                        return
+
+                    new_rec = _adjust_window_output(padded_win, new_out, rewatched=True)
+                    # Keep original window bounds & cleaned scoreboard bounds if re-watch didn't improve OCR
+                    new_rec.window = rec.window
+                    if not new_rec.scoreboard_visible and rec.scoreboard_visible:
+                        new_rec.scoreboard_visible = True
+                        new_rec.scoreboard_start_a = rec.scoreboard_start_a
+                        new_rec.scoreboard_start_b = rec.scoreboard_start_b
+                        new_rec.scoreboard_end_a = rec.scoreboard_end_a
+                        new_rec.scoreboard_end_b = rec.scoreboard_end_b
+
+                    # Monotonic improvement guard: only replace Pass 1 if error strictly drops
+                    new_pts_a, new_pts_b = _window_charted_points(new_rec.events, observed_color_a, observed_color_b)
+                    new_diff_a = (
+                        (new_pts_a - aud.expected_delta_a)
+                        if (aud.scoreboard_start_a is not None and aud.scoreboard_end_a is not None)
+                        else 0
+                    )
+                    new_diff_b = (
+                        (new_pts_b - aud.expected_delta_b)
+                        if (aud.scoreboard_start_b is not None and aud.scoreboard_end_b is not None)
+                        else 0
+                    )
+                    new_err = abs(new_diff_a) + abs(new_diff_b)
+                    if new_err < old_err:
+                        logger.info(
+                            "Stage 1.5 re-watch improved window %s–%s error from %d pts -> %d pts",
+                            aud.start_ts,
+                            aud.end_ts,
+                            old_err,
+                            new_err,
+                        )
+                        records[rec_idx] = new_rec
+                        windows_rewatched += 1
+                    else:
+                        logger.info(
+                            "Stage 1.5 re-watch did not improve window %s–%s (old_err=%d, new_err=%d); keeping Pass 1",
+                            aud.start_ts,
+                            aud.end_ts,
+                            old_err,
+                            new_err,
+                        )
+
+                await asyncio.gather(*[_rewatch_record(ri) for ri in target_rec_indices])
+                audits, _, audit_meta = audit_scoreboard_windows(records, observed_color_a, observed_color_b)
+
+            windows_analyzed = windows_done
+            raw_events: list[OpponentScoutEvent] = []
+            event_window_indices: list[int] = []
+            for rec in records:
+                for ev in rec.events:
+                    raw_events.append(ev)
+                    event_window_indices.append(rec.window.window_index)
+            all_defense_obs = [d for rec in records for d in rec.defense_observations]
+            all_focus_obs = deduplicate_focus_observations([fo for rec in records for fo in rec.focus_observations])
+
+            report("aggregating", 80, f"Stage 2: Deduplicating & verifying stats from {len(raw_events)} events…")
             verified_events, team_a_stats, team_b_stats = coordinate_and_calculate_opponent_stats(
                 raw_events,
                 team_a_name=team_a_name,
@@ -1123,6 +1796,25 @@ INSTRUCTIONS:
                 selected_focus_keys=selected_keys,
                 focus_target_team=focus_target_team,
                 defense_observations=all_defense_obs,
+                event_window_indices=event_window_indices,
+            )
+            scoreboard_verification = build_scoreboard_verification(
+                team_a_name=team_a_name,
+                team_b_name=team_b_name,
+                charted_team_a=team_a_stats.points,
+                charted_team_b=team_b_stats.points,
+                scoreboard_team_a=audit_meta.get("end_a") if audit_meta.get("visible") else None,
+                scoreboard_team_b=audit_meta.get("end_b") if audit_meta.get("visible") else None,
+                scoreboard_start_team_a=audit_meta.get("start_a") if audit_meta.get("visible") else None,
+                scoreboard_start_team_b=audit_meta.get("start_b") if audit_meta.get("visible") else None,
+                official_score_team_a=official_score_team_a,
+                official_score_team_b=official_score_team_b,
+                clip_started_midgame=clip_started_midgame,
+                windows_checked=int(audit_meta.get("windows_checked", 0) or 0),
+                windows_rewatched=windows_rewatched,
+                gaps_backfilled=gaps_backfilled,
+                failed_windows=len(permanently_failed),
+                unresolved_windows=audits,
             )
             if on_stage2_verified:
                 on_stage2_verified(verified_events)
@@ -1144,6 +1836,7 @@ INSTRUCTIONS:
             team_a=team_a_stats,
             team_b=team_b_stats,
             scouting_brief=brief,
+            scoreboard_verification=scoreboard_verification,
             focus_target_team=focus_target_team,
             selected_focus_keys=selected_keys,
             selected_focus_labels=selected_labels,
@@ -1171,6 +1864,8 @@ INSTRUCTIONS:
         focus_target_team: FocusTargetTeam,
         custom_focus_notes: str,
         report: ScoutProgressCallback,
+        official_score_team_a: int | None = None,
+        official_score_team_b: int | None = None,
     ) -> OpponentScoutResult:
         """Deterministic Demo Mode adapting dynamically to selected focuses, custom notes, and target team."""
         report("watching", 38, "Demo Mode: Charting sample two-team possessions & selected focuses…")
@@ -1232,18 +1927,18 @@ INSTRUCTIONS:
             OpponentScoutEvent(timestamp="22:10", team="team_b", event_type="three_pt_miss", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 right-wing 3 misses wide."),
         ]
 
-        if "top_scorers" in active_set:
-            demo_events.extend(
-                [
-                    OpponentScoutEvent(timestamp="06:10", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 1st free throw."),
-                    OpponentScoutEvent(timestamp="06:14", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 2nd free throw."),
-                    OpponentScoutEvent(timestamp="12:40", team="team_a", event_type="ft_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 converts and-1 free throw."),
-                    OpponentScoutEvent(timestamp="09:05", team="team_b", event_type="ft_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 makes free throw."),
-                    OpponentScoutEvent(timestamp="09:09", team="team_b", event_type="ft_miss", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 misses 2nd free throw."),
-                    OpponentScoutEvent(timestamp="15:02", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 1st free throw."),
-                    OpponentScoutEvent(timestamp="15:06", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 2nd free throw."),
-                ]
-            )
+        # Always include Free Throws (part of General Stats for scoreboard reconciliation)
+        demo_events.extend(
+            [
+                OpponentScoutEvent(timestamp="06:10", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 1st free throw."),
+                OpponentScoutEvent(timestamp="06:14", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 2nd free throw."),
+                OpponentScoutEvent(timestamp="12:40", team="team_a", event_type="ft_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 converts and-1 free throw."),
+                OpponentScoutEvent(timestamp="09:05", team="team_b", event_type="ft_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 makes free throw."),
+                OpponentScoutEvent(timestamp="09:09", team="team_b", event_type="ft_miss", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 misses 2nd free throw."),
+                OpponentScoutEvent(timestamp="15:02", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 1st free throw."),
+                OpponentScoutEvent(timestamp="15:06", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 2nd free throw."),
+            ]
+        )
 
         demo_defenses: list[DefenseSchemeObservation] = []
         if "defenses_run" in active_set:
@@ -1388,10 +2083,25 @@ INSTRUCTIONS:
             focus_findings=demo_findings,
         )
 
+        demo_sb = build_scoreboard_verification(
+            team_a_name=team_a_name,
+            team_b_name=team_b_name,
+            charted_team_a=team_a_stats.points,
+            charted_team_b=team_b_stats.points,
+            scoreboard_team_a=team_a_stats.points,
+            scoreboard_team_b=team_b_stats.points,
+            scoreboard_start_team_a=0,
+            scoreboard_start_team_b=0,
+            official_score_team_a=official_score_team_a,
+            official_score_team_b=official_score_team_b,
+            windows_checked=1,
+        )
+
         final_report = OpponentScoutReportOutput(
             team_a=team_a_stats,
             team_b=team_b_stats,
             scouting_brief=brief,
+            scoreboard_verification=demo_sb,
             focus_target_team=focus_target_team,
             selected_focus_keys=selected_keys,
             selected_focus_labels=selected_labels,
@@ -1414,23 +2124,30 @@ def build_opponent_scout_csv(title: str, game_date: str, report: dict) -> str:
     team_a = report.get("team_a") or {}
     team_b = report.get("team_b") or {}
     brief = report.get("scouting_brief") or {}
+    sb = report.get("scoreboard_verification") or {}
     selected_keys = set(report.get("selected_focus_keys") or ["three_pt_shooters"])
 
     def _fmt_pct(val) -> str:
         return f"{val:.1f}%" if isinstance(val, (int, float)) else "N/A"
 
     writer.writerow(["Opponent Scout Report", title, game_date])
+    if sb.get("summary"):
+        writer.writerow(["Scoreboard Verification", sb.get("status", ""), sb.get("summary", "")])
     writer.writerow([])
     writer.writerow(
         [
             "Team",
             "Jersey Color",
+            "PTS",
             "2PM",
             "2PA",
             "2PT%",
             "3PM",
             "3PA",
             "3PT%",
+            "FTM",
+            "FTA",
+            "FT%",
             "Total REB",
             "OFF REB",
             "DEF REB",
@@ -1440,16 +2157,23 @@ def build_opponent_scout_csv(title: str, game_date: str, report: dict) -> str:
         ]
     )
     for t in (team_a, team_b):
+        pts = t.get("points")
+        if pts is None:
+            pts = int(t.get("two_pt_made", 0)) * 2 + int(t.get("three_pt_made", 0)) * 3 + int(t.get("ft_made", 0))
         writer.writerow(
             [
                 t.get("team_name", ""),
                 t.get("jersey_color", ""),
+                pts,
                 t.get("two_pt_made", 0),
                 t.get("two_pt_attempted", 0),
                 _fmt_pct(t.get("two_pt_pct")),
                 t.get("three_pt_made", 0),
                 t.get("three_pt_attempted", 0),
                 _fmt_pct(t.get("three_pt_pct")),
+                t.get("ft_made", 0),
+                t.get("ft_attempted", 0),
+                _fmt_pct(t.get("ft_pct")),
                 t.get("total_rebounds", 0),
                 t.get("offensive_rebounds", 0),
                 t.get("defensive_rebounds", 0),
@@ -1560,6 +2284,7 @@ def build_opponent_scout_doc_requests(
     team_a = report.get("team_a") or {}
     team_b = report.get("team_b") or {}
     brief = report.get("scouting_brief") or {}
+    sb = report.get("scoreboard_verification") or {}
     selected_keys = set(report.get("selected_focus_keys") or ["three_pt_shooters"])
     selected_labels = report.get("selected_focus_labels") or []
 
@@ -1571,6 +2296,8 @@ def build_opponent_scout_doc_requests(
         (f"Opponent Scout Report — {title}\n", "HEADING_1"),
         (f"{team_name}  |  Game Date: {game_date or 'N/A'}\n", "SUBTITLE"),
     ]
+    if sb.get("summary"):
+        lines.append((f"Scoreboard Verification: {sb['summary']}\n", "NORMAL_TEXT"))
     if selected_labels:
         lines.append((f"Selected Focuses: General Stats, {', '.join(selected_labels)}\n", "NORMAL_TEXT"))
     if hudl_url:
@@ -1583,11 +2310,15 @@ def build_opponent_scout_doc_requests(
     lines.append(("GENERAL TEAM STATS COMPARISON\n", "HEADING_2"))
     for t in (team_a, team_b):
         color_tag = f" ({t.get('jersey_color')})" if t.get("jersey_color") else ""
-        lines.append((f"{t.get('team_name', 'Team')}{color_tag}\n", "HEADING_3"))
+        pts = t.get("points")
+        if pts is None:
+            pts = int(t.get("two_pt_made", 0)) * 2 + int(t.get("three_pt_made", 0)) * 3 + int(t.get("ft_made", 0))
+        lines.append((f"{t.get('team_name', 'Team')}{color_tag} — {pts} PTS\n", "HEADING_3"))
         lines.append(
             (
                 f"2PT: {_fmt_split(t.get('two_pt_made', 0), t.get('two_pt_attempted', 0), t.get('two_pt_pct'))}  |  "
-                f"3PT: {_fmt_split(t.get('three_pt_made', 0), t.get('three_pt_attempted', 0), t.get('three_pt_pct'))}\n",
+                f"3PT: {_fmt_split(t.get('three_pt_made', 0), t.get('three_pt_attempted', 0), t.get('three_pt_pct'))}  |  "
+                f"FT: {_fmt_split(t.get('ft_made', 0), t.get('ft_attempted', 0), t.get('ft_pct'))}\n",
                 "NORMAL_TEXT",
             )
         )
