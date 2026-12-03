@@ -5,6 +5,7 @@ import type {
   DrillEnhancementResult,
   DrillReference,
   DrillTemplate,
+  FocusTargetTeam,
   HudlStreamInspectResponse,
   OpponentScoutDetail,
   OpponentScoutEvent,
@@ -13,6 +14,7 @@ import type {
   PlaybookEntry,
   Player,
   ReportCard,
+  ScoutFocusTemplate,
   SegmentType,
   SessionDetail,
   SessionListItem,
@@ -433,7 +435,21 @@ export const api = {
     }),
   deleteSession: (sessionId: string) => request<void>(`/api/sessions/${sessionId}`, { method: 'DELETE' }),
 
-  // Opponent Scout
+  // Opponent Scout & Reusable Focus Library
+  listScoutFocusTemplates: () => request<ScoutFocusTemplate[]>('/api/opponent-scouts/focus-templates'),
+  createScoutFocusTemplate: (body: {
+    name: string;
+    description?: string;
+    prompt_instructions?: string;
+    default_enabled?: boolean;
+  }) =>
+    request<ScoutFocusTemplate>('/api/opponent-scouts/focus-templates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  deleteScoutFocusTemplate: (templateId: string) =>
+    request<void>(`/api/opponent-scouts/focus-templates/${templateId}`, { method: 'DELETE' }),
   inspectHudlStream: (hudl_url: string) =>
     request<HudlStreamInspectResponse>('/api/opponent-scouts/inspect-stream', {
       method: 'POST',
@@ -452,9 +468,25 @@ export const api = {
     team_b_color: string;
     start_ts: string;
     end_ts: string;
+    focus_target_team: FocusTargetTeam;
+    selected_focuses: string[];
+    custom_focus_notes: string;
   }) =>
     request<OpponentScoutDetail>('/api/opponent-scouts', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  updateOpponentScoutFocuses: (
+    scoutId: string,
+    body: {
+      focus_target_team: FocusTargetTeam;
+      selected_focuses: string[];
+      custom_focus_notes: string;
+    },
+  ) =>
+    request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/focuses`, {
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),

@@ -331,3 +331,261 @@ def test_opponent_scout_api_e2e_demo_edit_csv_and_publish(monkeypatch: pytest.Mo
         # Delete cleans up cleanly
         del_res = client.delete(f"/api/opponent-scouts/{scout_id}")
         assert del_res.status_code == 204
+
+
+def test_top_scorers_ft_isolation_top_rebounders_defenses_run_and_target_scope():
+    from app.schemas import DefenseSchemeObservation
+    from app.services.opponent_scout import aggregate_defense_observations, canonicalize_defense_scheme
+
+    assert canonicalize_defense_scheme("2-3") == "2-3 Zone"
+    assert canonicalize_defense_scheme("2-2-1 press") == "2-2-1 Press"
+    assert canonicalize_defense_scheme("man to man") == "Man-to-Man"
+
+    events = [
+        # Team A: #14 -> 2pt(1/1)=2 + 3pt(2/3)=6 + ft(2/2)=2 => 10 PTS
+        #         #22 -> 2pt(3/4)=6 + ft(1/2)=1 => 7 PTS
+        #         #5  -> 3pt(1/2)=3 => 3 PTS (3rd place -> excluded from Top 2!)
+        OpponentScoutEvent(timestamp="01:00", team="team_a", event_type="two_pt_make", player_jersey="14"),
+        OpponentScoutEvent(timestamp="02:00", team="team_a", event_type="three_pt_make", player_jersey="14"),
+        OpponentScoutEvent(timestamp="03:00", team="team_a", event_type="three_pt_make", player_jersey="14"),
+        OpponentScoutEvent(timestamp="04:00", team="team_a", event_type="three_pt_miss", player_jersey="14"),
+        # Consecutive free throws 4 seconds apart MUST both be kept (not deduped!)
+        OpponentScoutEvent(timestamp="05:00", team="team_a", event_type="ft_make", player_jersey="14"),
+        OpponentScoutEvent(timestamp="05:04", team="team_a", event_type="ft_make", player_jersey="14"),
+        OpponentScoutEvent(timestamp="06:00", team="team_a", event_type="two_pt_make", player_jersey="22"),
+        OpponentScoutEvent(timestamp="07:00", team="team_a", event_type="two_pt_make", player_jersey="22"),
+        OpponentScoutEvent(timestamp="08:00", team="team_a", event_type="two_pt_make", player_jersey="22"),
+        OpponentScoutEvent(timestamp="09:00", team="team_a", event_type="two_pt_miss", player_jersey="22"),
+        OpponentScoutEvent(timestamp="09:30", team="team_a", event_type="ft_make", player_jersey="22"),
+        OpponentScoutEvent(timestamp="09:34", team="team_a", event_type="ft_miss", player_jersey="22"),
+        OpponentScoutEvent(timestamp="10:00", team="team_a", event_type="three_pt_make", player_jersey="5"),
+        OpponentScoutEvent(timestamp="11:00", team="team_a", event_type="three_pt_miss", player_jersey="5"),
+        # Rebounds for Team A
+        OpponentScoutEvent(timestamp="04:03", team="team_a", event_type="offensive_rebound", player_jersey="34"),
+        OpponentScoutEvent(timestamp="09:03", team="team_a", event_type="offensive_rebound", player_jersey="34"),
+        OpponentScoutEvent(timestamp="12:00", team="team_a", event_type="defensive_rebound", player_jersey="34"),
+        OpponentScoutEvent(timestamp="13:00", team="team_a", event_type="defensive_rebound", player_jersey="22"),
+        # Team B scoring & rebounding
+        OpponentScoutEvent(timestamp="01:30", team="team_b", event_type="three_pt_make", player_jersey="2"),
+        OpponentScoutEvent(timestamp="02:30", team="team_b", event_type="two_pt_make", player_jersey="2"),
+        OpponentScoutEvent(timestamp="03:30", team="team_b", event_type="defensive_rebound", player_jersey="33"),
+    ]
+
+    defenses = [
+        DefenseSchemeObservation(timestamp="01:10", team="team_a", scheme_name="man to man", trigger_or_context="Base"),
+        DefenseSchemeObservation(timestamp="01:15", team="team_a", scheme_name="Man-to-Man", trigger_or_context="Base"),  # dup within 12s!
+        DefenseSchemeObservation(timestamp="03:10", team="team_a", scheme_name="Man-to-Man", trigger_or_context="Base"),
+        DefenseSchemeObservation(timestamp="06:10", team="team_a", scheme_name="2-2-1 press", trigger_or_context="After FT"),
+        DefenseSchemeObservation(timestamp="01:40", team="team_b", scheme_name="3-2 zone", trigger_or_context="Base"),
+    ]
+
+    # Verify defense aggregation directly
+    da, db = aggregate_defense_observations(defenses)
+    assert [(d.scheme_name, d.occurrences, d.estimated_share_pct) for d in da] == [
+        ("Man-to-Man", 2, 66.7),
+        ("2-2-1 Press", 1, 33.3),
+    ]
+    assert [(d.scheme_name, d.occurrences, d.estimated_share_pct) for d in db] == [("3-2 Zone", 1, 100.0)]
+
+    # Test with focus_target_team="team_a": General Stats for BOTH teams, extra focuses ONLY for team_a!
+    _, ta, tb = coordinate_and_calculate_opponent_stats(
+        events,
+        team_a_name="Perry Lecompton",
+        team_b_name="Doniphan West",
+        selected_focus_keys=["three_pt_shooters", "top_scorers", "defenses_run", "top_rebounders"],
+        focus_target_team="team_a",
+        defense_observations=defenses,
+    )
+
+    # Free throws did NOT pollute 2PT% or 3PT%
+    assert (ta.two_pt_made, ta.two_pt_attempted, ta.two_pt_pct) == (4, 5, 80.0)
+    assert (ta.three_pt_made, ta.three_pt_attempted, ta.three_pt_pct) == (3, 5, 60.0)
+    assert (ta.ft_made, ta.ft_attempted) == (3, 4)
+
+    # Top 2 Scorers for Team A: #14 (10 PTS), #22 (7 PTS)
+    assert [(s.jersey_number, s.points, s.ft_made) for s in ta.top_scorers] == [("14", 10, 2), ("22", 7, 1)]
+    # Top Rebounders for Team A: #34 (3 REB, 2 OREB), #22 (1 REB)
+    assert [(r.jersey_number, r.total_rebounds, r.offensive_rebounds) for r in ta.top_rebounders] == [("34", 3, 2), ("22", 1, 0)]
+    assert len(ta.defenses_run) == 2
+
+    # Team B STILL gets General Stats, but optional focuses are scoped to team_a only
+    assert (tb.two_pt_made, tb.three_pt_made, tb.total_rebounds) == (1, 1, 1)
+    assert tb.three_pt_shooters == []
+    assert tb.top_scorers == []
+    assert tb.defenses_run == []
+    assert tb.top_rebounders == []
+
+    # General Stats Only (selected_focus_keys=[]): both teams get General Stats, zero optional breakdowns
+    _, ta_gen, tb_gen = coordinate_and_calculate_opponent_stats(
+        events,
+        team_a_name="Perry Lecompton",
+        team_b_name="Doniphan West",
+        selected_focus_keys=[],
+        focus_target_team="both",
+        defense_observations=defenses,
+    )
+    assert ta_gen.two_pt_pct == 80.0
+    assert tb_gen.three_pt_pct == 100.0
+    assert ta_gen.three_pt_shooters == []
+    assert ta_gen.top_scorers == []
+    assert ta_gen.defenses_run == []
+
+
+def test_dynamic_watcher_prompt_respects_selected_focuses_and_custom_notes():
+    from app.services.media_prep import VideoWindow
+    from app.services.opponent_scout import FocusSpec
+
+    pipeline = OpponentScoutPipeline()
+    win = VideoWindow(
+        window_index=0,
+        segment_id="game",
+        segment_name="Game",
+        segment_type="game_quarter",
+        start_sec=0.0,
+        end_sec=120.0,
+        court_zone="full",
+        prompt="",
+    )
+
+    # General stats only -> no FT logging, no defense_observations
+    prompt_gen = pipeline._build_watcher_prompt(
+        win, "Team A", "Team B", "Blue", "White", focus_specs=[], focus_target_team="both", custom_focus_notes=""
+    )
+    assert "DO NOT log free throws" in prompt_gen
+    assert "[FOCUS: defenses_run]" not in prompt_gen
+
+    # With top_scorers, defenses_run, custom saved focus, and general focus notes scoped to team_a
+    prompt_rich = pipeline._build_watcher_prompt(
+        win,
+        "Perry Lecompton",
+        "Doniphan West",
+        "Blue",
+        "White",
+        focus_specs=[
+            FocusSpec(slug="top_scorers", name="Top 2 Scorers", is_builtin=True),
+            FocusSpec(slug="defenses_run", name="Defenses Run", is_builtin=True),
+            FocusSpec(slug="custom_blob", name="BLOB Plays", prompt_instructions="Chart baseline out of bounds sets."),
+        ],
+        focus_target_team="team_a",
+        custom_focus_notes="Watch whether #14 drives left.",
+    )
+    assert "ft_make" in prompt_rich
+    assert "[FOCUS: defenses_run]" in prompt_rich
+    assert "custom_blob" in prompt_rich
+    assert "Watch whether #14 drives left." in prompt_rich
+    assert 'ONLY "Perry Lecompton" (team_a)' in prompt_rich
+
+
+def test_focus_library_crud_and_configurable_scout_rerun_e2e(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "use_vertex_ai", False)
+
+    with TestClient(app) as client:
+        # 1. All 7 built-in focuses are pre-seeded, with Core 3 enabled by default
+        tpl_res = client.get("/api/opponent-scouts/focus-templates")
+        assert tpl_res.status_code == 200
+        templates = tpl_res.json()
+        slugs = {t["slug"] for t in templates}
+        assert {
+            "three_pt_shooters",
+            "top_scorers",
+            "defenses_run",
+            "offensive_sets",
+            "transition_tendencies",
+            "top_rebounders",
+            "ball_handlers",
+        }.issubset(slugs)
+        default_on = {t["slug"] for t in templates if t["default_enabled"] and t["is_builtin"]}
+        assert default_on == {"three_pt_shooters", "top_scorers", "defenses_run"}
+
+        # Built-in focus cannot be deleted
+        builtin_id = next(t["id"] for t in templates if t["slug"] == "defenses_run")
+        assert client.delete(f"/api/opponent-scouts/focus-templates/{builtin_id}").status_code == 400
+
+        # 2. Save a reusable custom focus into the Focus Library
+        new_tpl = client.post(
+            "/api/opponent-scouts/focus-templates",
+            json={
+                "name": "BLOB & SLOB Plays",
+                "description": "Track baseline and sideline inbound actions.",
+                "prompt_instructions": "Identify inbounder, screener, and primary scoring option on BLOBs.",
+            },
+        )
+        assert new_tpl.status_code == 201
+        custom_tpl_id = new_tpl.json()["id"]
+        custom_slug = new_tpl.json()["slug"]
+        assert custom_slug.startswith("custom_")
+
+        # 3. Create Opponent Scout using Core 3 + custom saved focus + general text box
+        create_res = client.post(
+            "/api/opponent-scouts",
+            json={
+                "title": "Configurable Scout Test",
+                "game_date": "2026-12-03",
+                "hudl_url": "",
+                "team_a_name": "Perry Lecompton",
+                "team_a_color": "Blue",
+                "team_b_name": "Doniphan West",
+                "team_b_color": "White",
+                "focus_target_team": "both",
+                "selected_focuses": ["three_pt_shooters", "top_scorers", "defenses_run", custom_slug],
+                "custom_focus_notes": "Check how they defend high ball screens.",
+            },
+        )
+        assert create_res.status_code == 201
+        scout_id = create_res.json()["id"]
+
+        client.post(f"/api/opponent-scouts/{scout_id}/run")
+        detail = None
+        for _ in range(30):
+            r = client.get(f"/api/opponent-scouts/{scout_id}")
+            detail = r.json()
+            if detail["status"] == "ready":
+                break
+            time.sleep(0.05)
+
+        assert detail is not None and detail["status"] == "ready"
+        rep = detail["report_json"]
+        assert len(rep["team_a"]["top_scorers"]) == 2
+        assert len(rep["team_a"]["defenses_run"]) >= 1
+        assert len(rep["team_b"]["defenses_run"]) >= 1
+        finding_keys = {f["focus_key"] for f in rep["scouting_brief"]["focus_findings"]}
+        assert custom_slug in finding_keys
+        assert "custom_notes" in finding_keys
+
+        # CSV includes Top 2 Scorers & Defenses Run sections
+        csv_res = client.get(f"/api/opponent-scouts/{scout_id}/export-csv")
+        assert csv_res.status_code == 200
+        assert "Top 2 Scorers" in csv_res.text
+        assert "Defenses Run" in csv_res.text
+
+        # 4. Edit Focuses & Re-Run (switch to General Stats Only + target team_a) -> invalidates stale checkpoint cleanly
+        patch_res = client.patch(
+            f"/api/opponent-scouts/{scout_id}/focuses",
+            json={
+                "focus_target_team": "team_a",
+                "selected_focuses": ["top_rebounders"],
+                "custom_focus_notes": "",
+            },
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["events_json"] is None
+        assert patch_res.json()["report_json"] is None
+
+        client.post(f"/api/opponent-scouts/{scout_id}/run")
+        for _ in range(30):
+            r = client.get(f"/api/opponent-scouts/{scout_id}")
+            detail = r.json()
+            if detail["status"] == "ready":
+                break
+            time.sleep(0.05)
+
+        rep2 = detail["report_json"]
+        assert len(rep2["team_a"]["top_rebounders"]) >= 1
+        assert rep2["team_b"]["top_rebounders"] == []
+        assert rep2["team_a"]["three_pt_shooters"] == []
+
+        # Clean up test scout & custom focus template
+        assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
+        assert client.delete(f"/api/opponent-scouts/focus-templates/{custom_tpl_id}").status_code == 204
+

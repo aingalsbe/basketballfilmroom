@@ -330,6 +330,8 @@ export type ScoutEventType =
   | 'two_pt_miss'
   | 'three_pt_make'
   | 'three_pt_miss'
+  | 'ft_make'
+  | 'ft_miss'
   | 'offensive_rebound'
   | 'defensive_rebound'
   | 'turnover'
@@ -337,6 +339,18 @@ export type ScoutEventType =
   | 'assist';
 
 export type TeamSide = 'team_a' | 'team_b';
+export type FocusTargetTeam = 'both' | 'team_a' | 'team_b';
+
+export interface ScoutFocusTemplate {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  prompt_instructions: string;
+  is_builtin: boolean;
+  default_enabled: boolean;
+  sort_order: number;
+}
 
 export interface HudlStreamVariant {
   width: number;
@@ -387,6 +401,43 @@ export interface ThreePointShooterStat {
   miss_timestamps: string[];
 }
 
+export interface TopScorerStat {
+  jersey_number: string;
+  points: number;
+  two_pt_made: number;
+  two_pt_attempted: number;
+  three_pt_made: number;
+  three_pt_attempted: number;
+  ft_made: number;
+  ft_attempted: number;
+  scoring_timestamps: string[];
+}
+
+export interface TopRebounderStat {
+  jersey_number: string;
+  total_rebounds: number;
+  offensive_rebounds: number;
+  defensive_rebounds: number;
+  rebound_timestamps: string[];
+}
+
+export interface DefenseSchemeSummary {
+  scheme_name: string;
+  occurrences: number;
+  estimated_share_pct: number;
+  timestamps: string[];
+  notes: string[];
+}
+
+export interface FocusFinding {
+  focus_key: string;
+  focus_title: string;
+  summary: string;
+  team_a_notes: string[];
+  team_b_notes: string[];
+  timestamps: string[];
+}
+
 export interface TeamBoxStats {
   team_key: TeamSide;
   team_name: string;
@@ -397,6 +448,8 @@ export interface TeamBoxStats {
   three_pt_made: number;
   three_pt_attempted: number;
   three_pt_pct: number | null;
+  ft_made?: number;
+  ft_attempted?: number;
   total_rebounds: number;
   offensive_rebounds: number;
   defensive_rebounds: number;
@@ -406,6 +459,9 @@ export interface TeamBoxStats {
   three_pt_shooters: ThreePointShooterStat[];
   unattributed_three_pt_made: number;
   unattributed_three_pt_attempted: number;
+  top_scorers?: TopScorerStat[];
+  top_rebounders?: TopRebounderStat[];
+  defenses_run?: DefenseSchemeSummary[];
 }
 
 export interface OpponentScoutingBrief {
@@ -414,12 +470,17 @@ export interface OpponentScoutingBrief {
   team_b_tendencies: string[];
   perimeter_threat_notes: string[];
   game_plan_keys: string[];
+  focus_findings?: FocusFinding[];
 }
 
 export interface OpponentScoutReport {
   team_a: TeamBoxStats;
   team_b: TeamBoxStats;
   scouting_brief: OpponentScoutingBrief;
+  focus_target_team?: FocusTargetTeam;
+  selected_focus_keys?: string[];
+  selected_focus_labels?: string[];
+  custom_focus_notes?: string;
   total_events_logged: number;
   windows_analyzed: number;
 }
@@ -435,6 +496,8 @@ export interface OpponentScoutListItem {
   progress_pct: number;
   execution_mode: string;
   duration_sec: number;
+  focus_target_team?: FocusTargetTeam;
+  selected_focuses?: string[];
   team_a_two_pt_pct: number | null;
   team_a_three_pt_pct: number | null;
   team_b_two_pt_pct: number | null;
@@ -456,6 +519,9 @@ export interface OpponentScoutDetail {
   team_b_color: string;
   start_ts: string;
   end_ts: string;
+  focus_target_team?: FocusTargetTeam;
+  selected_focuses_json?: string[] | null;
+  custom_focus_notes?: string;
   video_filename: string;
   gcs_uri: string;
   duration_sec: number;

@@ -1,11 +1,13 @@
-"""Opponent Scout API router: Hudl Fan stream inspection, async scouting pipeline, stat recalculation, and exports."""
+"""Opponent Scout API router: Focus Library, Hudl stream inspection, async scouting pipeline, stat recalculation, and exports."""
 
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
 import logging
+import re
 import shutil
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Response, UploadFile
@@ -13,17 +15,21 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import SessionLocal, get_db
-from app.models import AppSetting, OpponentScout
+from app.models import AppSetting, OpponentScout, ScoutFocusTemplate
 from app.schemas import (
+    DefenseSchemeSummary,
     HudlStreamInspectRequest,
     HudlStreamInspectResponse,
     OpponentScoutCreate,
     OpponentScoutDetailOut,
     OpponentScoutEvent,
     OpponentScoutEventsUpdate,
+    OpponentScoutFocusUpdate,
     OpponentScoutListItem,
     OpponentScoutReportOutput,
     OpponentScoutingBriefOutput,
+    ScoutFocusTemplateCreate,
+    ScoutFocusTemplateOut,
 )
 from app.services.gcs_storage import (
     delete_gcs_uri,
@@ -34,6 +40,8 @@ from app.services.google_workspace import GoogleWorkspacePublisher
 from app.services.hudl_stream import capture_hudl_stream_to_mp4, inspect_hudl_stream
 from app.services.media_prep import parse_timestamp_to_seconds, probe_video_metadata
 from app.services.opponent_scout import (
+    DEFAULT_CORE_FOCUSES,
+    FocusSpec,
     OpponentScoutPipeline,
     build_opponent_scout_csv,
     coordinate_and_calculate_opponent_stats,
@@ -49,8 +57,98 @@ def _load_app_settings(db: Session) -> dict[str, str]:
     data.setdefault("team_name", "Varsity Basketball")
     data.setdefault("drive_root_folder", settings.google_drive_root_folder)
     data.setdefault("auto_delete_video", "false")
+    data.setdefault("report_style", "clipboard")
     return data
 
+
+def _resolve_focus_specs(db: Session, selected_slugs: list[str] | None) -> list[FocusSpec]:
+    """Resolve stored focus slugs against ScoutFocusTemplate rows cleanly."""
+    if selected_slugs is None:
+        slugs = list(DEFAULT_CORE_FOCUSES)
+    else:
+        slugs = [str(s).strip() for s in selected_slugs if str(s).strip()]
+
+    if not slugs:
+        return []
+
+    templates = db.query(ScoutFocusTemplate).all()
+    by_slug = {t.slug: t for t in templates}
+    specs: list[FocusSpec] = []
+    seen: set[str] = set()
+    for slug in slugs:
+        if slug in seen:
+            continue
+        seen.add(slug)
+        tpl = by_slug.get(slug)
+        if tpl:
+            specs.append(
+                FocusSpec(
+                    slug=tpl.slug,
+                    name=tpl.name,
+                    prompt_instructions=tpl.prompt_instructions or tpl.description or tpl.name,
+                    is_builtin=tpl.is_builtin,
+                )
+            )
+        else:
+            label = slug.replace("_", " ").strip().title()
+            specs.append(FocusSpec(slug=slug, name=label, prompt_instructions=label, is_builtin=False))
+    return specs
+
+
+# ---------------------------------------------------------------------------
+# Reusable Scout Focus Library Endpoints
+# ---------------------------------------------------------------------------
+
+@router.get("/focus-templates", response_model=list[ScoutFocusTemplateOut])
+def list_focus_templates(db: Session = Depends(get_db)):
+    return (
+        db.query(ScoutFocusTemplate)
+        .order_by(ScoutFocusTemplate.sort_order.asc(), ScoutFocusTemplate.created_at.asc())
+        .all()
+    )
+
+
+@router.post("/focus-templates", response_model=ScoutFocusTemplateOut, status_code=201)
+def create_focus_template(payload: ScoutFocusTemplateCreate, db: Session = Depends(get_db)):
+    name = payload.name.strip()
+    raw_slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:48] or "focus"
+    base_slug = f"custom_{raw_slug}"
+    slug = base_slug
+    if db.query(ScoutFocusTemplate).filter(ScoutFocusTemplate.slug == slug).first():
+        slug = f"{base_slug}_{uuid.uuid4().hex[:6]}"
+
+    desc = payload.description.strip()
+    instructions = payload.prompt_instructions.strip() or desc or f"Observe and document film evidence for: {name}"
+
+    tpl = ScoutFocusTemplate(
+        slug=slug,
+        name=name,
+        description=desc or instructions[:240],
+        prompt_instructions=instructions,
+        is_builtin=False,
+        default_enabled=bool(payload.default_enabled),
+        sort_order=200,
+    )
+    db.add(tpl)
+    db.commit()
+    db.refresh(tpl)
+    return tpl
+
+
+@router.delete("/focus-templates/{template_id}", status_code=204)
+def delete_focus_template(template_id: str, db: Session = Depends(get_db)):
+    tpl = db.get(ScoutFocusTemplate, template_id)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="Scout focus template not found.")
+    if tpl.is_builtin:
+        raise HTTPException(status_code=400, detail="Built-in scout focuses cannot be deleted (you can uncheck them per scout).")
+    db.delete(tpl)
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Hudl Stream Inspection & Opponent Scout Lifecycle Endpoints
+# ---------------------------------------------------------------------------
 
 @router.post("/inspect-stream", response_model=HudlStreamInspectResponse)
 async def inspect_stream_endpoint(payload: HudlStreamInspectRequest):
@@ -73,6 +171,11 @@ def list_opponent_scouts(db: Session = Depends(get_db)):
         ta = rep.get("team_a") or {}
         tb = rep.get("team_b") or {}
         shooters_count = len(ta.get("three_pt_shooters") or []) + len(tb.get("three_pt_shooters") or [])
+        selected = (
+            list(row.selected_focuses_json)
+            if isinstance(row.selected_focuses_json, list)
+            else ["three_pt_shooters"]
+        )
         items.append(
             OpponentScoutListItem(
                 id=row.id,
@@ -85,6 +188,8 @@ def list_opponent_scouts(db: Session = Depends(get_db)):
                 progress_pct=row.progress_pct,
                 execution_mode=row.execution_mode,
                 duration_sec=row.duration_sec,
+                focus_target_team=row.focus_target_team or "both",
+                selected_focuses=selected,
                 team_a_two_pt_pct=ta.get("two_pt_pct"),
                 team_a_three_pt_pct=ta.get("three_pt_pct"),
                 team_b_two_pt_pct=tb.get("two_pt_pct"),
@@ -105,7 +210,6 @@ def create_opponent_scout(payload: OpponentScoutCreate, db: Session = Depends(ge
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Validate optional start/end timestamps cleanly before saving
     start_ts = payload.start_ts.strip()
     end_ts = payload.end_ts.strip()
     if start_ts or end_ts:
@@ -117,6 +221,13 @@ def create_opponent_scout(payload: OpponentScoutCreate, db: Session = Depends(ge
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # Default to Core 3 when omitted; preserve empty list [] if user explicitly chose General Stats Only
+    selected_focuses = (
+        list(DEFAULT_CORE_FOCUSES)
+        if payload.selected_focuses is None
+        else [str(s).strip() for s in payload.selected_focuses if str(s).strip()]
+    )
+
     scout = OpponentScout(
         title=payload.title.strip(),
         game_date=payload.game_date.strip(),
@@ -127,12 +238,38 @@ def create_opponent_scout(payload: OpponentScoutCreate, db: Session = Depends(ge
         team_b_color=payload.team_b_color.strip(),
         start_ts=start_ts,
         end_ts=end_ts,
+        focus_target_team=payload.focus_target_team or "both",
+        selected_focuses_json=selected_focuses,
+        custom_focus_notes=payload.custom_focus_notes.strip(),
         status="draft",
         progress_pct=0,
         status_message="Ready to capture Hudl stream and run Opponent Scout.",
         execution_mode="live" if settings.has_gemini_key else "demo",
     )
     db.add(scout)
+    db.commit()
+    db.refresh(scout)
+    return scout
+
+
+@router.patch("/{scout_id}/focuses", response_model=OpponentScoutDetailOut)
+def update_opponent_scout_focuses(
+    scout_id: str,
+    payload: OpponentScoutFocusUpdate,
+    db: Session = Depends(get_db),
+):
+    """Update selected focuses / target team / custom notes on an existing scout and invalidate stale Stage 2 checkpoint for re-run."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+
+    scout.focus_target_team = payload.focus_target_team or "both"
+    scout.selected_focuses_json = [str(s).strip() for s in payload.selected_focuses if str(s).strip()]
+    scout.custom_focus_notes = payload.custom_focus_notes.strip()
+    # Invalidate Stage 2 checkpoint so Re-Run actively re-watches film for the newly selected focuses
+    # while keeping video_path, gcs_uri, and 48h gemini_file_uri cached!
+    scout.events_json = None
+    scout.report_json = None
     db.commit()
     db.refresh(scout)
     return scout
@@ -203,10 +340,13 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
 
         try:
             app_cfg = _load_app_settings(db)
+            report_style = app_cfg.get("report_style", "clipboard")
+            focus_specs = _resolve_focus_specs(db, scout.selected_focuses_json)
+            focus_target_team = scout.focus_target_team if scout.focus_target_team in ("both", "team_a", "team_b") else "both"
+
             has_local = bool(scout.video_path and Path(scout.video_path).exists())
             has_gcs = bool(scout.gcs_uri and scout.gcs_uri.startswith("gs://"))
 
-            # Stage 0: Capture Hudl Fan / HLS stream when live Gemini is active and video isn't staged yet
             if settings.has_gemini_key and scout.hudl_url and not has_local and not has_gcs:
                 _on_progress("fetching_stream", 6, "Inspecting Hudl stream & resolving HLS manifest…")
                 info = await asyncio.to_thread(inspect_hudl_stream, scout.hudl_url)
@@ -227,7 +367,7 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 dest_mp4 = dest_dir / f"hudl_{info.broadcast_id or 'stream'}.mp4"
 
                 def _capture_prog(pct: int, msg: str) -> None:
-                    mapped = 8 + int((pct / 100.0) * 18)  # 8% -> 26%
+                    mapped = 8 + int((pct / 100.0) * 18)
                     _on_progress("fetching_stream", mapped, msg)
 
                 captured = await asyncio.to_thread(
@@ -252,7 +392,6 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                     )
                 db.commit()
             elif not settings.has_gemini_key and scout.hudl_url and not scout.broadcast_id:
-                # Best-effort metadata inspection in Demo Mode without failing if offline
                 try:
                     info = await asyncio.to_thread(inspect_hudl_stream, scout.hudl_url, False)
                     scout.broadcast_id = info.broadcast_id
@@ -279,7 +418,6 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                         row.events_json = [e.model_dump() for e in events]
                         v_db.commit()
 
-            # Reuse non-expired 48h Gemini Files API upload cache
             cached_remote: tuple[str, str] | None = None
             now_utc = dt.datetime.now(dt.timezone.utc)
             if scout.gemini_file_uri and scout.gemini_file_expires_at:
@@ -289,7 +427,6 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 if exp > now_utc:
                     cached_remote = (scout.gemini_file_name or "", scout.gemini_file_uri)
 
-            # Resume from Stage 2 checkpoint if Stage 3 failed previously
             cached_events = None
             if scout.events_json and not scout.report_json and isinstance(scout.events_json, list):
                 try:
@@ -307,6 +444,10 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 team_b_name=scout.team_b_name,
                 team_a_color=scout.team_a_color or "",
                 team_b_color=scout.team_b_color or "",
+                focus_specs=focus_specs,
+                focus_target_team=focus_target_team,  # type: ignore[arg-type]
+                custom_focus_notes=scout.custom_focus_notes or "",
+                report_style=report_style,
                 video_path=video_path,
                 work_dir=work_dir,
                 gcs_uri=scout.gcs_uri or "",
@@ -330,7 +471,6 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
             scout.execution_mode = result.execution_mode
             scout.events_json = [e.model_dump() for e in result.verified_events]
             scout.report_json = result.report.model_dump()
-            # Persist observed team colors if they were empty initially
             if not scout.team_a_color and result.report.team_a.jersey_color:
                 scout.team_a_color = result.report.team_a.jersey_color
             if not scout.team_b_color and result.report.team_b.jersey_color:
@@ -345,7 +485,6 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                     "Opponent Scout complete (Demo Mode — set GEMINI_API_KEY or Vertex AI to watch live Hudl streams)."
                 )
 
-            # Optional storage-saver: auto-delete captured MP4 after successful analysis if enabled in Settings
             if app_cfg.get("auto_delete_video", "false").lower() == "true":
                 if scout.video_path:
                     Path(scout.video_path).unlink(missing_ok=True)
@@ -403,10 +542,15 @@ def update_opponent_scout_events(
     payload: OpponentScoutEventsUpdate,
     db: Session = Depends(get_db),
 ):
-    """Allow coaches to edit/correct charted play-by-play events and deterministically recalculate both teams' stats & 3PT shooters."""
+    """Allow coaches to edit/correct charted play-by-play events and deterministically recalculate General Stats, 3PT Shooters, Top 2 Scorers & Top Rebounders."""
     scout = db.get(OpponentScout, scout_id)
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+
+    focus_specs = _resolve_focus_specs(db, scout.selected_focuses_json)
+    selected_keys = [f.slug for f in focus_specs]
+    selected_labels = [f.name for f in focus_specs]
+    focus_target_team = scout.focus_target_team if scout.focus_target_team in ("both", "team_a", "team_b") else "both"
 
     verified, team_a_stats, team_b_stats = coordinate_and_calculate_opponent_stats(
         payload.events,
@@ -414,9 +558,19 @@ def update_opponent_scout_events(
         team_b_name=scout.team_b_name,
         team_a_color=scout.team_a_color or "",
         team_b_color=scout.team_b_color or "",
+        selected_focus_keys=selected_keys,
+        focus_target_team=focus_target_team,  # type: ignore[arg-type]
     )
 
     existing_report = scout.report_json if isinstance(scout.report_json, dict) else {}
+    # Preserve previously charted defenses_run summaries when only play-by-play events were edited
+    prev_def_a = (existing_report.get("team_a") or {}).get("defenses_run") or []
+    prev_def_b = (existing_report.get("team_b") or {}).get("defenses_run") or []
+    if prev_def_a and "defenses_run" in selected_keys:
+        team_a_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_a]
+    if prev_def_b and "defenses_run" in selected_keys:
+        team_b_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_b]
+
     existing_brief = existing_report.get("scouting_brief")
     if isinstance(existing_brief, dict):
         brief = OpponentScoutingBriefOutput.model_validate(existing_brief)
@@ -429,6 +583,10 @@ def update_opponent_scout_events(
         team_a=team_a_stats,
         team_b=team_b_stats,
         scouting_brief=brief,
+        focus_target_team=focus_target_team,  # type: ignore[arg-type]
+        selected_focus_keys=selected_keys,
+        selected_focus_labels=selected_labels,
+        custom_focus_notes=scout.custom_focus_notes or "",
         total_events_logged=len(verified),
         windows_analyzed=int(existing_report.get("windows_analyzed", 1) or 1),
     )

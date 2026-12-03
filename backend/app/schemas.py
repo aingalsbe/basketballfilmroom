@@ -569,7 +569,7 @@ class CostEstimateResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Opponent Scout Schemas (Hudl Fan Stream Ingestion & Two-Team Stat Charting)
+# Opponent Scout Schemas (Hudl Fan Stream Ingestion & Configurable Scouting)
 # ---------------------------------------------------------------------------
 
 ScoutEventType = Literal[
@@ -577,6 +577,8 @@ ScoutEventType = Literal[
     "two_pt_miss",
     "three_pt_make",
     "three_pt_miss",
+    "ft_make",
+    "ft_miss",
     "offensive_rebound",
     "defensive_rebound",
     "turnover",
@@ -584,6 +586,27 @@ ScoutEventType = Literal[
     "assist",
 ]
 TeamSide = Literal["team_a", "team_b"]
+FocusTargetTeam = Literal["both", "team_a", "team_b"]
+
+
+class ScoutFocusTemplateCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=140)
+    description: str = Field(default="", max_length=260)
+    prompt_instructions: str = Field(default="", max_length=1200)
+    default_enabled: bool = False
+
+
+class ScoutFocusTemplateOut(BaseModel):
+    id: str
+    slug: str
+    name: str
+    description: str
+    prompt_instructions: str
+    is_builtin: bool
+    default_enabled: bool
+    sort_order: int
+
+    model_config = {"from_attributes": True}
 
 
 class HudlStreamVariant(BaseModel):
@@ -626,7 +649,7 @@ class OpponentScoutEvent(BaseModel):
     event_type: ScoutEventType
     player_jersey: str = Field(
         default="",
-        description="Digits-only jersey number (e.g. '14', '0', '00'). CRITICAL for all three_pt_make and three_pt_miss events.",
+        description="Digits-only jersey number (e.g. '14', '0', '00'). Populate whenever readable, especially on 3PT shots, scoring plays, and rebounds.",
     )
     jersey_color_seen: str = Field(
         default="",
@@ -636,8 +659,33 @@ class OpponentScoutEvent(BaseModel):
     description: str = Field(default="", description="Brief 1-sentence play description.")
 
 
+class DefenseSchemeObservation(BaseModel):
+    timestamp: str = Field(..., description="Timestamp MM:SS when defensive alignment/press is observed.")
+    timestamp_sec: float = 0.0
+    team: TeamSide = Field(..., description="Defending team running this scheme (team_a or team_b).")
+    scheme_name: str = Field(
+        ...,
+        description="Canonical defense name (e.g., 'Man-to-Man', '2-3 Zone', '3-2 Zone', '1-3-1 Zone', '2-2-1 Press', '1-2-2 Press', 'Full-Court Man Press', 'Box-and-1').",
+    )
+    trigger_or_context: str = Field(
+        default="",
+        description="Context or trigger (e.g., 'After made free throw', 'Half-court base', 'BLOB defense', 'Switches ball screens').",
+    )
+    notes: str = Field(default="", description="Brief tactical detail on how they execute the defense.")
+
+
+class FocusObservation(BaseModel):
+    timestamp: str = Field(..., description="Timestamp MM:SS of the observed action.")
+    timestamp_sec: float = 0.0
+    team: TeamSide = Field(..., description="team_a or team_b")
+    focus_key: str = Field(..., description="Focus slug or 'custom_notes' matching the requested focus topic.")
+    observation: str = Field(..., description="Concise film-backed observation including jersey #s when visible.")
+
+
 class OpponentWatcherWindowOutput(BaseModel):
     events: list[OpponentScoutEvent] = Field(default_factory=list)
+    defense_observations: list[DefenseSchemeObservation] = Field(default_factory=list)
+    focus_observations: list[FocusObservation] = Field(default_factory=list)
     team_a_observed_color: str = ""
     team_b_observed_color: str = ""
     window_notes: str = ""
@@ -652,6 +700,43 @@ class ThreePointShooterStat(BaseModel):
     miss_timestamps: list[str] = Field(default_factory=list)
 
 
+class TopScorerStat(BaseModel):
+    jersey_number: str
+    points: int
+    two_pt_made: int = 0
+    two_pt_attempted: int = 0
+    three_pt_made: int = 0
+    three_pt_attempted: int = 0
+    ft_made: int = 0
+    ft_attempted: int = 0
+    scoring_timestamps: list[str] = Field(default_factory=list)
+
+
+class TopRebounderStat(BaseModel):
+    jersey_number: str
+    total_rebounds: int
+    offensive_rebounds: int = 0
+    defensive_rebounds: int = 0
+    rebound_timestamps: list[str] = Field(default_factory=list)
+
+
+class DefenseSchemeSummary(BaseModel):
+    scheme_name: str
+    occurrences: int
+    estimated_share_pct: float
+    timestamps: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class FocusFinding(BaseModel):
+    focus_key: str = Field(..., description="Slug of the focus module or 'custom_notes'.")
+    focus_title: str = Field(..., description="Human-readable heading for this focus.")
+    summary: str = Field(..., description="Concise coaching takeaway for this focus.")
+    team_a_notes: list[str] = Field(default_factory=list, description="Film-backed bullets for Team A with [MM:SS] timestamps.")
+    team_b_notes: list[str] = Field(default_factory=list, description="Film-backed bullets for Team B with [MM:SS] timestamps.")
+    timestamps: list[str] = Field(default_factory=list, description="Key [MM:SS] timestamps for this focus.")
+
+
 class TeamBoxStats(BaseModel):
     team_key: TeamSide
     team_name: str
@@ -662,6 +747,8 @@ class TeamBoxStats(BaseModel):
     three_pt_made: int = 0
     three_pt_attempted: int = 0
     three_pt_pct: float | None = None
+    ft_made: int = 0
+    ft_attempted: int = 0
     total_rebounds: int = 0
     offensive_rebounds: int = 0
     defensive_rebounds: int = 0
@@ -671,6 +758,9 @@ class TeamBoxStats(BaseModel):
     three_pt_shooters: list[ThreePointShooterStat] = Field(default_factory=list)
     unattributed_three_pt_made: int = 0
     unattributed_three_pt_attempted: int = 0
+    top_scorers: list[TopScorerStat] = Field(default_factory=list)
+    top_rebounders: list[TopRebounderStat] = Field(default_factory=list)
+    defenses_run: list[DefenseSchemeSummary] = Field(default_factory=list)
 
 
 class OpponentScoutingBriefOutput(BaseModel):
@@ -679,15 +769,23 @@ class OpponentScoutingBriefOutput(BaseModel):
     team_b_tendencies: list[str] = Field(default_factory=list, description="2-4 concise observations on Team B.")
     perimeter_threat_notes: list[str] = Field(
         default_factory=list,
-        description="Specific closeout/scouting notes calling out identified 3PT shooters by jersey # and team.",
+        description="Specific closeout/scouting notes calling out identified 3PT shooters by jersey # and team (when 3PT Shooters focus is enabled).",
     )
-    game_plan_keys: list[str] = Field(default_factory=list, description="3 concrete defensive/offensive keys for facing these teams.")
+    game_plan_keys: list[str] = Field(default_factory=list, description="3 concrete defensive/offensive keys for facing the scouted team(s).")
+    focus_findings: list[FocusFinding] = Field(
+        default_factory=list,
+        description="Dedicated film-backed answers for each selected tactical/custom focus and general focus notes.",
+    )
 
 
 class OpponentScoutReportOutput(BaseModel):
     team_a: TeamBoxStats
     team_b: TeamBoxStats
     scouting_brief: OpponentScoutingBriefOutput
+    focus_target_team: FocusTargetTeam = "both"
+    selected_focus_keys: list[str] = Field(default_factory=list)
+    selected_focus_labels: list[str] = Field(default_factory=list)
+    custom_focus_notes: str = ""
     total_events_logged: int = 0
     windows_analyzed: int = 0
 
@@ -702,6 +800,15 @@ class OpponentScoutCreate(BaseModel):
     team_b_color: str = ""
     start_ts: str = ""
     end_ts: str = ""
+    focus_target_team: FocusTargetTeam = "both"
+    selected_focuses: list[str] | None = None
+    custom_focus_notes: str = ""
+
+
+class OpponentScoutFocusUpdate(BaseModel):
+    focus_target_team: FocusTargetTeam = "both"
+    selected_focuses: list[str] = Field(default_factory=list)
+    custom_focus_notes: str = ""
 
 
 class OpponentScoutEventsUpdate(BaseModel):
@@ -719,6 +826,8 @@ class OpponentScoutListItem(BaseModel):
     progress_pct: int
     execution_mode: str
     duration_sec: float
+    focus_target_team: str = "both"
+    selected_focuses: list[str] = Field(default_factory=list)
     team_a_two_pt_pct: float | None = None
     team_a_three_pt_pct: float | None = None
     team_b_two_pt_pct: float | None = None
@@ -740,6 +849,9 @@ class OpponentScoutDetailOut(BaseModel):
     team_b_color: str
     start_ts: str
     end_ts: str
+    focus_target_team: str = "both"
+    selected_focuses_json: list[str] | None = None
+    custom_focus_notes: str = ""
     video_filename: str
     gcs_uri: str
     duration_sec: float

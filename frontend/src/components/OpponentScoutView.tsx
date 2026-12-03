@@ -10,22 +10,29 @@ import {
   ExternalLink,
   FolderUp,
   Link2,
+  Lock,
   Plus,
   RefreshCw,
   Save,
   Search,
+  Shield,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Trophy,
   Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AppSettings,
+  FocusFinding,
+  FocusTargetTeam,
   HudlStreamInspectResponse,
   OpponentScoutDetail,
   OpponentScoutEvent,
   OpponentScoutListItem,
   ScoutEventType,
+  ScoutFocusTemplate,
   TeamBoxStats,
   TeamSide,
 } from '../types';
@@ -37,12 +44,26 @@ interface Props {
 }
 
 const RUNNING_STATUSES = ['queued', 'fetching_stream', 'watching', 'aggregating', 'synthesizing'];
+const CORE_3_FOCUSES = ['three_pt_shooters', 'top_scorers', 'defenses_run'];
+
+const ALWAYS_ON_STATS = [
+  '2PT %',
+  '3PT %',
+  'Total Rebounds',
+  'Offensive Rebounds',
+  'Defensive Rebounds',
+  'Assists',
+  'Steals',
+  'Turnovers',
+];
 
 const EVENT_LABELS: Record<ScoutEventType, string> = {
   two_pt_make: '2PT Make',
   two_pt_miss: '2PT Miss',
   three_pt_make: '3PT Make',
   three_pt_miss: '3PT Miss',
+  ft_make: 'FT Make',
+  ft_miss: 'FT Miss',
   offensive_rebound: 'Off. Rebound',
   defensive_rebound: 'Def. Rebound',
   turnover: 'Turnover',
@@ -72,14 +93,21 @@ function shooterPctBadgeClass(pct: number): string {
   return 'grade-df';
 }
 
+function teamInScope(teamKey: TeamSide, scope: FocusTargetTeam | undefined): boolean {
+  if (!scope || scope === 'both') return true;
+  return scope === teamKey;
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Sub-Panels for Scout Report Sections
+// ---------------------------------------------------------------------------
+
 function ShooterPanel({ stats }: { stats: TeamBoxStats }) {
   return (
     <div className="panel" style={{ marginTop: 0 }}>
       <div className="panel-header" style={{ marginBottom: 12 }}>
         <div>
-          <h3 className="panel-title">
-            {stats.team_name} — 3PT Shooters
-          </h3>
+          <h3 className="panel-title">{stats.team_name} — 3PT Shooters</h3>
           <p className="panel-subtitle">
             Players with at least 1 made 3-pointer • Team 3PT:{' '}
             <strong className="mono">
@@ -147,9 +175,582 @@ function ShooterPanel({ stats }: { stats: TeamBoxStats }) {
   );
 }
 
+function TopScorersPanel({ stats }: { stats: TeamBoxStats }) {
+  const scorers = stats.top_scorers || [];
+  return (
+    <div className="panel" style={{ marginTop: 0 }}>
+      <div className="panel-header" style={{ marginBottom: 12 }}>
+        <div>
+          <h3 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Trophy size={16} color="var(--accent)" /> {stats.team_name} — Top 2 Scorers
+          </h3>
+          <p className="panel-subtitle">Exact points computed from 2PT (×2), 3PT (×3), and Free Throws (×1).</p>
+        </div>
+        {stats.jersey_color && <span className="tag">{stats.jersey_color}</span>}
+      </div>
+
+      {scorers.length === 0 ? (
+        <div className="callout" style={{ fontSize: 13 }}>
+          <span>No scorers attributed by jersey # on film.</span>
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Player #</th>
+                <th>PTS</th>
+                <th>2PT</th>
+                <th>3PT</th>
+                <th>FT</th>
+                <th>Timestamps</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scorers.map((sc) => (
+                <tr key={`${stats.team_key}-sc-${sc.jersey_number}`}>
+                  <td>
+                    <span className="grade-badge grade-na mono" style={{ fontSize: 14 }}>
+                      #{sc.jersey_number}
+                    </span>
+                  </td>
+                  <td>
+                    <span className="grade-badge grade-a mono" style={{ fontSize: 14 }}>
+                      {sc.points} PTS
+                    </span>
+                  </td>
+                  <td className="mono">
+                    {sc.two_pt_made}/{sc.two_pt_attempted}
+                  </td>
+                  <td className="mono">
+                    {sc.three_pt_made}/{sc.three_pt_attempted}
+                  </td>
+                  <td className="mono">
+                    {sc.ft_made}/{sc.ft_attempted}
+                  </td>
+                  <td>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {sc.scoring_timestamps.slice(0, 5).map((ts, i) => (
+                        <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
+                          {ts}
+                        </span>
+                      ))}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DefensesRunPanel({ stats }: { stats: TeamBoxStats }) {
+  const defenses = stats.defenses_run || [];
+  return (
+    <div className="panel" style={{ marginTop: 0 }}>
+      <div className="panel-header" style={{ marginBottom: 12 }}>
+        <div>
+          <h3 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Shield size={16} color="var(--accent)" /> {stats.team_name} — Defenses Run
+          </h3>
+          <p className="panel-subtitle">Observed half-court &amp; full-court defensive schemes with usage share.</p>
+        </div>
+        {stats.jersey_color && <span className="tag">{stats.jersey_color}</span>}
+      </div>
+
+      {defenses.length === 0 ? (
+        <div className="callout" style={{ fontSize: 13 }}>
+          <span>No defensive schemes logged for {stats.team_name}.</span>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {defenses.map((d) => (
+            <div
+              key={`${stats.team_key}-def-${d.scheme_name}`}
+              style={{
+                border: '1px solid var(--border-subtle)',
+                borderRadius: 'var(--radius-sm)',
+                padding: '12px 14px',
+                background: 'var(--bg-canvas)',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                <strong style={{ fontSize: 14.5 }}>{d.scheme_name}</strong>
+                <span className="tag tag-accent mono">
+                  {d.estimated_share_pct.toFixed(0)}% ({d.occurrences} {d.occurrences === 1 ? 'possession' : 'possessions'})
+                </span>
+              </div>
+              <div className="progress-track" style={{ height: 6, marginBottom: 8 }}>
+                <div className="progress-fill" style={{ width: `${Math.min(100, Math.max(6, d.estimated_share_pct))}%` }} />
+              </div>
+              {d.notes.length > 0 && (
+                <ul style={{ margin: '0 0 8px', paddingLeft: 18, fontSize: 13, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  {d.notes.map((n, i) => (
+                    <li key={i}>{n}</li>
+                  ))}
+                </ul>
+              )}
+              {d.timestamps.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                  {d.timestamps.slice(0, 8).map((ts, i) => (
+                    <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
+                      {ts}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TopReboundersPanel({ stats }: { stats: TeamBoxStats }) {
+  const rebs = stats.top_rebounders || [];
+  return (
+    <div className="panel" style={{ marginTop: 0 }}>
+      <div className="panel-header" style={{ marginBottom: 12 }}>
+        <div>
+          <h3 className="panel-title">{stats.team_name} — Top Rebounders</h3>
+          <p className="panel-subtitle">
+            Team Rebounds:{' '}
+            <strong className="mono">
+              {stats.total_rebounds} ({stats.offensive_rebounds} OFF / {stats.defensive_rebounds} DEF)
+            </strong>
+          </p>
+        </div>
+        {stats.jersey_color && <span className="tag">{stats.jersey_color}</span>}
+      </div>
+
+      {rebs.length === 0 ? (
+        <div className="callout" style={{ fontSize: 13 }}>
+          <span>No individual rebounders attributed by jersey # on film.</span>
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Player #</th>
+                <th>Total REB</th>
+                <th>OFF</th>
+                <th>DEF</th>
+                <th>Timestamps</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rebs.map((rb) => (
+                <tr key={`${stats.team_key}-rb-${rb.jersey_number}`}>
+                  <td>
+                    <span className="grade-badge grade-na mono" style={{ fontSize: 14 }}>
+                      #{rb.jersey_number}
+                    </span>
+                  </td>
+                  <td className="mono" style={{ fontWeight: 700 }}>
+                    {rb.total_rebounds}
+                  </td>
+                  <td className="mono">{rb.offensive_rebounds}</td>
+                  <td className="mono">{rb.defensive_rebounds}</td>
+                  <td>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {rb.rebound_timestamps.slice(0, 5).map((ts, i) => (
+                        <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
+                          {ts}
+                        </span>
+                      ))}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FocusFindingsPanel({
+  findings,
+  teamAName,
+  teamBName,
+}: {
+  findings: FocusFinding[];
+  teamAName: string;
+  teamBName: string;
+}) {
+  if (!findings.length) return null;
+  return (
+    <section className="panel" style={{ marginTop: 18 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">Tactical &amp; Custom Focus Findings</h2>
+          <p className="panel-subtitle">Film-backed observations answering your selected focuses and custom instructions.</p>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        {findings.map((f, idx) => (
+          <div
+            key={`${f.focus_key}-${idx}`}
+            style={{
+              border: '1px solid var(--border-subtle)',
+              borderRadius: 'var(--radius-md)',
+              padding: '15px 18px',
+              background: 'var(--bg-canvas)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 6 }}>
+              <strong style={{ fontSize: 15 }}>{f.focus_title}</strong>
+              {f.timestamps.length > 0 && (
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                  {f.timestamps.slice(0, 6).map((ts, i) => (
+                    <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
+                      {ts}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            {f.summary && <p style={{ margin: '0 0 10px', fontSize: 13.5, color: 'var(--text-secondary)' }}>{f.summary}</p>}
+            {(f.team_a_notes.length > 0 || f.team_b_notes.length > 0) && (
+              <div className="form-grid" style={{ gap: 14 }}>
+                {f.team_a_notes.length > 0 && (
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', marginBottom: 5 }}>
+                      {teamAName}
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {f.team_a_notes.map((n, i) => (
+                        <li key={i}>{n}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {f.team_b_notes.length > 0 && (
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', marginBottom: 5 }}>
+                      {teamBName}
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {f.team_b_notes.map((n, i) => (
+                        <li key={i}>{n}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Configurable Focus Picker (Create Form & Edit/Re-Run Drawer)
+// ---------------------------------------------------------------------------
+
+interface FocusPickerProps {
+  templates: ScoutFocusTemplate[];
+  selectedSlugs: string[];
+  onChangeSelected: (slugs: string[]) => void;
+  targetTeam: FocusTargetTeam;
+  onChangeTargetTeam: (target: FocusTargetTeam) => void;
+  teamAName: string;
+  teamBName: string;
+  customNotes: string;
+  onChangeCustomNotes: (notes: string) => void;
+  onCreateTemplate: (name: string, promptInstructions: string) => Promise<void>;
+  onDeleteTemplate: (templateId: string, slug: string) => Promise<void>;
+}
+
+function FocusPicker({
+  templates,
+  selectedSlugs,
+  onChangeSelected,
+  targetTeam,
+  onChangeTargetTeam,
+  teamAName,
+  teamBName,
+  customNotes,
+  onChangeCustomNotes,
+  onCreateTemplate,
+  onDeleteTemplate,
+}: FocusPickerProps) {
+  const [showNewForm, setShowNewForm] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newPrompt, setNewPrompt] = useState('');
+  const [savingNew, setSavingNew] = useState(false);
+
+  const selectedSet = useMemo(() => new Set(selectedSlugs), [selectedSlugs]);
+
+  function toggleSlug(slug: string) {
+    if (selectedSet.has(slug)) {
+      onChangeSelected(selectedSlugs.filter((s) => s !== slug));
+    } else {
+      onChangeSelected([...selectedSlugs, slug]);
+    }
+  }
+
+  async function handleSaveCustomTemplate() {
+    if (!newName.trim()) return;
+    setSavingNew(true);
+    try {
+      await onCreateTemplate(newName.trim(), newPrompt.trim());
+      setNewName('');
+      setNewPrompt('');
+      setShowNewForm(false);
+    } finally {
+      setSavingNew(false);
+    }
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* Always-On General Stats Banner */}
+      <div
+        style={{
+          border: '1px solid var(--border-subtle)',
+          borderLeft: '4px solid var(--accent)',
+          borderRadius: 'var(--radius-md)',
+          padding: '12px 15px',
+          background: 'var(--bg-warm-tint)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+          <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
+            <Lock size={14} color="var(--accent)" /> General Team Stats — Always Included (Both Teams)
+          </strong>
+          <span className="tag tag-accent">Default On</span>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {ALWAYS_ON_STATS.map((stat) => (
+            <span key={stat} className="tag" style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}>
+              {stat}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {/* Target Team Scope + Quick Presets */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--text-secondary)' }}>Extra Focuses Target:</span>
+          <div className="segmented" role="tablist" aria-label="Focus Target Team">
+            <button
+              type="button"
+              className={targetTeam === 'both' ? 'active' : ''}
+              onClick={() => onChangeTargetTeam('both')}
+            >
+              Both Teams
+            </button>
+            <button
+              type="button"
+              className={targetTeam === 'team_a' ? 'active' : ''}
+              onClick={() => onChangeTargetTeam('team_a')}
+            >
+              {teamAName.trim() || 'Team A'}
+            </button>
+            <button
+              type="button"
+              className={targetTeam === 'team_b' ? 'active' : ''}
+              onClick={() => onChangeTargetTeam('team_b')}
+            >
+              {teamBName.trim() || 'Team B'}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => onChangeSelected(CORE_3_FOCUSES.filter((s) => templates.some((t) => t.slug === s)))}
+          >
+            Core 3
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => onChangeSelected(templates.map((t) => t.slug))}
+          >
+            Select All
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => onChangeSelected([])}
+          >
+            General Stats Only
+          </button>
+        </div>
+      </div>
+
+      {/* Selectable Focus Checkboxes Grid */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(270px, 1fr))',
+          gap: 10,
+        }}
+      >
+        {templates.map((tpl) => {
+          const checked = selectedSet.has(tpl.slug);
+          return (
+            <label
+              key={tpl.id}
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 10,
+                padding: '12px 13px',
+                borderRadius: 'var(--radius-md)',
+                border: checked ? '1.5px solid var(--accent)' : '1px solid var(--border-subtle)',
+                background: checked ? 'var(--accent-soft)' : 'var(--bg-canvas)',
+                cursor: 'pointer',
+                transition: 'border-color 140ms ease, background 140ms ease',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={() => toggleSlug(tpl.slug)}
+                style={{ marginTop: 3, accentColor: 'var(--accent)' }}
+              />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <span style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--text-primary)' }}>{tpl.name}</span>
+                  {!tpl.is_builtin && (
+                    <button
+                      type="button"
+                      className="btn btn-danger-ghost btn-sm"
+                      style={{ padding: '2px 5px' }}
+                      title="Delete saved custom focus"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void onDeleteTemplate(tpl.id, tpl.slug);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                </div>
+                {tpl.description && (
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 3, lineHeight: 1.4 }}>
+                    {tpl.description}
+                  </div>
+                )}
+                {!tpl.is_builtin && (
+                  <span className="tag" style={{ marginTop: 5, fontSize: 10.5 }}>
+                    Saved Custom Focus
+                  </span>
+                )}
+              </div>
+            </label>
+          );
+        })}
+      </div>
+
+      {/* Inline "+ New Saved Focus" Reusable Builder */}
+      <div>
+        {!showNewForm ? (
+          <button
+            id="btn-new-saved-focus"
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setShowNewForm(true)}
+          >
+            <Plus size={14} /> New Saved Focus (Reusable for Future Scouts)
+          </button>
+        ) : (
+          <div
+            style={{
+              border: '1px solid var(--border-strong)',
+              borderRadius: 'var(--radius-md)',
+              padding: 14,
+              background: 'var(--bg-canvas)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ fontWeight: 700, fontSize: 13.5 }}>Save a Reusable Custom Scout Focus</div>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="new-focus-name">Focus Name</label>
+                <input
+                  id="new-focus-name"
+                  className="input"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="e.g., BLOB & SLOB Plays"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="new-focus-prompt">What Should the AI Watch For?</label>
+                <input
+                  id="new-focus-prompt"
+                  className="input"
+                  value={newPrompt}
+                  onChange={(e) => setNewPrompt(e.target.value)}
+                  placeholder="e.g., Chart baseline/sideline inbound formations, primary cutters, and who inbounds."
+                />
+              </div>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                id="btn-save-custom-focus"
+                type="button"
+                className="btn btn-dark btn-sm"
+                disabled={savingNew || !newName.trim()}
+                onClick={handleSaveCustomTemplate}
+              >
+                <Save size={14} /> {savingNew ? 'Saving…' : 'Save & Select Focus'}
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowNewForm(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* General Free-Text Focus Notes Box */}
+      <div className="field">
+        <label htmlFor="scout-custom-focus-notes">Other Focuses / Specific Questions for This Game (Optional)</label>
+        <textarea
+          id="scout-custom-focus-notes"
+          className="textarea"
+          value={customNotes}
+          onChange={(e) => onChangeCustomNotes(e.target.value)}
+          placeholder="e.g., Watch how they guard high ball screens, whether #14 can finish with their left hand, and who handles the ball against full-court pressure..."
+        />
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Main OpponentScoutView Component
+// ---------------------------------------------------------------------------
+
 export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
   const [activeScoutId, setActiveScoutId] = useState<string | null>(null);
   const [detail, setDetail] = useState<OpponentScoutDetail | null>(null);
+
+  // Reusable Scout Focus Library
+  const [focusTemplates, setFocusTemplates] = useState<ScoutFocusTemplate[]>([]);
+  const [selectedFocuses, setSelectedFocuses] = useState<string[]>(CORE_3_FOCUSES);
+  const [focusTargetTeam, setFocusTargetTeam] = useState<FocusTargetTeam>('both');
+  const [customFocusNotes, setCustomFocusNotes] = useState('');
 
   // Create form state
   const [hudlUrl, setHudlUrl] = useState('');
@@ -172,10 +773,35 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
   const [publishing, setPublishing] = useState(false);
   const [publishMsg, setPublishMsg] = useState<{ text: string; url?: string } | null>(null);
   const [eventTeamFilter, setEventTeamFilter] = useState<'all' | TeamSide>('all');
-  const [eventCatFilter, setEventCatFilter] = useState<'all' | '3pt' | '2pt' | 'reb' | 'tov_stl' | 'ast'>('all');
+  const [eventCatFilter, setEventCatFilter] = useState<'all' | '3pt' | '2pt' | 'ft' | 'reb' | 'tov_stl' | 'ast'>('all');
   const [editMode, setEditMode] = useState(false);
   const [draftEvents, setDraftEvents] = useState<OpponentScoutEvent[]>([]);
   const [savingEvents, setSavingEvents] = useState(false);
+
+  // Edit Focuses & Re-Run drawer state in Detail view
+  const [editingFocuses, setEditingFocuses] = useState(false);
+  const [editFocusSlugs, setEditFocusSlugs] = useState<string[]>([]);
+  const [editFocusTarget, setEditFocusTarget] = useState<FocusTargetTeam>('both');
+  const [editFocusNotes, setEditFocusNotes] = useState('');
+  const [savingFocuses, setSavingFocuses] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listScoutFocusTemplates()
+      .then((list) => {
+        if (cancelled) return;
+        setFocusTemplates(list);
+        const defaults = list.filter((t) => t.default_enabled).map((t) => t.slug);
+        if (defaults.length > 0) {
+          setSelectedFocuses(defaults);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadDetail = useCallback(
     async (id: string) => {
@@ -196,6 +822,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     setDetailError('');
     setPublishMsg(null);
     setEditMode(false);
+    setEditingFocuses(false);
     setDetail(null);
     setActiveScoutId(id);
   }
@@ -206,6 +833,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     setDetailError('');
     setPublishMsg(null);
     setEditMode(false);
+    setEditingFocuses(false);
   }
 
   useEffect(() => {
@@ -240,6 +868,28 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
       return () => clearInterval(timer);
     }
   }, [activeScoutId, detailStatus, loadDetail]);
+
+  async function handleCreateFocusTemplate(name: string, promptInstructions: string, applyToEdit = false) {
+    const created = await api.createScoutFocusTemplate({
+      name,
+      description: promptInstructions || name,
+      prompt_instructions: promptInstructions || name,
+      default_enabled: false,
+    });
+    setFocusTemplates((prev) => [...prev, created]);
+    if (applyToEdit) {
+      setEditFocusSlugs((prev) => (prev.includes(created.slug) ? prev : [...prev, created.slug]));
+    } else {
+      setSelectedFocuses((prev) => (prev.includes(created.slug) ? prev : [...prev, created.slug]));
+    }
+  }
+
+  async function handleDeleteFocusTemplate(templateId: string, slug: string) {
+    await api.deleteScoutFocusTemplate(templateId);
+    setFocusTemplates((prev) => prev.filter((t) => t.id !== templateId));
+    setSelectedFocuses((prev) => prev.filter((s) => s !== slug));
+    setEditFocusSlugs((prev) => prev.filter((s) => s !== slug));
+  }
 
   async function handleInspectStream() {
     if (!hudlUrl.trim()) {
@@ -287,6 +937,9 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
         team_b_color: teamBColor.trim(),
         start_ts: startTs.trim(),
         end_ts: endTs.trim(),
+        focus_target_team: focusTargetTeam,
+        selected_focuses: selectedFocuses,
+        custom_focus_notes: customFocusNotes.trim(),
       });
 
       if (localFile) {
@@ -307,8 +960,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     e.stopPropagation();
     await api.deleteOpponentScout(id);
     if (activeScoutId === id) {
-      setActiveScoutId(null);
-      setDetail(null);
+      closeScoutDetail();
     }
     onRefresh();
   }
@@ -318,6 +970,39 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     setDetailError('');
     await api.runOpponentScout(detail.id);
     await loadDetail(detail.id);
+  }
+
+  function openEditFocuses() {
+    if (!detail) return;
+    const current =
+      detail.selected_focuses_json ??
+      detail.report_json?.selected_focus_keys ??
+      ['three_pt_shooters'];
+    setEditFocusSlugs([...current]);
+    setEditFocusTarget(detail.focus_target_team || detail.report_json?.focus_target_team || 'both');
+    setEditFocusNotes(detail.custom_focus_notes || detail.report_json?.custom_focus_notes || '');
+    setEditingFocuses(true);
+  }
+
+  async function handleSaveFocusesAndRerun() {
+    if (!detail) return;
+    setSavingFocuses(true);
+    setDetailError('');
+    try {
+      await api.updateOpponentScoutFocuses(detail.id, {
+        focus_target_team: editFocusTarget,
+        selected_focuses: editFocusSlugs,
+        custom_focus_notes: editFocusNotes.trim(),
+      });
+      await api.runOpponentScout(detail.id);
+      setEditingFocuses(false);
+      await loadDetail(detail.id);
+      onRefresh();
+    } catch (e) {
+      setDetailError(e instanceof Error ? e.message : 'Failed to update focuses & re-run');
+    } finally {
+      setSavingFocuses(false);
+    }
   }
 
   async function handlePublishDrive() {
@@ -382,12 +1067,19 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
         if (eventTeamFilter !== 'all' && ev.team !== eventTeamFilter) return false;
         if (eventCatFilter === '3pt') return ev.event_type === 'three_pt_make' || ev.event_type === 'three_pt_miss';
         if (eventCatFilter === '2pt') return ev.event_type === 'two_pt_make' || ev.event_type === 'two_pt_miss';
+        if (eventCatFilter === 'ft') return ev.event_type === 'ft_make' || ev.event_type === 'ft_miss';
         if (eventCatFilter === 'reb') return ev.event_type === 'offensive_rebound' || ev.event_type === 'defensive_rebound';
         if (eventCatFilter === 'tov_stl') return ev.event_type === 'turnover' || ev.event_type === 'steal';
         if (eventCatFilter === 'ast') return ev.event_type === 'assist';
         return true;
       });
   }, [editMode, draftEvents, detail?.events_json, eventTeamFilter, eventCatFilter]);
+
+  const templateNameBySlug = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const t of focusTemplates) map[t.slug] = t.name;
+    return map;
+  }, [focusTemplates]);
 
   // -------------------------------------------------------------------------
   // Detail View
@@ -411,6 +1103,13 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
     const teamA = report?.team_a;
     const teamB = report?.team_b;
     const brief = report?.scouting_brief;
+    const activeKeys = new Set(
+      report?.selected_focus_keys ?? detail.selected_focuses_json ?? ['three_pt_shooters'],
+    );
+    const activeTarget: FocusTargetTeam = report?.focus_target_team || detail.focus_target_team || 'both';
+    const focusLabels =
+      report?.selected_focus_labels ||
+      (detail.selected_focuses_json || []).map((slug) => templateNameBySlug[slug] || slug);
 
     const statRows =
       teamA && teamB
@@ -473,7 +1172,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
             type="button"
             className="btn btn-ghost btn-sm"
             onClick={() => {
-              setActiveScoutId(null);
+              closeScoutDetail();
               onRefresh();
             }}
           >
@@ -493,6 +1192,11 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                   Clip: {detail.start_ts || '00:00'}–{detail.end_ts || 'End'}
                 </span>
               )}
+              {activeTarget !== 'both' && (
+                <span className="tag">
+                  Focus Target: {activeTarget === 'team_a' ? detail.team_a_name : detail.team_b_name}
+                </span>
+              )}
             </div>
             <h1>{detail.title}</h1>
             <p>
@@ -510,6 +1214,17 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                 </>
               )}
             </p>
+            {focusLabels.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                <span className="tag">General Stats</span>
+                {focusLabels.map((lbl) => (
+                  <span key={lbl} className="tag tag-accent">
+                    {lbl}
+                  </span>
+                ))}
+                {detail.custom_focus_notes && <span className="tag">+ Custom Note</span>}
+              </div>
+            )}
           </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -518,16 +1233,15 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                 Delete Video (Free Disk)
               </button>
             )}
+            <button type="button" className="btn btn-secondary" onClick={openEditFocuses} disabled={isRunning}>
+              <SlidersHorizontal size={15} /> Edit Focuses
+            </button>
             <button type="button" className="btn btn-secondary" onClick={handleRerun} disabled={isRunning}>
               <RefreshCw size={15} /> Re-Run Scout
             </button>
             {report && (
               <>
-                <a
-                  href={`/api/opponent-scouts/${detail.id}/export-csv`}
-                  className="btn btn-secondary"
-                  download
-                >
+                <a href={`/api/opponent-scouts/${detail.id}/export-csv`} className="btn btn-secondary" download>
                   <Download size={15} /> Export CSV
                 </a>
                 <button
@@ -542,6 +1256,46 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
             )}
           </div>
         </div>
+
+        {/* Inline Edit Focuses & Re-Run Drawer */}
+        {editingFocuses && (
+          <section className="panel" style={{ marginBottom: 18, borderColor: 'var(--accent)' }}>
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Edit Scout Focuses &amp; Re-Run</h2>
+                <p className="panel-subtitle">
+                  Change which focuses to chart for this game—reuses your already-staged video cache when available.
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingFocuses(false)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleSaveFocusesAndRerun}
+                  disabled={savingFocuses}
+                >
+                  <RefreshCw size={14} /> {savingFocuses ? 'Starting Re-Run…' : 'Save Focuses & Re-Run'}
+                </button>
+              </div>
+            </div>
+            <FocusPicker
+              templates={focusTemplates}
+              selectedSlugs={editFocusSlugs}
+              onChangeSelected={setEditFocusSlugs}
+              targetTeam={editFocusTarget}
+              onChangeTargetTeam={setEditFocusTarget}
+              teamAName={detail.team_a_name}
+              teamBName={detail.team_b_name}
+              customNotes={editFocusNotes}
+              onChangeCustomNotes={setEditFocusNotes}
+              onCreateTemplate={(name, prompt) => handleCreateFocusTemplate(name, prompt, true)}
+              onDeleteTemplate={handleDeleteFocusTemplate}
+            />
+          </section>
+        )}
 
         {(detailError || detail.status === 'failed' || detail.error_message) && (
           <div className="callout callout-danger" style={{ marginBottom: 16 }}>
@@ -590,18 +1344,16 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
 
         {report && teamA && teamB && (
           <>
-            {/* Two-Team General Stats Comparison */}
+            {/* Always-On General Team Stats Comparison */}
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <h2 className="panel-title">Team Stats Comparison</h2>
+                  <h2 className="panel-title">General Team Stats Comparison</h2>
                   <p className="panel-subtitle">
-                    Calculated deterministically from {report.total_events_logged} charted film events across both teams.
+                    Always charted for both teams from {report.total_events_logged} film events.
                   </p>
                 </div>
-                <span className="tag mono">
-                  {teamA.three_pt_shooters.length + teamB.three_pt_shooters.length} 3PT Shooters Identified
-                </span>
+                <span className="tag mono">General Stats (Both Teams)</span>
               </div>
 
               <div className="table-wrap">
@@ -636,32 +1388,99 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
               </div>
             </section>
 
-            {/* 3-Point Shooters (1+ Made 3PT) for EACH Team */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
-                gap: 18,
-                marginTop: 18,
-              }}
-            >
-              <ShooterPanel stats={teamA} />
-              <ShooterPanel stats={teamB} />
-            </div>
+            {/* Focus: Identify 3PT Shooters */}
+            {activeKeys.has('three_pt_shooters') && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+                  gap: 18,
+                  marginTop: 18,
+                }}
+              >
+                {teamInScope('team_a', activeTarget) && <ShooterPanel stats={teamA} />}
+                {teamInScope('team_b', activeTarget) && <ShooterPanel stats={teamB} />}
+              </div>
+            )}
+
+            {/* Focus: Top 2 Scorers */}
+            {activeKeys.has('top_scorers') && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+                  gap: 18,
+                  marginTop: 18,
+                }}
+              >
+                {teamInScope('team_a', activeTarget) && <TopScorersPanel stats={teamA} />}
+                {teamInScope('team_b', activeTarget) && <TopScorersPanel stats={teamB} />}
+              </div>
+            )}
+
+            {/* Focus: Defenses Run */}
+            {activeKeys.has('defenses_run') && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+                  gap: 18,
+                  marginTop: 18,
+                }}
+              >
+                {teamInScope('team_a', activeTarget) && <DefensesRunPanel stats={teamA} />}
+                {teamInScope('team_b', activeTarget) && <DefensesRunPanel stats={teamB} />}
+              </div>
+            )}
+
+            {/* Focus: Top Rebounders */}
+            {activeKeys.has('top_rebounders') && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+                  gap: 18,
+                  marginTop: 18,
+                }}
+              >
+                {teamInScope('team_a', activeTarget) && <TopReboundersPanel stats={teamA} />}
+                {teamInScope('team_b', activeTarget) && <TopReboundersPanel stats={teamB} />}
+              </div>
+            )}
+
+            {/* Focus: Tactical & Custom Focus Findings (Offensive Sets, Transition, Ball Handlers, Custom Saved & Free-Text) */}
+            {brief?.focus_findings && brief.focus_findings.length > 0 && (
+              <FocusFindingsPanel
+                findings={brief.focus_findings}
+                teamAName={teamA.team_name}
+                teamBName={teamB.team_name}
+              />
+            )}
 
             {/* AI Scouting Brief */}
             {brief && (
               <section className="panel" style={{ marginTop: 18 }}>
                 <div className="panel-header">
                   <div>
-                    <h2 className="panel-title">Scouting Brief &amp; Perimeter Threats</h2>
-                    <p className="panel-subtitle">Actionable game-plan notes grounded strictly in the computed box stats.</p>
+                    <h2 className="panel-title">Scouting Brief &amp; Game Plan</h2>
+                    <p className="panel-subtitle">
+                      Actionable summary grounded in the computed stats ({settings?.report_style === 'detailed' ? 'Detailed' : 'Clipboard'} style).
+                    </p>
                   </div>
                 </div>
 
                 {brief.executive_summary && (
                   <div className="coach-notes-box" style={{ marginBottom: 16 }}>
-                    <div style={{ fontWeight: 700, fontSize: 12.5, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--accent-text)', marginBottom: 4 }}>
+                    <div
+                      style={{
+                        fontWeight: 700,
+                        fontSize: 12.5,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.04em',
+                        color: 'var(--accent-text)',
+                        marginBottom: 4,
+                      }}
+                    >
                       Executive Summary
                     </div>
                     <p style={{ margin: 0 }}>{brief.executive_summary}</p>
@@ -725,7 +1544,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                 <div>
                   <h2 className="panel-title">Charted Play-by-Play Log ({filteredEvents.length})</h2>
                   <p className="panel-subtitle">
-                    Verify any shot, jersey #, or stat — edit rows to fix a jersey number and immediately recalculate percentages.
+                    Verify any shot, jersey #, or stat — edits immediately recalculate General Stats, 3PT Shooters, Top 2 Scorers, and Top Rebounders.
                   </p>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -790,6 +1609,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                   <option value="all">All Stat Events</option>
                   <option value="3pt">3PT Shots Only</option>
                   <option value="2pt">2PT Shots Only</option>
+                  <option value="ft">Free Throws Only</option>
                   <option value="reb">Rebounds Only</option>
                   <option value="tov_stl">Turnovers &amp; Steals</option>
                   <option value="ast">Assists Only</option>
@@ -867,13 +1687,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                               ))}
                             </select>
                           ) : (
-                            <span
-                              className={`tag ${
-                                ev.event_type === 'three_pt_make'
-                                  ? 'tag-accent'
-                                  : ''
-                              }`}
-                            >
+                            <span className={`tag ${ev.event_type === 'three_pt_make' ? 'tag-accent' : ''}`}>
                               {EVENT_LABELS[ev.event_type] || ev.event_type}
                             </span>
                           )}
@@ -946,12 +1760,12 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
         <div>
           <h1>Opponent Scout</h1>
           <p>
-            Watch any Hudl stream to chart both teams&apos; 2PT%, 3PT%, Rebounds (Total &amp; Offensive), Turnovers,
-            Steals, Assists, and every player who hits a 3-pointer.
+            Watch any Hudl stream to chart General Stats for both teams plus your selected scouting focuses—3PT shooters,
+            top scorers, defenses run, sets, and custom notes.
           </p>
         </div>
         <span className="tag tag-accent">
-          <Crosshair size={13} /> Two-Team Hudl Stream Charting
+          <Crosshair size={13} /> Customizable Hudl Stream Scouting
         </span>
       </div>
 
@@ -963,10 +1777,11 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
       )}
 
       <form onSubmit={handleCreateAndLaunch}>
+        {/* Section 1: Hudl Stream & Teams */}
         <section className="panel">
           <div className="panel-header">
             <div>
-              <h2 className="panel-title">1. Hudl Stream Link</h2>
+              <h2 className="panel-title">1. Hudl Stream &amp; Matchup</h2>
               <p className="panel-subtitle">
                 Paste a public <span className="mono">fan.hudl.com</span> watch link, vCloud embed link, or direct{' '}
                 <span className="mono">.m3u8</span> / MP4 URL.
@@ -1107,7 +1922,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
               </div>
             </div>
 
-            <div className="dropzone" style={{ marginBottom: 16 }}>
+            <div className="dropzone">
               <div>
                 <div style={{ fontWeight: 700, fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <Link2 size={14} /> Optional Local MP4 Upload (only needed if Hudl stream is private/paywalled)
@@ -1128,25 +1943,61 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                 />
               </label>
             </div>
+          </div>
+        </section>
 
-            <div className="cost-bar">
-              <div>
-                <div style={{ fontWeight: 700, fontSize: 14 }}>
-                  Two-Team Stats + Per-Player 3PT Shooter ID
-                </div>
-                <div style={{ fontSize: 12.5, opacity: 0.8 }}>
-                  Charts 2PT%, 3PT%, Total &amp; Offensive Rebounds, Turnovers, Steals, Assists, and every player (#) with 1+ made 3PT.
-                </div>
-              </div>
-              <button
-                id="btn-launch-opponent-scout"
-                type="submit"
-                className="btn btn-primary"
-                disabled={submitting}
-              >
-                <Crosshair size={15} /> {submitting ? 'Launching Scout…' : 'Launch Opponent Scout'}
-              </button>
+        {/* Section 2: Configurable What to Scout */}
+        <section className="panel" style={{ marginTop: 18 }}>
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">2. What to Scout</h2>
+              <p className="panel-subtitle">
+                General Stats are always included. Pick any combination of extra focuses, save custom focuses for future
+                games, or add one-off notes below.
+              </p>
             </div>
+            <span className="tag mono">
+              General Stats + {selectedFocuses.length} focus{selectedFocuses.length === 1 ? '' : 'es'}
+            </span>
+          </div>
+
+          <FocusPicker
+            templates={focusTemplates}
+            selectedSlugs={selectedFocuses}
+            onChangeSelected={setSelectedFocuses}
+            targetTeam={focusTargetTeam}
+            onChangeTargetTeam={setFocusTargetTeam}
+            teamAName={teamAName}
+            teamBName={teamBName}
+            customNotes={customFocusNotes}
+            onChangeCustomNotes={setCustomFocusNotes}
+            onCreateTemplate={(name, prompt) => handleCreateFocusTemplate(name, prompt, false)}
+            onDeleteTemplate={handleDeleteFocusTemplate}
+          />
+
+          <div className="cost-bar" style={{ marginTop: 18 }}>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14 }}>
+                General Stats (Both Teams) + {selectedFocuses.length} Selected Focus{selectedFocuses.length === 1 ? '' : 'es'}
+                {customFocusNotes.trim() ? ' + Custom Note' : ''}
+              </div>
+              <div style={{ fontSize: 12.5, opacity: 0.8 }}>
+                Focus Target:{' '}
+                {focusTargetTeam === 'both'
+                  ? 'Both Teams'
+                  : focusTargetTeam === 'team_a'
+                    ? teamAName.trim() || 'Team A'
+                    : teamBName.trim() || 'Team B'}
+              </div>
+            </div>
+            <button
+              id="btn-launch-opponent-scout"
+              type="submit"
+              className="btn btn-primary"
+              disabled={submitting}
+            >
+              <Crosshair size={15} /> {submitting ? 'Launching Scout…' : 'Launch Opponent Scout'}
+            </button>
           </div>
         </section>
       </form>
@@ -1156,13 +2007,14 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
         <div className="panel-header">
           <div>
             <h2 className="panel-title">Recent Opponent Scouts ({scouts.length})</h2>
-            <p className="panel-subtitle">Click any scouting report to review team stats, 3PT shooters, and play-by-play film log.</p>
+            <p className="panel-subtitle">Click any scouting report to review stats, focus findings, or edit focuses &amp; re-run.</p>
           </div>
         </div>
 
         {scouts.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '28px 16px', color: 'var(--text-muted)' }}>
-            No opponent scouts yet. Paste a Hudl stream link above and click <strong>Launch Opponent Scout</strong>.
+            No opponent scouts yet. Paste a Hudl stream link above, pick your focuses, and click{' '}
+            <strong>Launch Opponent Scout</strong>.
           </div>
         ) : (
           <div className="session-list">
@@ -1182,8 +2034,13 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                     <span className="tag tag-accent">SCOUT</span>
                     {s.game_date && <span className="tag mono">{s.game_date}</span>}
                     <span className="tag">{s.status}</span>
-                    {s.total_three_pt_shooters > 0 && (
-                      <span className="tag mono">{s.total_three_pt_shooters} 3PT shooters</span>
+                    {(s.selected_focuses || []).slice(0, 3).map((slug) => (
+                      <span key={slug} className="tag">
+                        {templateNameBySlug[slug] || slug}
+                      </span>
+                    ))}
+                    {(s.selected_focuses || []).length > 3 && (
+                      <span className="tag">+{(s.selected_focuses || []).length - 3} more</span>
                     )}
                   </div>
                   <div style={{ fontSize: 16, fontWeight: 700 }}>{s.title}</div>

@@ -8,7 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
-from app.models import AppSetting, Base, DrillTemplate
+from app.models import AppSetting, Base, DrillTemplate, ScoutFocusTemplate
 
 
 def _ensure_sqlite_dir(db_url: str) -> None:
@@ -22,6 +22,95 @@ _ensure_sqlite_dir(settings.database_url)
 connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
 engine = create_engine(settings.database_url, connect_args=connect_args, future=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+DEFAULT_SCOUT_FOCUSES = [
+    {
+        "slug": "three_pt_shooters",
+        "name": "Identify 3PT Shooters",
+        "description": "Every player by jersey # with 1+ made 3PT shot, their 3PM/3PA, 3PT%, and timestamps.",
+        "prompt_instructions": (
+            "Read the shooter's jersey number carefully on EVERY 3-point attempt (both made and missed) "
+            "so we can identify every player who makes at least one 3PT shot and calculate their exact 3PT%."
+        ),
+        "is_builtin": True,
+        "default_enabled": True,
+        "sort_order": 10,
+    },
+    {
+        "slug": "top_scorers",
+        "name": "Top 2 Scorers",
+        "description": "Top 2 scorers by jersey # with total points (2PT, 3PT & Free Throws) and scoring splits.",
+        "prompt_instructions": (
+            "Read the shooter's jersey number on ALL scoring attempts: 2-point shots, 3-point shots, and "
+            "Free Throws (log ft_make and ft_miss for free throws) so we can compute exact total points per jersey #."
+        ),
+        "is_builtin": True,
+        "default_enabled": True,
+        "sort_order": 20,
+    },
+    {
+        "slug": "defenses_run",
+        "name": "Defenses Run",
+        "description": "Half-court & full-court schemes (Man, 2-3 / 3-2 / 1-3-1 Zone, 2-2-1 / 1-2-2 Press), triggers & % usage.",
+        "prompt_instructions": (
+            "Chart the defensive scheme played on possessions (Man-to-Man, 2-3 Zone, 3-2 Zone, 1-3-1 Zone, "
+            "1-2-2 Press, 2-2-1 Press, Full-Court Man Press, Box-and-1, etc.), noting triggers (e.g., after made FTs, "
+            "BLOBs, or switching ball screens) and timestamps in defense_observations."
+        ),
+        "is_builtin": True,
+        "default_enabled": True,
+        "sort_order": 30,
+    },
+    {
+        "slug": "offensive_sets",
+        "name": "Offensive Sets & Actions",
+        "description": "Recurring half-court sets (5-Out, Horns, Flex, Ball-Screen / DHO, BLOB/SLOB) with timestamps.",
+        "prompt_instructions": (
+            "Identify recurring half-court offensive formations, set plays, ball-screen/DHO actions, post touches, "
+            "and baseline/sideline out-of-bounds (BLOB/SLOB) plays with timestamps in focus_observations."
+        ),
+        "is_builtin": True,
+        "default_enabled": False,
+        "sort_order": 40,
+    },
+    {
+        "slug": "transition_tendencies",
+        "name": "Transition & Pace Tendencies",
+        "description": "Fast break habits, outlet targets, secondary break threats, and transition defense gaps.",
+        "prompt_instructions": (
+            "Observe pace off makes and misses, primary outlet receivers, wing runners, secondary break actions, "
+            "and transition defense sprint-back vulnerabilities with timestamps in focus_observations."
+        ),
+        "is_builtin": True,
+        "default_enabled": False,
+        "sort_order": 50,
+    },
+    {
+        "slug": "top_rebounders",
+        "name": "Top Rebounders",
+        "description": "Top offensive & defensive glass crashers by jersey # with rebound counts and timestamps.",
+        "prompt_instructions": (
+            "Read the rebounder's jersey number on offensive_rebound and defensive_rebound events whenever visible, "
+            "and note aggressive offensive glass crashers or box-out vulnerabilities."
+        ),
+        "is_builtin": True,
+        "default_enabled": False,
+        "sort_order": 60,
+    },
+    {
+        "slug": "ball_handlers",
+        "name": "Ball Handlers & Press Breakers",
+        "description": "Primary initiators by jersey #, dominant hand tendencies, and pressure vulnerabilities.",
+        "prompt_instructions": (
+            "Identify primary ball handlers and press-break initiators by jersey #, note dominant hand preferences, "
+            "how they respond to traps or full-court pressure, and turnover triggers in focus_observations."
+        ),
+        "is_builtin": True,
+        "default_enabled": False,
+        "sort_order": 70,
+    },
+]
 
 
 DEFAULT_DRILLS = [
@@ -118,6 +207,11 @@ def _run_lightweight_migrations() -> None:
             ("gemini_file_uri", "TEXT DEFAULT ''"),
             ("gemini_file_expires_at", "DATETIME"),
         ],
+        "opponent_scouts": [
+            ("focus_target_team", "VARCHAR(16) DEFAULT 'both'"),
+            ("selected_focuses_json", "JSON"),
+            ("custom_focus_notes", "TEXT DEFAULT ''"),
+        ],
     }
 
     with engine.begin() as conn:
@@ -137,6 +231,10 @@ def init_db() -> None:
         if db.query(DrillTemplate).count() == 0:
             for item in DEFAULT_DRILLS:
                 db.add(DrillTemplate(**item))
+        existing_slugs = {row.slug for row in db.query(ScoutFocusTemplate.slug).all()}
+        for focus in DEFAULT_SCOUT_FOCUSES:
+            if focus["slug"] not in existing_slugs:
+                db.add(ScoutFocusTemplate(**focus))
         defaults = {
             "team_name": "Varsity Basketball",
             "coach_email": settings.coach_default_email,

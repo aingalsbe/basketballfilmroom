@@ -231,6 +231,11 @@ class OpponentScout(Base):
     start_ts: Mapped[str] = mapped_column(String(16), default="")
     end_ts: Mapped[str] = mapped_column(String(16), default="")
 
+    # Configurable scouting focuses (General Stats are always charted for both teams)
+    focus_target_team: Mapped[str] = mapped_column(String(16), default="both")  # both | team_a | team_b
+    selected_focuses_json: Mapped[list | None] = mapped_column(JSON, nullable=True)  # list of ScoutFocusTemplate slugs
+    custom_focus_notes: Mapped[str] = mapped_column(Text, default="")
+
     # Captured media & Gemini / GCS cache
     video_filename: Mapped[str] = mapped_column(String(255), default="")
     video_path: Mapped[str] = mapped_column(Text, default="")
@@ -255,6 +260,23 @@ class OpponentScout(Base):
     drive_folder_url: Mapped[str] = mapped_column(Text, default="")
     google_doc_url: Mapped[str] = mapped_column(Text, default="")
 
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class ScoutFocusTemplate(Base):
+    """Reusable Opponent Scout focus item (7 built-in focuses + coach-saved custom focuses)."""
+
+    __tablename__ = "scout_focus_templates"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    slug: Mapped[str] = mapped_column(String(80), unique=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(140), nullable=False)
+    description: Mapped[str] = mapped_column(String(260), default="")
+    prompt_instructions: Mapped[str] = mapped_column(Text, default="")
+    is_builtin: Mapped[bool] = mapped_column(Boolean, default=False)
+    default_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=100)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
