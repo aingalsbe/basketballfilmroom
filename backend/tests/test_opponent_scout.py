@@ -666,3 +666,107 @@ async def test_opponent_scout_self_heals_on_vertex_400_with_clean_ffmpeg_slices(
     assert res.report.team_a.three_pt_shooters[0].jersey_number == "14"
 
 
+def test_gemini_client_retries_and_recovers_from_truncated_json_loop(monkeypatch: pytest.MonkeyPatch):
+    """Truncated MAX_TOKENS JSON loops retry with anti-repetition config (temperature + LOW thinking) and recover cleanly."""
+    from types import SimpleNamespace
+    from app.services.gemini_client import GeminiClient, GeminiMalformedOutputError, _is_retryable_gemini_error
+
+    assert "window_notes" not in OpponentWatcherWindowOutput.model_fields
+    assert _is_retryable_gemini_error(GeminiMalformedOutputError("truncated"))
+
+    monkeypatch.setattr("app.services.gemini_client.time.sleep", lambda _s: None)
+    client = GeminiClient(api_key="test-key", use_vertex_ai=False)
+
+    calls: list[dict] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            calls.append({"model": model, "config": config})
+            if len(calls) == 1:
+                # Simulate exact production MAX_TOKENS repetition truncation
+                return SimpleNamespace(
+                    parsed=None,
+                    text='{\n "team_a_observed_color": "Blue",\n "team_b_observed_color": "White",\n "events": [{"timestamp": "00:10", "team": "team_a", "event_type": "two_pt_make", "description": "remaining context period 3',
+                    candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+                )
+            return SimpleNamespace(
+                parsed=None,
+                text=OpponentWatcherWindowOutput(
+                    team_a_observed_color="Blue",
+                    team_b_observed_color="White",
+                    events=[
+                        OpponentScoutEvent(
+                            timestamp="00:10",
+                            team="team_a",
+                            event_type="two_pt_make",
+                            player_jersey="12",
+                        )
+                    ],
+                ).model_dump_json(),
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+            )
+
+    client._client = SimpleNamespace(models=_FakeModels())
+    out = client._analyze_remote_video_sync(
+        file_uri="gs://test-bucket/clip.mp4",
+        prompt="Chart game",
+        response_schema=OpponentWatcherWindowOutput,
+        model="gemini-3.8-flash",
+        label="scout:0-135s",
+        fps=2.0,
+        start_sec=0.0,
+        end_sec=135.0,
+    )
+
+    assert len(calls) == 2
+    assert calls[0]["config"].max_output_tokens == 16384
+    assert calls[0]["config"].temperature is None
+    # Retry 2 applies anti-repetition config
+    assert calls[1]["config"].temperature == 0.4
+    assert out.team_a_observed_color == "Blue"
+    assert len(out.events) == 1
+    assert out.events[0].player_jersey == "12"
+
+
+def test_gemini_client_falls_back_after_repeated_malformed_json(monkeypatch: pytest.MonkeyPatch):
+    """If the primary model produces truncated JSON twice, GeminiClient steps immediately to the fallback model."""
+    from types import SimpleNamespace
+    from app.services.gemini_client import GeminiClient
+
+    monkeypatch.setattr("app.services.gemini_client.time.sleep", lambda _s: None)
+    monkeypatch.setattr(settings, "gemini_fallback_model", "gemini-3.6-flash")
+    monkeypatch.setattr(settings, "gemini_fallback_models", "gemini-3.6-flash")
+    client = GeminiClient(api_key="test-key", use_vertex_ai=False)
+
+    models_called: list[str] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            models_called.append(model)
+            if model == "gemini-3.8-flash":
+                return SimpleNamespace(
+                    parsed=None,
+                    text='{\n "team_a_observed_color": "Blue",\n "events": [',
+                    candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+                )
+            return SimpleNamespace(
+                parsed=None,
+                text=OpponentWatcherWindowOutput(
+                    team_a_observed_color="Blue",
+                    team_b_observed_color="White",
+                    events=[],
+                ).model_dump_json(),
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+            )
+
+    client._client = SimpleNamespace(models=_FakeModels())
+    out = client._analyze_remote_video_sync(
+        file_uri="gs://test-bucket/clip.mp4",
+        prompt="Chart game",
+        response_schema=OpponentWatcherWindowOutput,
+        model="gemini-3.8-flash",
+        label="scout:135-270s",
+    )
+
+    assert models_called == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.6-flash"]
+    assert out.team_b_observed_color == "White"

@@ -6,15 +6,62 @@ import asyncio
 import logging
 import random
 import time
+import uuid
 from pathlib import Path
 from typing import TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+
+
+class GeminiMalformedOutputError(RuntimeError):
+    """Raised when Gemini returns empty, truncated, or schema-invalid JSON (e.g. repetition loop hitting MAX_TOKENS)."""
+
+
+def _extract_finish_reason(response) -> str:
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            fr = getattr(candidates[0], "finish_reason", None)
+            if fr is not None:
+                return str(getattr(fr, "name", fr))
+    except Exception:
+        pass
+    return "UNKNOWN"
+
+
+def _parse_structured_response(response, response_schema: type[T], label: str) -> T:
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, response_schema):
+        return parsed
+    finish_reason = _extract_finish_reason(response)
+    raw_text = getattr(response, "text", None) or ""
+    if not raw_text.strip():
+        raise GeminiMalformedOutputError(
+            f"Gemini returned an empty response for {label} (finish_reason={finish_reason})"
+        )
+    try:
+        return response_schema.model_validate_json(raw_text)
+    except ValidationError as exc:
+        head = raw_text[:140].replace("\n", " ")
+        tail = raw_text[-140:].replace("\n", " ") if len(raw_text) > 200 else ""
+        first_err = exc.errors()[0].get("msg", str(exc)) if exc.errors() else str(exc)
+        logger.warning(
+            "Gemini returned invalid/truncated JSON for %s (finish_reason=%s, chars=%d, head=%r, tail=%r): %s",
+            label,
+            finish_reason,
+            len(raw_text),
+            head,
+            tail,
+            first_err,
+        )
+        raise GeminiMalformedOutputError(
+            f"Invalid or truncated JSON for {label} (finish_reason={finish_reason}, chars={len(raw_text)})"
+        ) from exc
 
 
 def _is_daily_quota_error(exc: Exception) -> bool:
@@ -32,6 +79,8 @@ def _is_daily_quota_error(exc: Exception) -> bool:
 
 
 def _is_retryable_gemini_error(exc: Exception) -> bool:
+    if isinstance(exc, (GeminiMalformedOutputError, ValidationError)):
+        return True
     msg = str(exc).lower()
     return any(
         token in msg
@@ -50,6 +99,11 @@ def _is_retryable_gemini_error(exc: Exception) -> bool:
             "timed out",
             "connection",
             "video ingestion failed",
+            "json_invalid",
+            "eof while parsing",
+            "empty response",
+            "invalid or truncated json",
+            "max_tokens",
         )
     )
 
@@ -152,6 +206,7 @@ class GeminiClient:
 
     def _call_with_retry(self, fn, label: str, max_attempts: int = 5):
         last_exc: Exception | None = None
+        malformed_attempts = 0
         for attempt in range(1, max_attempts + 1):
             try:
                 return fn()
@@ -160,6 +215,22 @@ class GeminiClient:
                 # Do NOT waste 30s retrying the same model if its daily quota (e.g. Free Tier 20/day) is exhausted
                 if _is_daily_quota_error(exc):
                     logger.warning("Gemini %s hit daily quota limit — skipping retries on this model", label)
+                    raise
+                if isinstance(exc, GeminiMalformedOutputError):
+                    malformed_attempts += 1
+                    # Retry once on the same model (with anti-repetition config), then step to fallback model immediately
+                    if attempt < max_attempts and malformed_attempts < 2:
+                        delay = 1.0 + random.uniform(0.2, 0.8)
+                        logger.warning(
+                            "Gemini %s malformed/truncated output (attempt %d/%d): %s — retrying in %.1fs with anti-repetition config",
+                            label,
+                            attempt,
+                            max_attempts,
+                            exc,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
                     raise
                 if attempt < max_attempts and _is_retryable_gemini_error(exc):
                     base_delay = min(40, 4 * (2 ** (attempt - 1)))
@@ -179,7 +250,7 @@ class GeminiClient:
         raise last_exc
 
     def _run_with_model_fallback(self, invoker, primary_model: str, label: str):
-        """Try primary model with retries; if 503/429/quota, walk through the multi-tier fallback chain."""
+        """Try primary model with retries; if 503/429/quota or malformed JSON, walk through the multi-tier fallback chain."""
         candidates = [primary_model] + [m for m in settings.fallback_model_chain if m != primary_model]
         last_exc: Exception | None = None
 
@@ -220,8 +291,9 @@ class GeminiClient:
                 )
             from app.services.gcs_storage import upload_local_file_to_gcs
 
+            clip_subdir = f"clips/{uuid.uuid4().hex[:8]}"
             gcs_uri = self._call_with_retry(
-                lambda: upload_local_file_to_gcs(video_path, session_id="_tmp", subdir="clips"),
+                lambda: upload_local_file_to_gcs(video_path, session_id="_tmp", subdir=clip_subdir),
                 label=f"gcs.upload({video_path.name})",
                 max_attempts=3,
             )
@@ -306,6 +378,8 @@ class GeminiClient:
         base_cfg_kwargs: dict = {
             "response_mime_type": "application/json",
             "response_schema": response_schema,
+            # Cap output tokens on 2-3 min video windows so repetition loops terminate fast instead of burning 65k tokens
+            "max_output_tokens": 16384,
         }
         thinking_cfg = _resolve_thinking_config(thinking_level or settings.gemini_watcher_thinking)
         if thinking_cfg is not None:
@@ -315,9 +389,17 @@ class GeminiClient:
         if reference_image_bytes:
             contents.append(types.Part.from_bytes(data=reference_image_bytes, mime_type="image/png"))
         contents.append(prompt)
+        malformed_hits: dict[str, int] = {}
 
-        def _invoke(target_model: str, is_fallback: bool):
+        def _invoke(target_model: str, is_fallback: bool) -> T:
             cfg = dict(base_cfg_kwargs)
+            retries_after_malformed = malformed_hits.get(target_model, 0)
+            if retries_after_malformed > 0:
+                # Break deterministic token-repetition loops by stepping thinking to LOW and nudging temperature
+                low_thinking = _resolve_thinking_config("LOW")
+                if low_thinking is not None:
+                    cfg["thinking_config"] = low_thinking
+                cfg["temperature"] = 0.4
             if (media_processing or "").upper() != "AGENTIC":
                 # On fallback after persistent 503/429 on HIGH res, step down to MEDIUM to ease serving load
                 eff_res = (
@@ -327,7 +409,7 @@ class GeminiClient:
                 )
                 cfg["media_resolution"] = _resolve_media_resolution(eff_res)
             try:
-                return client.models.generate_content(
+                response = client.models.generate_content(
                     model=target_model,
                     contents=contents,
                     config=types.GenerateContentConfig(**cfg),
@@ -357,20 +439,23 @@ class GeminiClient:
                     minimal_cfg = {
                         "response_mime_type": "application/json",
                         "response_schema": response_schema,
+                        "max_output_tokens": 16384,
                     }
-                    return client.models.generate_content(
+                    response = client.models.generate_content(
                         model=target_model,
                         contents=contents,
                         config=types.GenerateContentConfig(**minimal_cfg),
                     )
+                else:
+                    raise
+
+            try:
+                return _parse_structured_response(response, response_schema, label)
+            except GeminiMalformedOutputError:
+                malformed_hits[target_model] = retries_after_malformed + 1
                 raise
 
-        response = self._run_with_model_fallback(_invoke, model, label=label)
-        if getattr(response, "parsed", None) is not None:
-            return response.parsed
-        if not response.text:
-            raise RuntimeError(f"Gemini returned an empty response for {label}")
-        return response_schema.model_validate_json(response.text)
+        return self._run_with_model_fallback(_invoke, model, label=label)
 
     def _generate_with_video_sync(
         self,
@@ -409,27 +494,37 @@ class GeminiClient:
         from google.genai import types
 
         client = self._get_client()
-        cfg_kwargs: dict = {
+        base_cfg_kwargs: dict = {
             "response_mime_type": "application/json",
             "response_schema": response_schema,
+            "max_output_tokens": 24576,
         }
         thinking_cfg = _resolve_thinking_config(thinking_level or settings.gemini_grader_thinking)
         if thinking_cfg is not None:
-            cfg_kwargs["thinking_config"] = thinking_cfg
+            base_cfg_kwargs["thinking_config"] = thinking_cfg
+        label = f"text:{response_schema.__name__}"
+        malformed_hits: dict[str, int] = {}
 
-        def _invoke(target_model: str, _is_fallback: bool):
-            return client.models.generate_content(
+        def _invoke(target_model: str, _is_fallback: bool) -> T:
+            cfg = dict(base_cfg_kwargs)
+            retries_after_malformed = malformed_hits.get(target_model, 0)
+            if retries_after_malformed > 0:
+                low_thinking = _resolve_thinking_config("LOW")
+                if low_thinking is not None:
+                    cfg["thinking_config"] = low_thinking
+                cfg["temperature"] = 0.4
+            response = client.models.generate_content(
                 model=target_model,
                 contents=prompt,
-                config=types.GenerateContentConfig(**cfg_kwargs),
+                config=types.GenerateContentConfig(**cfg),
             )
+            try:
+                return _parse_structured_response(response, response_schema, label)
+            except GeminiMalformedOutputError:
+                malformed_hits[target_model] = retries_after_malformed + 1
+                raise
 
-        response = self._run_with_model_fallback(_invoke, model, label=f"text:{response_schema.__name__}")
-        if getattr(response, "parsed", None) is not None:
-            return response.parsed
-        if not response.text:
-            raise RuntimeError(f"Gemini returned an empty response for {response_schema.__name__}")
-        return response_schema.model_validate_json(response.text)
+        return self._run_with_model_fallback(_invoke, model, label=label)
 
     def _analyze_multimodal_parts_sync(
         self,
@@ -443,29 +538,38 @@ class GeminiClient:
         from google.genai import types
 
         client = self._get_client()
-        cfg_kwargs: dict = {
+        base_cfg_kwargs: dict = {
             "response_mime_type": "application/json",
             "response_schema": response_schema,
+            "max_output_tokens": 24576,
         }
         if media_resolution:
-            cfg_kwargs["media_resolution"] = _resolve_media_resolution(media_resolution)
+            base_cfg_kwargs["media_resolution"] = _resolve_media_resolution(media_resolution)
         thinking_cfg = _resolve_thinking_config(thinking_level or settings.gemini_grader_thinking)
         if thinking_cfg is not None:
-            cfg_kwargs["thinking_config"] = thinking_cfg
+            base_cfg_kwargs["thinking_config"] = thinking_cfg
+        malformed_hits: dict[str, int] = {}
 
-        def _invoke(target_model: str, _is_fallback: bool):
-            return client.models.generate_content(
+        def _invoke(target_model: str, _is_fallback: bool) -> T:
+            cfg = dict(base_cfg_kwargs)
+            retries_after_malformed = malformed_hits.get(target_model, 0)
+            if retries_after_malformed > 0:
+                low_thinking = _resolve_thinking_config("LOW")
+                if low_thinking is not None:
+                    cfg["thinking_config"] = low_thinking
+                cfg["temperature"] = 0.4
+            response = client.models.generate_content(
                 model=target_model,
                 contents=contents,
-                config=types.GenerateContentConfig(**cfg_kwargs),
+                config=types.GenerateContentConfig(**cfg),
             )
+            try:
+                return _parse_structured_response(response, response_schema, label)
+            except GeminiMalformedOutputError:
+                malformed_hits[target_model] = retries_after_malformed + 1
+                raise
 
-        response = self._run_with_model_fallback(_invoke, model, label=label)
-        if getattr(response, "parsed", None) is not None:
-            return response.parsed
-        if not response.text:
-            raise RuntimeError(f"Gemini returned an empty response for {label}")
-        return response_schema.model_validate_json(response.text)
+        return self._run_with_model_fallback(_invoke, model, label=label)
 
     async def analyze_multimodal_parts(
         self,

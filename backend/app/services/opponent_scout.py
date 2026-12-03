@@ -681,9 +681,10 @@ ALWAYS-ON GENERAL STATS CHARTING RULES (BOTH TEAMS — LOG EVERY LIVE PLAY CHRON
    - Scoring team's pass directly leading to a made 2PT or 3PT field goal.
 {focus_section}
 
-TIMESTAMP RULE:
+TIMESTAMP & OUTPUT RULES:
 - Report event timestamps relative to the start of this video clip (MM:SS) or absolute game time (MM:SS); be consistent and accurate to the second.
 - If this window contains only halftime, timeout, or dead time, return empty lists.
+- Keep team_a_observed_color and team_b_observed_color to 1-2 words (e.g., "White", "Blue"). Keep every description, note, and observation concise (<= 12 words) with zero repeated text.
 
 Return strict JSON matching OpponentWatcherWindowOutput.
 """.strip()

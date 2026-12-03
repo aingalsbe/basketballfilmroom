@@ -656,7 +656,7 @@ class OpponentScoutEvent(BaseModel):
         description="Uniform jersey color visibly worn by this player (e.g. 'White', 'Blue', 'Red').",
     )
     confidence: ConfidenceLevel = "medium"
-    description: str = Field(default="", description="Brief 1-sentence play description.")
+    description: str = Field(default="", description="Concise play description (<= 12 words, no repetition).")
 
 
 class DefenseSchemeObservation(BaseModel):
@@ -669,9 +669,9 @@ class DefenseSchemeObservation(BaseModel):
     )
     trigger_or_context: str = Field(
         default="",
-        description="Context or trigger (e.g., 'After made free throw', 'Half-court base', 'BLOB defense', 'Switches ball screens').",
+        description="Short context or trigger (<= 8 words, e.g., 'After made free throw', 'Half-court base').",
     )
-    notes: str = Field(default="", description="Brief tactical detail on how they execute the defense.")
+    notes: str = Field(default="", description="Brief tactical detail (<= 12 words).")
 
 
 class FocusObservation(BaseModel):
@@ -679,16 +679,15 @@ class FocusObservation(BaseModel):
     timestamp_sec: float = 0.0
     team: TeamSide = Field(..., description="team_a or team_b")
     focus_key: str = Field(..., description="Focus slug or 'custom_notes' matching the requested focus topic.")
-    observation: str = Field(..., description="Concise film-backed observation including jersey #s when visible.")
+    observation: str = Field(..., description="Concise film-backed observation (<= 15 words) including jersey #s when visible.")
 
 
 class OpponentWatcherWindowOutput(BaseModel):
     events: list[OpponentScoutEvent] = Field(default_factory=list)
     defense_observations: list[DefenseSchemeObservation] = Field(default_factory=list)
     focus_observations: list[FocusObservation] = Field(default_factory=list)
-    team_a_observed_color: str = ""
-    team_b_observed_color: str = ""
-    window_notes: str = ""
+    team_a_observed_color: str = Field(default="", description="1-2 word jersey color (e.g., 'White', 'Navy').")
+    team_b_observed_color: str = Field(default="", description="1-2 word jersey color (e.g., 'Red', 'Black').")
 
 
 class ThreePointShooterStat(BaseModel):
