@@ -10,7 +10,7 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -18,6 +18,9 @@ from app.db import SessionLocal, get_db
 from app.models import AppSetting, OpponentScout, ScoutFocusTemplate
 from app.schemas import (
     DefenseSchemeSummary,
+    GcsUploadCompleteRequest,
+    GcsUploadUrlRequest,
+    GcsUploadUrlResponse,
     HudlStreamInspectRequest,
     HudlStreamInspectResponse,
     OpponentScoutCreate,
@@ -35,6 +38,9 @@ from app.schemas import (
 )
 from app.services.gcs_storage import (
     delete_gcs_uri,
+    gcs_blob_exists,
+    generate_signed_read_url,
+    generate_signed_upload_url,
     upload_local_file_to_gcs,
     validate_public_url,
 )
@@ -351,13 +357,154 @@ def update_opponent_scout_focuses(
     return scout
 
 
+def _finalize_uploaded_scout_video(scout: OpponentScout, dest_path: Path, safe_name: str, db: Session) -> OpponentScout:
+    meta = probe_video_metadata(dest_path)
+    scout.video_filename = safe_name
+    scout.video_path = str(dest_path)
+    scout.duration_sec = float(meta.get("duration_sec", 0.0) or 0.0)
+    scout.gemini_file_name = ""
+    scout.gemini_file_uri = ""
+    scout.gemini_file_expires_at = None
+    if settings.use_cloud_video_pipeline:
+        scout.gcs_uri = upload_local_file_to_gcs(dest_path, session_id=f"scout-{scout.id}")
+    scout.status_message = f"Uploaded {safe_name} ({round(scout.duration_sec / 60.0, 1)} min)."
+    db.commit()
+    db.refresh(scout)
+    return scout
+
+
+@router.post("/{scout_id}/gcs-upload-url", response_model=GcsUploadUrlResponse)
+def create_scout_gcs_upload_url(
+    scout_id: str,
+    payload: GcsUploadUrlRequest,
+    db: Session = Depends(get_db),
+):
+    """Issue a V4 Signed PUT URL so the browser can upload a large MP4 directly to Google Cloud Storage."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+    if not settings.use_cloud_video_pipeline:
+        raise HTTPException(
+            status_code=400,
+            detail="Direct GCS uploads require USE_VERTEX_AI=true, GCP_PROJECT_ID, and GCS_BUCKET_NAME.",
+        )
+    try:
+        signed = generate_signed_upload_url(
+            session_id=f"scout-{scout_id}",
+            filename=payload.filename,
+            content_type=payload.content_type or "video/mp4",
+        )
+    except Exception as exc:
+        logger.exception("Failed generating GCS signed upload URL for opponent scout %s", scout_id)
+        raise HTTPException(status_code=500, detail=f"Could not generate GCS signed upload URL: {exc}") from exc
+    return GcsUploadUrlResponse(**signed)
+
+
+@router.post("/{scout_id}/gcs-upload-complete", response_model=OpponentScoutDetailOut)
+async def complete_scout_gcs_upload(
+    scout_id: str,
+    payload: GcsUploadCompleteRequest,
+    db: Session = Depends(get_db),
+):
+    """Verify a direct Browser -> GCS upload, probe duration via signed URL ffprobe, and attach gs:// URI."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+    if not payload.gcs_uri.startswith("gs://"):
+        raise HTTPException(status_code=400, detail="Invalid GCS URI.")
+
+    def _verify_and_probe() -> float:
+        if not gcs_blob_exists(payload.gcs_uri):
+            raise FileNotFoundError(f"Uploaded video not found at {payload.gcs_uri}")
+        signed_read = generate_signed_read_url(payload.gcs_uri, expires_sec=600)
+        meta = probe_video_metadata(signed_read)
+        return float(meta.get("duration_sec", 0.0) or 0.0)
+
+    try:
+        duration_sec = await asyncio.to_thread(_verify_and_probe)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("GCS finalize probe warning for opponent scout %s: %s", scout_id, exc)
+        duration_sec = 0.0
+
+    scout.gcs_uri = payload.gcs_uri
+    scout.video_filename = Path(payload.filename).name or "opponent_film.mp4"
+    scout.video_path = ""
+    scout.duration_sec = duration_sec
+    scout.gemini_file_name = ""
+    scout.gemini_file_uri = ""
+    scout.gemini_file_expires_at = None
+    scout.status_message = f"Uploaded {scout.video_filename} to Google Cloud Storage ({round(duration_sec / 60.0, 1)} min)."
+    db.commit()
+    db.refresh(scout)
+    return scout
+
+
+@router.post("/{scout_id}/upload-chunk")
+async def upload_scout_video_chunk(
+    scout_id: str,
+    request: Request,
+    filename: str = Query(..., min_length=1),
+    chunk_index: int = Query(..., ge=0),
+    offset: int = Query(..., ge=0),
+    db: Session = Depends(get_db),
+):
+    """Accept raw binary video chunks (e.g. 16 MB) directly into /app/data — immune to proxy HTTP 413 limits."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+
+    dest_dir = settings.storage_path / "opponent_scouts" / scout_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(filename).name or "opponent_film.mp4"
+    dest_path = dest_dir / safe_name
+
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty upload chunk.")
+
+    def _write_at_offset() -> int:
+        mode = "wb" if chunk_index == 0 and offset == 0 else ("r+b" if dest_path.exists() else "wb")
+        with dest_path.open(mode) as fh:
+            fh.seek(offset)
+            fh.write(body)
+        return len(body)
+
+    try:
+        written = await asyncio.to_thread(_write_at_offset)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Disk write error on chunk {chunk_index}: {exc}") from exc
+
+    return {"chunk_index": chunk_index, "bytes_written": written}
+
+
+@router.post("/{scout_id}/upload-complete", response_model=OpponentScoutDetailOut)
+async def complete_scout_video_upload(
+    scout_id: str,
+    filename: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+):
+    """Finalize a chunked Opponent Scout MP4 upload by probing metadata and mirroring to GCS if configured."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+
+    safe_name = Path(filename).name or "opponent_film.mp4"
+    dest_path = settings.storage_path / "opponent_scouts" / scout_id / safe_name
+    if not dest_path.exists():
+        raise HTTPException(status_code=404, detail=f"Uploaded video file '{safe_name}' not found on disk.")
+
+    return await asyncio.to_thread(_finalize_uploaded_scout_video, scout, dest_path, safe_name, db)
+
+
 @router.post("/{scout_id}/upload-video", response_model=OpponentScoutDetailOut)
 async def upload_scout_video(
     scout_id: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    """Optional local MP4 upload for Opponent Scout (e.g., for login-gated or downloaded Hudl games)."""
+    """Legacy single-request multipart MP4 upload (kept for small clips & direct API compatibility)."""
     scout = db.get(OpponentScout, scout_id)
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
@@ -380,22 +527,7 @@ async def upload_scout_video(
     finally:
         await file.close()
 
-    def _finalize() -> None:
-        meta = probe_video_metadata(dest_path)
-        scout.video_filename = safe_name
-        scout.video_path = str(dest_path)
-        scout.duration_sec = float(meta.get("duration_sec", 0.0) or 0.0)
-        scout.gemini_file_name = ""
-        scout.gemini_file_uri = ""
-        scout.gemini_file_expires_at = None
-        if settings.use_cloud_video_pipeline:
-            scout.gcs_uri = upload_local_file_to_gcs(dest_path, session_id=f"scout-{scout_id}")
-        scout.status_message = f"Uploaded {safe_name} ({round(scout.duration_sec / 60.0, 1)} min)."
-
-    await asyncio.to_thread(_finalize)
-    db.commit()
-    db.refresh(scout)
-    return scout
+    return await asyncio.to_thread(_finalize_uploaded_scout_video, scout, dest_path, safe_name, db)
 
 
 async def _execute_opponent_scout_job(scout_id: str) -> None:

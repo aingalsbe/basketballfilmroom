@@ -987,6 +987,8 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
   const [endTs, setEndTs] = useState('');
   const [localFile, setLocalFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState('');
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [formError, setFormError] = useState('');
 
   // Detail state
@@ -1167,9 +1169,24 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
       });
 
       if (localFile) {
-        await api.uploadOpponentScoutVideo(created.id, localFile);
+        const useGcs = Boolean(settings?.gcs_enabled);
+        const totalMb = (localFile.size / (1024 * 1024)).toFixed(0);
+        setUploadPct(0);
+        setUploadStatus(`Uploading ${localFile.name} (0 / ${totalMb} MB)…`);
+        await api.uploadOpponentScoutVideo(
+          created.id,
+          localFile,
+          (pct, loaded, total) => {
+            setUploadPct(pct);
+            const loadedMb = (loaded / (1024 * 1024)).toFixed(0);
+            const totMb = (total / (1024 * 1024)).toFixed(0);
+            setUploadStatus(`Uploading MP4${useGcs ? ' → GCS' : ''}… ${pct}% (${loadedMb} / ${totMb} MB)`);
+          },
+          useGcs,
+        );
       }
 
+      setUploadStatus('Starting Opponent Scout…');
       await api.runOpponentScout(created.id);
       onRefresh();
       openScoutDetail(created.id);
@@ -1177,6 +1194,8 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
       setFormError(err instanceof Error ? err.message : 'Could not launch Opponent Scout.');
     } finally {
       setSubmitting(false);
+      setUploadStatus('');
+      setUploadPct(null);
     }
   }
 
@@ -2294,6 +2313,18 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
             onDeleteTemplate={handleDeleteFocusTemplate}
           />
 
+          {uploadPct !== null && (
+            <div style={{ marginTop: 14 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 6 }}>
+                <strong>{uploadStatus || 'Uploading MP4…'}</strong>
+                <span className="mono">{uploadPct}%</span>
+              </div>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${Math.max(4, uploadPct)}%` }} />
+              </div>
+            </div>
+          )}
+
           <div className="cost-bar" style={{ marginTop: 18 }}>
             <div>
               <div style={{ fontWeight: 700, fontSize: 14 }}>
@@ -2315,7 +2346,7 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
               className="btn btn-primary"
               disabled={submitting}
             >
-              <Crosshair size={15} /> {submitting ? 'Launching Scout…' : 'Launch Opponent Scout'}
+              <Crosshair size={15} /> {submitting ? uploadStatus || 'Launching Scout…' : 'Launch Opponent Scout'}
             </button>
           </div>
         </section>

@@ -1034,3 +1034,91 @@ def test_official_score_override_and_event_edit_live_verification_e2e(monkeypatc
 
         assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
 
+
+def test_opponent_scout_chunked_and_gcs_video_upload_endpoints(monkeypatch: pytest.MonkeyPatch):
+    """Opponent Scout supports both 8 MB chunked binary uploads and Direct Browser -> GCS uploads (preventing HTTP 413)."""
+    monkeypatch.setattr(settings, "use_vertex_ai", False)
+    monkeypatch.setattr(settings, "gcs_bucket_name", "")
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/opponent-scouts",
+            json={
+                "title": "Large MP4 Upload Test",
+                "game_date": "2026-12-09",
+                "team_a_name": "Team A",
+                "team_b_name": "Team B",
+            },
+        )
+        assert created.status_code == 201
+        scout_id = created.json()["id"]
+
+        # 1. Chunked binary upload across 2 chunks (idempotent offset writes)
+        payload_bytes = b"0123456789ABCDEF" * 64  # 1024 bytes
+        mid = len(payload_bytes) // 2
+        c0 = client.post(
+            f"/api/opponent-scouts/{scout_id}/upload-chunk?filename=game_full.mp4&chunk_index=0&offset=0",
+            content=payload_bytes[:mid],
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert c0.status_code == 200
+        assert c0.json()["bytes_written"] == mid
+
+        c1 = client.post(
+            f"/api/opponent-scouts/{scout_id}/upload-chunk?filename=game_full.mp4&chunk_index=1&offset={mid}",
+            content=payload_bytes[mid:],
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert c1.status_code == 200
+        assert c1.json()["bytes_written"] == len(payload_bytes) - mid
+
+        with patch(
+            "app.routers.opponent_scouts.probe_video_metadata",
+            return_value={"duration_sec": 3600.0, "width": 1280, "height": 720, "has_audio": True},
+        ):
+            done = client.post(f"/api/opponent-scouts/{scout_id}/upload-complete?filename=game_full.mp4")
+        assert done.status_code == 200
+        assert done.json()["video_filename"] == "game_full.mp4"
+        assert done.json()["duration_sec"] == 3600.0
+
+        # 2. Direct GCS V4 Signed PUT endpoints when Vertex AI + GCS are enabled
+        monkeypatch.setattr(settings, "use_vertex_ai", True)
+        monkeypatch.setattr(settings, "gcp_project_id", "test-proj")
+        monkeypatch.setattr(settings, "gcs_bucket_name", "test-bucket")
+
+        with patch(
+            "app.routers.opponent_scouts.generate_signed_upload_url",
+            return_value={
+                "upload_url": "https://storage.googleapis.com/signed-put-url",
+                "gcs_uri": f"gs://test-bucket/courtiq/sessions/scout-{scout_id}/nfhs_game.mp4",
+                "blob_name": f"courtiq/sessions/scout-{scout_id}/nfhs_game.mp4",
+                "filename": "nfhs_game.mp4",
+            },
+        ):
+            signed = client.post(
+                f"/api/opponent-scouts/{scout_id}/gcs-upload-url",
+                json={"filename": "nfhs_game.mp4", "content_type": "video/mp4"},
+            )
+        assert signed.status_code == 200
+        gcs_uri = signed.json()["gcs_uri"]
+        assert gcs_uri.startswith("gs://test-bucket/")
+
+        with patch("app.routers.opponent_scouts.gcs_blob_exists", return_value=True), patch(
+            "app.routers.opponent_scouts.generate_signed_read_url",
+            return_value="https://storage.googleapis.com/signed-get-url",
+        ), patch(
+            "app.routers.opponent_scouts.probe_video_metadata",
+            return_value={"duration_sec": 4200.0, "width": 1920, "height": 1080, "has_audio": True},
+        ):
+            gcs_done = client.post(
+                f"/api/opponent-scouts/{scout_id}/gcs-upload-complete",
+                json={"gcs_uri": gcs_uri, "filename": "nfhs_game.mp4"},
+            )
+        assert gcs_done.status_code == 200
+        assert gcs_done.json()["gcs_uri"] == gcs_uri
+        assert gcs_done.json()["duration_sec"] == 4200.0
+
+        with patch("app.routers.opponent_scouts.delete_gcs_uri", return_value=None):
+            assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
+
+

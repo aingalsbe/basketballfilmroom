@@ -75,6 +75,119 @@ async function pollKnowledgeJob<T>(pollUrl: string, timeoutMs = 600_000): Promis
   throw new Error('Analysis timed out after 10 minutes. Try specifying a shorter Start–End timestamp range.');
 }
 
+async function uploadLargeVideo<T>(
+  basePath: string,
+  file: File,
+  defaultFilename: string,
+  onProgress?: (pct: number, loadedBytes: number, totalBytes: number) => void,
+  useGcsDirect = false,
+): Promise<T> {
+  // Fast-path: Direct Browser -> GCS V4 Signed PUT (zero droplet bandwidth/disk) when GCS + Vertex AI is active.
+  // Automatically falls back to 8 MB server-chunked upload if bucket CORS isn't configured yet.
+  if (useGcsDirect) {
+    try {
+      const contentType = file.type || 'video/mp4';
+      const signed = await request<{
+        upload_url: string;
+        gcs_uri: string;
+        blob_name: string;
+        filename: string;
+      }>(`${basePath}/gcs-upload-url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name || defaultFilename, content_type: contentType }),
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', signed.upload_url, true);
+        xhr.setRequestHeader('Content-Type', contentType);
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && onProgress) {
+            const pct = Math.min(99, Math.round((evt.loaded / Math.max(1, evt.total)) * 100));
+            onProgress(pct, evt.loaded, evt.total);
+          }
+        };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve();
+          } else {
+            reject(new Error(`GCS upload returned HTTP ${xhr.status}`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('GCS direct upload blocked (CORS or network)'));
+        xhr.send(file);
+      });
+
+      const finalized = await request<T>(`${basePath}/gcs-upload-complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gcs_uri: signed.gcs_uri, filename: signed.filename }),
+      });
+      if (onProgress) onProgress(100, file.size, file.size);
+      return finalized;
+    } catch {
+      // Gracefully fall back to reliable 8 MB chunked upload (server mirrors to GCS automatically)
+    }
+  }
+
+  const CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB raw binary chunks — zero /tmp spooling, immune to proxy 413 limits
+  const totalSize = file.size;
+  const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+  const encodedName = encodeURIComponent(file.name || defaultFilename);
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    const start = chunkIndex * CHUNK_SIZE;
+    const end = Math.min(totalSize, start + CHUNK_SIZE);
+    const blob = file.slice(start, end);
+    const url = `${basePath}/upload-chunk?filename=${encodedName}&chunk_index=${chunkIndex}&offset=${start}`;
+
+    let lastErr: Error | null = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: blob,
+        });
+        if (!res.ok) {
+          let msg = `Chunk ${chunkIndex + 1}/${totalChunks} failed (HTTP ${res.status})`;
+          try {
+            const j = await res.json();
+            if (j.detail) msg = j.detail;
+          } catch {
+            // keep status message
+          }
+          throw new Error(msg);
+        }
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 800 * attempt));
+        }
+      }
+    }
+    if (lastErr) {
+      throw new Error(
+        `Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks} for "${file.name}": ${lastErr.message}`,
+      );
+    }
+
+    if (onProgress) {
+      const pct = Math.min(99, Math.round((end / Math.max(1, totalSize)) * 100));
+      onProgress(pct, end, totalSize);
+    }
+  }
+
+  const finalized = await request<T>(`${basePath}/upload-complete?filename=${encodedName}`, {
+    method: 'POST',
+  });
+  if (onProgress) onProgress(100, totalSize, totalSize);
+  return finalized;
+}
+
 export const api = {
   // Settings
   getSettings: () => request<AppSettings>('/api/settings'),
@@ -291,118 +404,13 @@ export const api = {
     }
     throw new Error('Hudl video import timed out after 20 minutes.');
   },
-  uploadSessionVideo: async (
+  uploadSessionVideo: (
     sessionId: string,
     file: File,
     onProgress?: (pct: number, loadedBytes: number, totalBytes: number) => void,
     useGcsDirect = false,
-  ): Promise<SessionDetail> => {
-    // Fast-path: Direct Browser -> GCS V4 Signed PUT (zero droplet bandwidth/disk) when GCS + Vertex AI is active.
-    // Automatically falls back to 16 MB server-chunked upload if bucket CORS isn't configured yet.
-    if (useGcsDirect) {
-      try {
-        const contentType = file.type || 'video/mp4';
-        const signed = await request<{
-          upload_url: string;
-          gcs_uri: string;
-          blob_name: string;
-          filename: string;
-        }>(`/api/sessions/${sessionId}/gcs-upload-url`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filename: file.name || 'hudl_film.mp4', content_type: contentType }),
-        });
-
-        await new Promise<void>((resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.open('PUT', signed.upload_url, true);
-          xhr.setRequestHeader('Content-Type', contentType);
-          xhr.upload.onprogress = (evt) => {
-            if (evt.lengthComputable && onProgress) {
-              const pct = Math.min(99, Math.round((evt.loaded / Math.max(1, evt.total)) * 100));
-              onProgress(pct, evt.loaded, evt.total);
-            }
-          };
-          xhr.onload = () => {
-            if (xhr.status >= 200 && xhr.status < 300) {
-              resolve();
-            } else {
-              reject(new Error(`GCS upload returned HTTP ${xhr.status}`));
-            }
-          };
-          xhr.onerror = () => reject(new Error('GCS direct upload blocked (CORS or network)'));
-          xhr.send(file);
-        });
-
-        const finalized = await request<SessionDetail>(`/api/sessions/${sessionId}/gcs-upload-complete`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ gcs_uri: signed.gcs_uri, filename: signed.filename }),
-        });
-        if (onProgress) onProgress(100, file.size, file.size);
-        return finalized;
-      } catch {
-        // Gracefully fall back to reliable 16 MB chunked upload (server mirrors to GCS automatically)
-      }
-    }
-
-    const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB raw binary chunks — zero /tmp spooling, immune to proxy limits
-    const totalSize = file.size;
-    const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
-    const encodedName = encodeURIComponent(file.name || 'hudl_film.mp4');
-
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      const start = chunkIndex * CHUNK_SIZE;
-      const end = Math.min(totalSize, start + CHUNK_SIZE);
-      const blob = file.slice(start, end);
-      const url = `/api/sessions/${sessionId}/upload-chunk?filename=${encodedName}&chunk_index=${chunkIndex}&offset=${start}`;
-
-      let lastErr: Error | null = null;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: blob,
-          });
-          if (!res.ok) {
-            let msg = `Chunk ${chunkIndex + 1}/${totalChunks} failed (HTTP ${res.status})`;
-            try {
-              const j = await res.json();
-              if (j.detail) msg = j.detail;
-            } catch {
-              // keep status message
-            }
-            throw new Error(msg);
-          }
-          lastErr = null;
-          break;
-        } catch (err) {
-          lastErr = err instanceof Error ? err : new Error(String(err));
-          if (attempt < 3) {
-            await new Promise((r) => setTimeout(r, 800 * attempt));
-          }
-        }
-      }
-      if (lastErr) {
-        throw new Error(
-          `Upload interrupted at chunk ${chunkIndex + 1}/${totalChunks} for "${file.name}": ${lastErr.message}`,
-        );
-      }
-
-      if (onProgress) {
-        const pct = Math.min(99, Math.round((end / Math.max(1, totalSize)) * 100));
-        onProgress(pct, end, totalSize);
-      }
-    }
-
-    const finalized = await request<SessionDetail>(
-      `/api/sessions/${sessionId}/upload-complete?filename=${encodedName}`,
-      { method: 'POST' },
-    );
-    if (onProgress) onProgress(100, totalSize, totalSize);
-    return finalized;
-  },
+  ): Promise<SessionDetail> =>
+    uploadLargeVideo<SessionDetail>(`/api/sessions/${sessionId}`, file, 'hudl_film.mp4', onProgress, useGcsDirect),
   deleteSessionVideo: (sessionId: string) =>
     request<SessionDetail>(`/api/sessions/${sessionId}/video`, { method: 'DELETE' }),
   runSessionSwarm: (sessionId: string) =>
@@ -504,14 +512,19 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  uploadOpponentScoutVideo: (scoutId: string, file: File) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    return request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/upload-video`, {
-      method: 'POST',
-      body: fd,
-    });
-  },
+  uploadOpponentScoutVideo: (
+    scoutId: string,
+    file: File,
+    onProgress?: (pct: number, loadedBytes: number, totalBytes: number) => void,
+    useGcsDirect = false,
+  ): Promise<OpponentScoutDetail> =>
+    uploadLargeVideo<OpponentScoutDetail>(
+      `/api/opponent-scouts/${scoutId}`,
+      file,
+      'opponent_film.mp4',
+      onProgress,
+      useGcsDirect,
+    ),
   runOpponentScout: (scoutId: string) =>
     request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/run`, { method: 'POST' }),
   updateOpponentScoutEvents: (scoutId: string, events: OpponentScoutEvent[]) =>
