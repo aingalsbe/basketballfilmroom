@@ -1372,8 +1372,8 @@ INSTRUCTIONS:
 
                 file_size_mb = (await asyncio.to_thread(get_gcs_blob_size, gcs_uri)) / (1024 * 1024)
 
-            max_offset_mb = min(1500, settings.gemini_direct_upload_max_mb) if use_gcs_direct else settings.gemini_direct_upload_max_mb
-            oversized_for_offset = (file_size_mb > max_offset_mb) or (use_gcs_direct and effective_duration > 5400.0)
+            max_offset_mb = min(1500, settings.gemini_direct_upload_max_mb) if (use_gcs_direct or is_vertex) else settings.gemini_direct_upload_max_mb
+            oversized_for_offset = (file_size_mb > max_offset_mb) or ((use_gcs_direct or is_vertex) and effective_duration > 5400.0)
             use_offset_mode = (use_gcs_direct or (has_local_video and file_size_mb <= max_offset_mb)) and not oversized_for_offset
             force_clean_slices = not use_offset_mode
             slice_dir = (work_dir or Path("./data/storage/_tmp_scout")) / "slices"

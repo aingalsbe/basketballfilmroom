@@ -414,20 +414,72 @@ def inspect_hudl_stream(raw_url: str, probe_duration: bool = True) -> HudlStream
             variants=variants,
         )
 
+    # Case 2.5: Private Hudl coach/team library pages (app.hudl.com/watch/... or hudl.com/video/...)
+    host_lower = (parsed.hostname or "").lower()
+    is_hudl_export_tracker = "notifications-tracking" in parsed.path.lower() or "forward=" in (parsed.query or "").lower()
+    if (
+        not is_hudl_export_tracker
+        and (
+            host_lower == "app.hudl.com"
+            or (
+                host_lower in ("hudl.com", "www.hudl.com")
+                and any(seg in parsed.path.lower() for seg in ("/watch/", "/video/", "/library/", "/team/"))
+            )
+        )
+    ):
+        return HudlStreamInspectResponse(
+            hudl_url=cleaned,
+            source_kind="hudl_fan",
+            title="Private Hudl Team Film (Login Required)",
+            status="Login Required",
+            resolved_stream_url="",
+            requires_login=True,
+            warning=(
+                "This is a private Hudl team library URL (app.hudl.com) that requires a coach login and cannot be streamed directly. "
+                "Either export the game from Hudl and paste the 'Export Ready' email download link, download & upload the MP4 below, "
+                "or paste a public fan.hudl.com broadcast link."
+            ),
+        )
+
     # Case 3: Hudl export email tracker or direct MP4 URL
     resolved_direct = resolve_hudl_video_url(cleaned)
     validate_public_url(resolved_direct)
     duration_sec = 0.0
     width = 0
     height = 0
+    probe_ok = False
     if probe_duration:
         try:
             meta = probe_video_metadata(resolved_direct)
             duration_sec = float(meta.get("duration_sec", 0.0) or 0.0)
             width = int(meta.get("width", 0) or 0)
             height = int(meta.get("height", 0) or 0)
+            probe_ok = duration_sec > 0 or width > 0
+        except Exception:
+            probe_ok = False
+
+    if probe_duration and not probe_ok:
+        # Check if the URL actually returned an HTML webpage / login redirect instead of a video stream
+        try:
+            with httpx.Client(follow_redirects=True, timeout=10.0, headers=_DEFAULT_HEADERS) as client:
+                head = client.head(resolved_direct)
+                ctype = (head.headers.get("content-type") or "").lower()
+                if "text/html" in ctype or head.status_code in (401, 403):
+                    return HudlStreamInspectResponse(
+                        hudl_url=cleaned,
+                        source_kind="direct_mp4",
+                        title="Unsupported Webpage URL",
+                        status="Login Required" if head.status_code in (401, 403) else "Unsupported URL",
+                        resolved_stream_url="",
+                        requires_login=head.status_code in (401, 403),
+                        warning=(
+                            "This URL returned an HTML webpage instead of a playable video stream (it may require a login or be expired). "
+                            "Use a public fan.hudl.com broadcast link, a direct Hudl Export MP4 link, or upload the MP4 file directly."
+                        ),
+                    )
         except Exception:
             pass
+
     return HudlStreamInspectResponse(
         hudl_url=cleaned,
         source_kind="direct_mp4",

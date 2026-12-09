@@ -183,18 +183,12 @@ def _finalize_uploaded_video(session: FilmSession, dest_path: Path, safe_name: s
     session.video_filename = safe_name
     session.video_path = str(dest_path)
     session.duration_sec = meta.get("duration_sec", 0.0)
-    # Invalidate any previously cached Gemini File URI since video file changed
+    # Invalidate any previously cached cloud/remote URIs since the local video file changed;
+    # GCS staging (when enabled) runs asynchronously inside the background Swarm worker so upload-complete never hits HTTP 504.
+    session.gcs_uri = ""
     session.gemini_file_name = ""
     session.gemini_file_uri = ""
     session.gemini_file_expires_at = None
-
-    # If Vertex AI + GCS mode is active and the upload came via fallback local chunks, stage it into GCS automatically
-    if settings.use_cloud_video_pipeline:
-        try:
-            session.gcs_uri = upload_local_file_to_gcs(dest_path, session_id=session.id)
-        except Exception as exc:
-            logger.warning("Failed mirroring local upload to GCS for session %s: %s", session.id, exc)
-            raise HTTPException(status_code=500, detail=f"Uploaded to server, but GCS upload failed: {exc}") from exc
 
     if session.duration_sec > 0 and session.session_type == "game":
         est = estimate_tier1_cost("game", session.duration_sec / 60.0)
@@ -632,6 +626,27 @@ async def _execute_swarm_job(session_id: str) -> None:
             swarm = BasketballFilmSwarm()
             work_dir = settings.storage_path / "sessions" / session_id / "work"
             video_path = Path(session.video_path) if session.video_path else None
+
+            if (
+                settings.use_cloud_video_pipeline
+                and video_path is not None
+                and video_path.exists()
+                and not (session.gcs_uri and session.gcs_uri.startswith("gs://"))
+            ):
+                file_size_mb = video_path.stat().st_size / (1024 * 1024)
+                max_offset_mb = min(1500, settings.gemini_direct_upload_max_mb)
+                if file_size_mb <= max_offset_mb:
+                    _on_progress(
+                        "slicing",
+                        4,
+                        f"Staging {session.video_filename or video_path.name} ({file_size_mb:.0f} MB) into Google Cloud Storage…",
+                    )
+                    session.gcs_uri = await asyncio.to_thread(
+                        upload_local_file_to_gcs,
+                        video_path,
+                        session_id,
+                    )
+                    db.commit()
 
             result = await swarm.run(
                 session_type=session.session_type,

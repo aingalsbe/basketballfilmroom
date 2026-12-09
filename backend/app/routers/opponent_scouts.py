@@ -362,11 +362,12 @@ def _finalize_uploaded_scout_video(scout: OpponentScout, dest_path: Path, safe_n
     scout.video_filename = safe_name
     scout.video_path = str(dest_path)
     scout.duration_sec = float(meta.get("duration_sec", 0.0) or 0.0)
+    # Clear any prior cloud/remote URI because a new local video file was uploaded;
+    # GCS staging (if needed) runs asynchronously inside the background scout worker so upload-complete never hits HTTP 504.
+    scout.gcs_uri = ""
     scout.gemini_file_name = ""
     scout.gemini_file_uri = ""
     scout.gemini_file_expires_at = None
-    if settings.use_cloud_video_pipeline:
-        scout.gcs_uri = upload_local_file_to_gcs(dest_path, session_id=f"scout-{scout.id}")
     scout.status_message = f"Uploaded {safe_name} ({round(scout.duration_sec / 60.0, 1)} min)."
     db.commit()
     db.refresh(scout)
@@ -590,14 +591,7 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 scout.video_path = captured["video_path"]
                 scout.video_filename = captured["video_filename"]
                 scout.duration_sec = captured["duration_sec"]
-
-                if settings.use_cloud_video_pipeline:
-                    _on_progress("fetching_stream", 27, "Staging captured Hudl film into Google Cloud Storage…")
-                    scout.gcs_uri = await asyncio.to_thread(
-                        upload_local_file_to_gcs,
-                        dest_mp4,
-                        f"scout-{scout_id}",
-                    )
+                has_local = bool(scout.video_path and Path(scout.video_path).exists())
                 db.commit()
             elif not settings.has_gemini_key and scout.hudl_url and not scout.broadcast_id:
                 try:
@@ -609,6 +603,33 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                     db.commit()
                 except Exception:
                     pass
+
+            # Stage local MP4s into GCS inside the background worker (never during HTTP upload-complete -> prevents 504).
+            # Skip full-file GCS upload for oversized files (>1.5 GB or >90 min) because Vertex AI caps single gs:// files
+            # and OpponentScoutPipeline will slice those locally at 2 FPS directly from disk.
+            if settings.use_cloud_video_pipeline and has_local and not has_gcs and scout.video_path:
+                local_path = Path(scout.video_path)
+                file_size_mb = local_path.stat().st_size / (1024 * 1024)
+                max_offset_mb = min(1500, settings.gemini_direct_upload_max_mb)
+                if file_size_mb <= max_offset_mb and (scout.duration_sec or 0.0) <= 5400.0:
+                    _on_progress(
+                        "fetching_stream",
+                        24,
+                        f"Staging {scout.video_filename or local_path.name} ({file_size_mb:.0f} MB) into Google Cloud Storage…",
+                    )
+                    scout.gcs_uri = await asyncio.to_thread(
+                        upload_local_file_to_gcs,
+                        local_path,
+                        f"scout-{scout_id}",
+                    )
+                    db.commit()
+                else:
+                    logger.info(
+                        "Opponent scout %s local video is %.1f MB (%.0fs); skipping full-file GCS upload and using local 2 FPS window slices.",
+                        scout_id,
+                        file_size_mb,
+                        scout.duration_sec or 0.0,
+                    )
 
             def _on_remote_uploaded(file_name: str, file_uri: str) -> None:
                 with SessionLocal() as u_db:

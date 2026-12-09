@@ -1053,7 +1053,12 @@ def test_opponent_scout_chunked_and_gcs_video_upload_endpoints(monkeypatch: pyte
         assert created.status_code == 201
         scout_id = created.json()["id"]
 
-        # 1. Chunked binary upload across 2 chunks (idempotent offset writes)
+        # 1. Chunked binary upload across 2 chunks (idempotent offset writes) — even with Vertex AI + GCS enabled,
+        # upload-complete must return immediately without blocking on a synchronous GCS upload (prevents HTTP 504).
+        monkeypatch.setattr(settings, "use_vertex_ai", True)
+        monkeypatch.setattr(settings, "gcp_project_id", "test-proj")
+        monkeypatch.setattr(settings, "gcs_bucket_name", "test-bucket")
+
         payload_bytes = b"0123456789ABCDEF" * 64  # 1024 bytes
         mid = len(payload_bytes) // 2
         c0 = client.post(
@@ -1075,16 +1080,17 @@ def test_opponent_scout_chunked_and_gcs_video_upload_endpoints(monkeypatch: pyte
         with patch(
             "app.routers.opponent_scouts.probe_video_metadata",
             return_value={"duration_sec": 3600.0, "width": 1280, "height": 720, "has_audio": True},
+        ), patch(
+            "app.routers.opponent_scouts.upload_local_file_to_gcs",
+            side_effect=AssertionError("upload-complete must not block on synchronous GCS upload"),
         ):
             done = client.post(f"/api/opponent-scouts/{scout_id}/upload-complete?filename=game_full.mp4")
         assert done.status_code == 200
         assert done.json()["video_filename"] == "game_full.mp4"
         assert done.json()["duration_sec"] == 3600.0
+        assert done.json()["gcs_uri"] == ""
 
         # 2. Direct GCS V4 Signed PUT endpoints when Vertex AI + GCS are enabled
-        monkeypatch.setattr(settings, "use_vertex_ai", True)
-        monkeypatch.setattr(settings, "gcp_project_id", "test-proj")
-        monkeypatch.setattr(settings, "gcs_bucket_name", "test-bucket")
 
         with patch(
             "app.routers.opponent_scouts.generate_signed_upload_url",
@@ -1120,5 +1126,20 @@ def test_opponent_scout_chunked_and_gcs_video_upload_endpoints(monkeypatch: pyte
 
         with patch("app.routers.opponent_scouts.delete_gcs_uri", return_value=None):
             assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
+
+
+def test_private_app_hudl_url_rejected_with_actionable_warning():
+    """Private app.hudl.com coach library links must be caught cleanly instead of being passed to FFmpeg."""
+    from app.services.hudl_stream import inspect_hudl_stream
+
+    url = "https://app.hudl.com/watch/team146040//analyze?v=VmlkZW82YjE3ZWY1MWExMjgyYjYyY2U3Y2U1ZWU=&team=146040&cx=tm&l=liil0-vdpm0-tlbb0"
+    with patch("app.services.hudl_stream.validate_public_url", return_value=None):
+        info = inspect_hudl_stream(url, probe_duration=False)
+    assert info.requires_login is True
+    assert info.resolved_stream_url == ""
+    assert info.status == "Login Required"
+    assert "app.hudl.com" in info.warning
+    assert "fan.hudl.com" in info.warning
+
 
 
