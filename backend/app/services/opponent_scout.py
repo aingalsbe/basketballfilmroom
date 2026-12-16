@@ -2271,6 +2271,124 @@ def build_opponent_scout_csv(title: str, game_date: str, report: dict) -> str:
     return buf.getvalue()
 
 
+_PLAY_BY_PLAY_EVENT_LABELS: dict[str, str] = {
+    "two_pt_make": "2PT Made",
+    "two_pt_miss": "2PT Missed",
+    "three_pt_make": "3PT Made",
+    "three_pt_miss": "3PT Missed",
+    "ft_make": "Free Throw Made",
+    "ft_miss": "Free Throw Missed",
+    "offensive_rebound": "Offensive Rebound",
+    "defensive_rebound": "Defensive Rebound",
+    "turnover": "Turnover",
+    "steal": "Steal",
+    "assist": "Assist",
+}
+
+_PLAY_BY_PLAY_POINTS: dict[str, int] = {
+    "two_pt_make": 2,
+    "three_pt_make": 3,
+    "ft_make": 1,
+}
+
+
+def build_opponent_scout_play_by_play_csv(
+    title: str,
+    game_date: str,
+    team_a_name: str,
+    team_b_name: str,
+    events: list[dict],
+) -> str:
+    """Export the chronological charted Play-by-Play log with running score as a standalone CSV."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+
+    name_a = (team_a_name or "Team A").strip() or "Team A"
+    name_b = (team_b_name or "Team B").strip() or "Team B"
+
+    def _event_sort_key(item: tuple[int, dict]) -> tuple[float, int]:
+        idx, ev = item
+        sec = ev.get("timestamp_sec")
+        if isinstance(sec, (int, float)) and sec > 0:
+            return float(sec), idx
+        ts = str(ev.get("timestamp") or "").strip()
+        if ts:
+            try:
+                return parse_timestamp_to_seconds(ts), idx
+            except ValueError:
+                pass
+        return float(sec or 0.0), idx
+
+    ordered = [ev for _, ev in sorted(enumerate(events or []), key=_event_sort_key)]
+
+    writer.writerow(["Opponent Scout Play-by-Play", title, game_date])
+    writer.writerow([])
+    writer.writerow(
+        [
+            "Play #",
+            "Timestamp",
+            "Timestamp (sec)",
+            "Team",
+            "Team Side",
+            "Jersey #",
+            "Jersey Color",
+            "Event Type",
+            "Event Code",
+            "Points",
+            f"{name_a} Score",
+            f"{name_b} Score",
+            "Confidence",
+            "Description",
+        ]
+    )
+
+    score_a = 0
+    score_b = 0
+    for play_num, ev in enumerate(ordered, start=1):
+        side = str(ev.get("team") or "").strip()
+        team_label = name_a if side == "team_a" else (name_b if side == "team_b" else side)
+        ev_code = str(ev.get("event_type") or "").strip()
+        ev_label = _PLAY_BY_PLAY_EVENT_LABELS.get(ev_code, ev_code.replace("_", " ").title())
+        pts = _PLAY_BY_PLAY_POINTS.get(ev_code, 0)
+        if side == "team_a":
+            score_a += pts
+        elif side == "team_b":
+            score_b += pts
+
+        raw_sec = ev.get("timestamp_sec")
+        if isinstance(raw_sec, (int, float)):
+            sec_val = round(float(raw_sec), 1)
+        else:
+            try:
+                sec_val = round(parse_timestamp_to_seconds(str(ev.get("timestamp") or "0:00")), 1)
+            except ValueError:
+                sec_val = 0.0
+
+        jersey = str(ev.get("player_jersey") or "").strip()
+        jersey_fmt = f"#{jersey}" if jersey and not jersey.startswith("#") else jersey
+
+        writer.writerow(
+            [
+                play_num,
+                str(ev.get("timestamp") or format_seconds_to_ts(sec_val)),
+                sec_val,
+                team_label,
+                side,
+                jersey_fmt,
+                str(ev.get("jersey_color_seen") or ""),
+                ev_label,
+                ev_code,
+                pts,
+                score_a,
+                score_b,
+                str(ev.get("confidence") or ""),
+                str(ev.get("description") or ""),
+            ]
+        )
+
+    return buf.getvalue()
+
+
 def build_opponent_scout_doc_requests(
     team_name: str,
     title: str,
@@ -2288,9 +2406,18 @@ def build_opponent_scout_doc_requests(
     selected_keys = set(report.get("selected_focus_keys") or ["three_pt_shooters"])
     selected_labels = report.get("selected_focus_labels") or []
 
-    def _fmt_split(m: int, a: int, pct) -> str:
-        p = f"{pct:.1f}%" if isinstance(pct, (int, float)) else "N/A"
-        return f"{m}/{a} ({p})"
+    def _fmt_pct_val(pct) -> str:
+        if isinstance(pct, (int, float)):
+            return f"{pct:.1f}%"
+        try:
+            if pct is not None and str(pct).strip() != "":
+                return f"{float(pct):.1f}%"
+        except (TypeError, ValueError):
+            pass
+        return "N/A"
+
+    def _fmt_split(m, a, pct) -> str:
+        return f"{int(m or 0)}/{int(a or 0)} ({_fmt_pct_val(pct)})"
 
     lines: list[tuple[str, str]] = [
         (f"Opponent Scout Report — {title}\n", "HEADING_1"),
@@ -2299,7 +2426,7 @@ def build_opponent_scout_doc_requests(
     if sb.get("summary"):
         lines.append((f"Scoreboard Verification: {sb['summary']}\n", "NORMAL_TEXT"))
     if selected_labels:
-        lines.append((f"Selected Focuses: General Stats, {', '.join(selected_labels)}\n", "NORMAL_TEXT"))
+        lines.append((f"Selected Focuses: General Stats, {', '.join(str(lbl) for lbl in selected_labels)}\n", "NORMAL_TEXT"))
     if hudl_url:
         lines.append((f"Source Film: {hudl_url}\n", "NORMAL_TEXT"))
 
@@ -2312,20 +2439,20 @@ def build_opponent_scout_doc_requests(
         color_tag = f" ({t.get('jersey_color')})" if t.get("jersey_color") else ""
         pts = t.get("points")
         if pts is None:
-            pts = int(t.get("two_pt_made", 0)) * 2 + int(t.get("three_pt_made", 0)) * 3 + int(t.get("ft_made", 0))
-        lines.append((f"{t.get('team_name', 'Team')}{color_tag} — {pts} PTS\n", "HEADING_3"))
+            pts = int(t.get("two_pt_made") or 0) * 2 + int(t.get("three_pt_made") or 0) * 3 + int(t.get("ft_made") or 0)
+        lines.append((f"{t.get('team_name') or 'Team'}{color_tag} — {int(pts or 0)} PTS\n", "HEADING_3"))
         lines.append(
             (
-                f"2PT: {_fmt_split(t.get('two_pt_made', 0), t.get('two_pt_attempted', 0), t.get('two_pt_pct'))}  |  "
-                f"3PT: {_fmt_split(t.get('three_pt_made', 0), t.get('three_pt_attempted', 0), t.get('three_pt_pct'))}  |  "
-                f"FT: {_fmt_split(t.get('ft_made', 0), t.get('ft_attempted', 0), t.get('ft_pct'))}\n",
+                f"2PT: {_fmt_split(t.get('two_pt_made'), t.get('two_pt_attempted'), t.get('two_pt_pct'))}  |  "
+                f"3PT: {_fmt_split(t.get('three_pt_made'), t.get('three_pt_attempted'), t.get('three_pt_pct'))}  |  "
+                f"FT: {_fmt_split(t.get('ft_made'), t.get('ft_attempted'), t.get('ft_pct'))}\n",
                 "NORMAL_TEXT",
             )
         )
         lines.append(
             (
-                f"Rebounds: {t.get('total_rebounds', 0)} (OREB: {t.get('offensive_rebounds', 0)}, DREB: {t.get('defensive_rebounds', 0)})  |  "
-                f"AST: {t.get('assists', 0)}  |  STL: {t.get('steals', 0)}  |  TOV: {t.get('turnovers', 0)}\n",
+                f"Rebounds: {int(t.get('total_rebounds') or 0)} (OREB: {int(t.get('offensive_rebounds') or 0)}, DREB: {int(t.get('defensive_rebounds') or 0)})  |  "
+                f"AST: {int(t.get('assists') or 0)}  |  STL: {int(t.get('steals') or 0)}  |  TOV: {int(t.get('turnovers') or 0)}\n",
                 "NORMAL_TEXT",
             )
         )
@@ -2336,15 +2463,15 @@ def build_opponent_scout_doc_requests(
             shooters = t.get("three_pt_shooters") or []
             if not shooters and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
                 continue
-            lines.append((f"{t.get('team_name', 'Team')} 3PT Shooters\n", "HEADING_3"))
+            lines.append((f"{t.get('team_name') or 'Team'} 3PT Shooters\n", "HEADING_3"))
             if shooters:
                 for sh in shooters:
-                    ts_list = ", ".join(sh.get("made_timestamps") or [])
+                    ts_list = ", ".join(str(x) for x in (sh.get("made_timestamps") or []))
                     ts_note = f"  [Makes: {ts_list}]" if ts_list else ""
                     lines.append(
                         (
-                            f"• #{sh.get('jersey_number', '?')}: {sh.get('three_pt_made', 0)}/{sh.get('three_pt_attempted', 0)} "
-                            f"({sh.get('three_pt_pct', 0.0):.1f}%){ts_note}\n",
+                            f"• #{sh.get('jersey_number') or '?'}: {int(sh.get('three_pt_made') or 0)}/{int(sh.get('three_pt_attempted') or 0)} "
+                            f"({_fmt_pct_val(sh.get('three_pt_pct'))}){ts_note}\n",
                             "NORMAL_TEXT",
                         )
                     )
@@ -2357,15 +2484,15 @@ def build_opponent_scout_doc_requests(
             scorers = t.get("top_scorers") or []
             if not scorers and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
                 continue
-            lines.append((f"{t.get('team_name', 'Team')} Top Scorers\n", "HEADING_3"))
+            lines.append((f"{t.get('team_name') or 'Team'} Top Scorers\n", "HEADING_3"))
             if scorers:
                 for sc in scorers:
                     lines.append(
                         (
-                            f"• #{sc.get('jersey_number', '?')}: {sc.get('points', 0)} PTS "
-                            f"(2PT {sc.get('two_pt_made', 0)}/{sc.get('two_pt_attempted', 0)}, "
-                            f"3PT {sc.get('three_pt_made', 0)}/{sc.get('three_pt_attempted', 0)}, "
-                            f"FT {sc.get('ft_made', 0)}/{sc.get('ft_attempted', 0)})\n",
+                            f"• #{sc.get('jersey_number') or '?'}: {int(sc.get('points') or 0)} PTS "
+                            f"(2PT {int(sc.get('two_pt_made') or 0)}/{int(sc.get('two_pt_attempted') or 0)}, "
+                            f"3PT {int(sc.get('three_pt_made') or 0)}/{int(sc.get('three_pt_attempted') or 0)}, "
+                            f"FT {int(sc.get('ft_made') or 0)}/{int(sc.get('ft_attempted') or 0)})\n",
                             "NORMAL_TEXT",
                         )
                     )
@@ -2378,14 +2505,14 @@ def build_opponent_scout_doc_requests(
             defs = t.get("defenses_run") or []
             if not defs and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
                 continue
-            lines.append((f"{t.get('team_name', 'Team')} Defensive Schemes\n", "HEADING_3"))
+            lines.append((f"{t.get('team_name') or 'Team'} Defensive Schemes\n", "HEADING_3"))
             if defs:
                 for d in defs:
-                    note_str = f" — {'; '.join(d.get('notes') or [])}" if d.get("notes") else ""
+                    note_str = f" — {'; '.join(str(x) for x in (d.get('notes') or []))}" if d.get("notes") else ""
                     lines.append(
                         (
-                            f"• {d.get('scheme_name', 'Defense')}: {d.get('estimated_share_pct', 0.0):.1f}% "
-                            f"({d.get('occurrences', 0)} possessions){note_str}\n",
+                            f"• {d.get('scheme_name') or 'Defense'}: {_fmt_pct_val(d.get('estimated_share_pct'))} "
+                            f"({int(d.get('occurrences') or 0)} possessions){note_str}\n",
                             "NORMAL_TEXT",
                         )
                     )
@@ -2398,13 +2525,13 @@ def build_opponent_scout_doc_requests(
             rebs = t.get("top_rebounders") or []
             if not rebs and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
                 continue
-            lines.append((f"{t.get('team_name', 'Team')} Top Rebounders\n", "HEADING_3"))
+            lines.append((f"{t.get('team_name') or 'Team'} Top Rebounders\n", "HEADING_3"))
             if rebs:
                 for rb in rebs:
                     lines.append(
                         (
-                            f"• #{rb.get('jersey_number', '?')}: {rb.get('total_rebounds', 0)} REB "
-                            f"({rb.get('offensive_rebounds', 0)} OFF, {rb.get('defensive_rebounds', 0)} DEF)\n",
+                            f"• #{rb.get('jersey_number') or '?'}: {int(rb.get('total_rebounds') or 0)} REB "
+                            f"({int(rb.get('offensive_rebounds') or 0)} OFF, {int(rb.get('defensive_rebounds') or 0)} DEF)\n",
                             "NORMAL_TEXT",
                         )
                     )
@@ -2415,13 +2542,13 @@ def build_opponent_scout_doc_requests(
     if findings:
         lines.append(("TACTICAL & CUSTOM FOCUS FINDINGS\n", "HEADING_2"))
         for f in findings:
-            lines.append((f"{f.get('focus_title', 'Focus')}\n", "HEADING_3"))
+            lines.append((f"{f.get('focus_title') or 'Focus'}\n", "HEADING_3"))
             if f.get("summary"):
                 lines.append((f"{f['summary']}\n", "NORMAL_TEXT"))
             for n in f.get("team_a_notes") or []:
-                lines.append((f"• {team_a.get('team_name', 'Team A')}: {n}\n", "NORMAL_TEXT"))
+                lines.append((f"• {team_a.get('team_name') or 'Team A'}: {n}\n", "NORMAL_TEXT"))
             for n in f.get("team_b_notes") or []:
-                lines.append((f"• {team_b.get('team_name', 'Team B')}: {n}\n", "NORMAL_TEXT"))
+                lines.append((f"• {team_b.get('team_name') or 'Team B'}: {n}\n", "NORMAL_TEXT"))
 
     if brief.get("game_plan_keys"):
         lines.append(("GAME PLAN KEYS\n", "HEADING_2"))

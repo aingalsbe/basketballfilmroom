@@ -39,7 +39,7 @@ from app.services.gcs_storage import (
     upload_local_file_to_gcs,
     validate_public_url,
 )
-from app.services.google_workspace import GoogleWorkspacePublisher
+from app.services.google_workspace import GoogleWorkspacePublisher, extract_google_api_error
 from app.services.knowledge_extractor import format_playbook_context
 from app.services.mailer import build_coach_email_html, send_coach_email
 from app.services.media_prep import estimate_tier1_cost, parse_timestamp_to_seconds, probe_video_metadata
@@ -828,19 +828,24 @@ def publish_to_google_drive_and_email(
         for c in session.report_cards
     ]
 
-    pub_result = publisher.publish_session_packet(
-        team_name=app_cfg["team_name"],
-        session_type=session.session_type,
-        session_date=session.session_date,
-        session_title=session.title,
-        opponent=session.opponent,
-        team_summary=session.team_summary_json,
-        player_cards=cards_payload,
-        root_folder=app_cfg["drive_root_folder"],
-        game_folder=app_cfg["drive_game_folder"],
-        practice_folder=app_cfg["drive_practice_folder"],
-        local_export_dir=export_dir,
-    )
+    try:
+        pub_result = publisher.publish_session_packet(
+            team_name=app_cfg["team_name"],
+            session_type=session.session_type,
+            session_date=session.session_date,
+            session_title=session.title,
+            opponent=session.opponent,
+            team_summary=session.team_summary_json,
+            player_cards=cards_payload,
+            root_folder=app_cfg["drive_root_folder"],
+            game_folder=app_cfg["drive_game_folder"],
+            practice_folder=app_cfg["drive_practice_folder"],
+            local_export_dir=export_dir,
+        )
+    except Exception as exc:
+        logger.exception("Failed publishing Film Session %s to Google Drive", session_id)
+        status_code, detail = extract_google_api_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
 
     if pub_result.get("published_to_drive"):
         session.drive_folder_id = pub_result["folder_id"]

@@ -44,7 +44,7 @@ from app.services.gcs_storage import (
     upload_local_file_to_gcs,
     validate_public_url,
 )
-from app.services.google_workspace import GoogleWorkspacePublisher
+from app.services.google_workspace import GoogleWorkspacePublisher, extract_google_api_error
 from app.services.hudl_stream import capture_hudl_stream_to_mp4, inspect_hudl_stream
 from app.services.media_prep import parse_timestamp_to_seconds, probe_video_metadata
 from app.services.opponent_scout import (
@@ -52,6 +52,7 @@ from app.services.opponent_scout import (
     FocusSpec,
     OpponentScoutPipeline,
     build_opponent_scout_csv,
+    build_opponent_scout_play_by_play_csv,
     build_scoreboard_verification,
     coordinate_and_calculate_opponent_stats,
 )
@@ -850,7 +851,30 @@ def export_opponent_scout_csv(scout_id: str, db: Session = Depends(get_db)):
     return Response(
         content=csv_text,
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_box_score.csv"'},
+    )
+
+
+@router.get("/{scout_id}/export-play-by-play-csv")
+def export_opponent_scout_play_by_play_csv(scout_id: str, db: Session = Depends(get_db)):
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+    if not scout.report_json and not scout.events_json:
+        raise HTTPException(status_code=400, detail="Run the Opponent Scout before exporting Play-by-Play CSV.")
+    events = scout.events_json if isinstance(scout.events_json, list) else []
+    csv_text = build_opponent_scout_play_by_play_csv(
+        title=scout.title,
+        game_date=scout.game_date,
+        team_a_name=scout.team_a_name,
+        team_b_name=scout.team_b_name,
+        events=events,
+    )
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in scout.title)[:60] or "opponent_scout"
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_play_by_play.csv"'},
     )
 
 
@@ -866,15 +890,20 @@ def publish_opponent_scout_drive(scout_id: str, db: Session = Depends(get_db)):
     publisher = GoogleWorkspacePublisher()
     export_dir = settings.storage_path / "exports" / f"scout-{scout.id}"
 
-    pub = publisher.publish_opponent_scout_report(
-        team_name=app_cfg["team_name"],
-        scout_title=scout.title,
-        game_date=scout.game_date,
-        hudl_url=scout.hudl_url,
-        report=scout.report_json,
-        root_folder=app_cfg["drive_root_folder"],
-        local_export_dir=export_dir,
-    )
+    try:
+        pub = publisher.publish_opponent_scout_report(
+            team_name=app_cfg["team_name"],
+            scout_title=scout.title,
+            game_date=scout.game_date,
+            hudl_url=scout.hudl_url,
+            report=scout.report_json,
+            root_folder=app_cfg["drive_root_folder"],
+            local_export_dir=export_dir,
+        )
+    except Exception as exc:
+        logger.exception("Failed publishing Opponent Scout %s to Google Drive", scout_id)
+        status_code, detail = extract_google_api_error(exc)
+        raise HTTPException(status_code=status_code, detail=detail) from exc
     if pub.get("published_to_drive"):
         scout.drive_folder_url = pub.get("folder_url", "")
         scout.google_doc_url = pub.get("doc_url", "")

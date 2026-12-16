@@ -1142,4 +1142,211 @@ def test_private_app_hudl_url_rejected_with_actionable_warning():
     assert "fan.hudl.com" in info.warning
 
 
+def test_opponent_scout_doc_builder_handles_emojis_crlf_and_none_pcts():
+    """Doc builder must tolerate None pcts, normalize CRLF, and compute UTF-16 indices for non-BMP emojis."""
+    from app.services.opponent_scout import build_opponent_scout_doc_requests
+
+    report = {
+        "selected_focus_keys": ["three_pt_shooters", "defenses_run"],
+        "selected_focus_labels": ["Identify 3PT Shooters", "Defenses Run"],
+        "scouting_brief": {
+            "executive_summary": "🏀 High-tempo game!\r\n🎯 Watch #12 in transition.",
+            "focus_findings": [],
+            "game_plan_keys": ["🔥 Close out hard on #12."],
+        },
+        "team_a": {
+            "team_key": "team_a",
+            "team_name": "Waverly",
+            "jersey_color": "White",
+            "points": 50,
+            "two_pt_made": 16,
+            "two_pt_attempted": 30,
+            "two_pt_pct": 53.3,
+            "three_pt_made": 4,
+            "three_pt_attempted": 10,
+            "three_pt_pct": 40.0,
+            "ft_made": 6,
+            "ft_attempted": 8,
+            "ft_pct": 75.0,
+            "total_rebounds": 25,
+            "offensive_rebounds": 8,
+            "defensive_rebounds": 17,
+            "assists": 10,
+            "steals": 6,
+            "turnovers": 9,
+            "three_pt_shooters": [
+                {"jersey_number": "12", "three_pt_made": 2, "three_pt_attempted": 4, "three_pt_pct": None, "made_timestamps": ["04:12"]}
+            ],
+            "defenses_run": [
+                {"scheme_name": "2-3 Zone", "occurrences": 6, "estimated_share_pct": None, "notes": ["Collapsed paint"]}
+            ],
+        },
+        "team_b": {"team_key": "team_b", "team_name": "Opponents", "three_pt_shooters": [], "defenses_run": []},
+    }
+
+    full_text, reqs = build_opponent_scout_doc_requests(
+        team_name="Varsity",
+        title="Waverly Scout",
+        game_date="2026-12-12",
+        hudl_url="",
+        report=report,
+    )
+    assert "\r" not in full_text
+    assert "(N/A)" in full_text
+    assert "2-3 Zone: N/A" in full_text
+
+    # Every updateParagraphStyle endIndex must match UTF-16 code-unit bounds (never exceed 1 + utf16_len(full_text))
+    total_utf16 = len(full_text.encode("utf-16-le")) // 2
+    heading_reqs = [r["updateParagraphStyle"] for r in reqs if "updateParagraphStyle" in r]
+    assert len(heading_reqs) >= 5
+    for hr in heading_reqs:
+        rng = hr["range"]
+        assert 1 <= rng["startIndex"] < rng["endIndex"] <= 1 + total_utf16
+    # Verify the heading AFTER the emoji executive_summary starts at the exact UTF-16 offset (2 code units per emoji)
+    target_heading = "GENERAL TEAM STATS COMPARISON\n"
+    expected_utf16_start = 1 + (len(full_text[: full_text.index(target_heading)].encode("utf-16-le")) // 2)
+    assert any(hr["range"]["startIndex"] == expected_utf16_start for hr in heading_reqs)
+
+
+def test_publish_drive_surfaces_google_auth_errors():
+    """Expired/revoked Google OAuth tokens return 401 with actionable detail instead of bare HTTP 500."""
+    from app.services.google_workspace import GoogleAuthExpiredError
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/opponent-scouts",
+            json={"title": "Auth Error Test", "game_date": "2026-12-12", "team_a_name": "A", "team_b_name": "B"},
+        )
+        assert created.status_code == 201
+        scout_id = created.json()["id"]
+
+        # Run in demo mode so report_json is populated
+        with patch.object(settings, "gemini_api_key", ""), patch.object(settings, "use_vertex_ai", False):
+            run_resp = client.post(f"/api/opponent-scouts/{scout_id}/run")
+            assert run_resp.status_code == 200
+            for _ in range(40):
+                detail = client.get(f"/api/opponent-scouts/{scout_id}").json()
+                if detail["status"] == "ready":
+                    break
+                time.sleep(0.05)
+
+        with patch(
+            "app.services.google_workspace.GoogleWorkspacePublisher.publish_opponent_scout_report",
+            side_effect=GoogleAuthExpiredError("Google OAuth session expired — reconnect Google in Settings."),
+        ):
+            pub = client.post(f"/api/opponent-scouts/{scout_id}/publish-drive")
+        assert pub.status_code == 401
+        assert "reconnect Google" in pub.json()["detail"]
+
+        assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
+
+
+def test_export_box_score_and_play_by_play_csv_are_separate_files():
+    """Box score and Play-by-Play export as two distinct CSV files with chronological ordering and running scores."""
+    import csv
+    import io
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/opponent-scouts",
+            json={
+                "title": "Waverly vs Perry",
+                "game_date": "2026-12-12",
+                "team_a_name": "Waverly",
+                "team_b_name": "Perry",
+            },
+        )
+        assert created.status_code == 201
+        scout_id = created.json()["id"]
+
+        # Seed out-of-order events via PUT /events to verify sorting + running score
+        put_resp = client.put(
+            f"/api/opponent-scouts/{scout_id}/events",
+            json={
+                "events": [
+                    {
+                        "timestamp": "02:30",
+                        "timestamp_sec": 150.0,
+                        "team": "team_b",
+                        "event_type": "two_pt_make",
+                        "player_jersey": "5",
+                        "jersey_color_seen": "Blue",
+                        "confidence": "high",
+                        "description": "Fast break layup",
+                    },
+                    {
+                        "timestamp": "01:05",
+                        "timestamp_sec": 65.0,
+                        "team": "team_a",
+                        "event_type": "three_pt_make",
+                        "player_jersey": "12",
+                        "jersey_color_seen": "White",
+                        "confidence": "high",
+                        "description": "Wing 3PT catch and shoot",
+                    },
+                    {
+                        "timestamp": "02:45",
+                        "timestamp_sec": 165.0,
+                        "team": "team_a",
+                        "event_type": "ft_make",
+                        "player_jersey": "12",
+                        "jersey_color_seen": "White",
+                        "confidence": "high",
+                        "description": "Made free throw",
+                    },
+                ]
+            },
+        )
+        assert put_resp.status_code == 200
+
+        box_resp = client.get(f"/api/opponent-scouts/{scout_id}/export-csv")
+        assert box_resp.status_code == 200
+        assert "_box_score.csv" in box_resp.headers.get("content-disposition", "")
+        assert "Opponent Scout Report" in box_resp.text
+
+        pbp_resp = client.get(f"/api/opponent-scouts/{scout_id}/export-play-by-play-csv")
+        assert pbp_resp.status_code == 200
+        assert "_play_by_play.csv" in pbp_resp.headers.get("content-disposition", "")
+
+        rows = list(csv.reader(io.StringIO(pbp_resp.text)))
+        assert rows[0][0] == "Opponent Scout Play-by-Play"
+        header = rows[2]
+        assert header == [
+            "Play #",
+            "Timestamp",
+            "Timestamp (sec)",
+            "Team",
+            "Team Side",
+            "Jersey #",
+            "Jersey Color",
+            "Event Type",
+            "Event Code",
+            "Points",
+            "Waverly Score",
+            "Perry Score",
+            "Confidence",
+            "Description",
+        ]
+        play_rows = rows[3:]
+        assert len(play_rows) == 3
+        # Play 1 (01:05): Waverly #12 3PT Made -> 3-0
+        assert play_rows[0][1] == "01:05"
+        assert play_rows[0][3] == "Waverly"
+        assert play_rows[0][5] == "#12"
+        assert play_rows[0][7] == "3PT Made"
+        assert play_rows[0][9:12] == ["3", "3", "0"]
+        # Play 2 (02:30): Perry #5 2PT Made -> 3-2
+        assert play_rows[1][1] == "02:30"
+        assert play_rows[1][3] == "Perry"
+        assert play_rows[1][9:12] == ["2", "3", "2"]
+        # Play 3 (02:45): Waverly #12 FT Made -> 4-2
+        assert play_rows[2][1] == "02:45"
+        assert play_rows[2][7] == "Free Throw Made"
+        assert play_rows[2][9:12] == ["1", "4", "2"]
+
+        assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
+
+
+
+
 

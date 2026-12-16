@@ -1,22 +1,22 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BarChart3,
   BookMarked,
   BookOpen,
   ChevronRight,
   Clapperboard,
   Crosshair,
+  ExternalLink,
   Film,
   Plus,
   Settings,
   Trash2,
-  Users,
 } from 'lucide-react';
 import { api } from './api/client';
 import { DrillLibraryView } from './components/DrillLibraryView';
 import { NewSessionView } from './components/NewSessionView';
 import { OpponentScoutView } from './components/OpponentScoutView';
 import { PlaybookView } from './components/PlaybookView';
-import { RosterView } from './components/RosterView';
 import { SessionDetailView } from './components/SessionDetailView';
 import { SettingsView } from './components/SettingsView';
 import { gradeClass } from './types';
@@ -29,7 +29,9 @@ import type {
   SessionListItem,
 } from './types';
 
-type Route = 'sessions' | 'new' | 'scout' | 'drills' | 'playbook' | 'roster' | 'settings';
+const GAME_STATS_DASHBOARD_URL = 'https://datastudio.google.com/reporting/d510aa77-d7c1-4699-b6fb-f1d536934da4';
+
+type Route = 'sessions' | 'new' | 'scout' | 'drills' | 'playbook' | 'settings';
 
 export function App() {
   const [route, setRoute] = useState<Route>('new');
@@ -158,17 +160,15 @@ export function App() {
             >
               <BookMarked size={15} /> Playbook ({playbookEntries.length})
             </button>
-            <button
-              id="nav-roster"
-              type="button"
-              className={`nav-tab ${route === 'roster' ? 'active' : ''}`}
-              onClick={() => {
-                setActiveSessionId(null);
-                setRoute('roster');
-              }}
+            <a
+              id="nav-game-stats"
+              href={GAME_STATS_DASHBOARD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="nav-tab"
             >
-              <Users size={15} /> Roster ({players.length})
-            </button>
+              <BarChart3 size={15} /> Game Stats <ExternalLink size={12} style={{ opacity: 0.65 }} />
+            </a>
             <button
               id="nav-settings"
               type="button"
@@ -284,8 +284,7 @@ export function App() {
         )}
         {route === 'drills' && <DrillLibraryView drills={drills} onRefresh={refreshAll} />}
         {route === 'playbook' && <PlaybookView entries={playbookEntries} onRefresh={refreshAll} />}
-        {route === 'roster' && <RosterView players={players} onRefresh={refreshAll} />}
-        {route === 'settings' && <SettingsView settings={settings} onRefresh={refreshAll} />}
+        {route === 'settings' && <SettingsView settings={settings} players={players} onRefresh={refreshAll} />}
       </main>
     </div>
   );

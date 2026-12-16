@@ -1,14 +1,19 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, ExternalLink, Folder, Save } from 'lucide-react';
+import { CheckCircle2, ExternalLink, Folder, Save, Settings as SettingsIcon, Users } from 'lucide-react';
 import { api } from '../api/client';
-import type { AppSettings } from '../types';
+import type { AppSettings, Player } from '../types';
+import { RosterView } from './RosterView';
+
+type SettingsSubTab = 'general' | 'roster';
 
 interface Props {
   settings: AppSettings | null;
+  players: Player[];
   onRefresh: () => void;
 }
 
-export function SettingsView({ settings, onRefresh }: Props) {
+export function SettingsView({ settings, players, onRefresh }: Props) {
+  const [subTab, setSubTab] = useState<SettingsSubTab>('general');
   const [teamName, setTeamName] = useState('');
   const [coachEmail, setCoachEmail] = useState('');
   const [driveRoot, setDriveRoot] = useState('Basketball');
@@ -67,21 +72,50 @@ export function SettingsView({ settings, onRefresh }: Props) {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1>Team &amp; Google Drive Settings</h1>
-          <p>Configure Google Drive folder routing, disk cleanup, Gemini API status, and Coach email delivery.</p>
+      <div style={{ marginBottom: 18 }}>
+        <div className="segmented" role="tablist" aria-label="Settings Categories">
+          <button
+            id="settings-tab-general"
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'general'}
+            className={subTab === 'general' ? 'active' : ''}
+            onClick={() => setSubTab('general')}
+          >
+            <SettingsIcon size={15} /> Team &amp; Drive
+          </button>
+          <button
+            id="settings-tab-roster"
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'roster'}
+            className={subTab === 'roster' ? 'active' : ''}
+            onClick={() => setSubTab('roster')}
+          >
+            <Users size={15} /> Roster ({players.length})
+          </button>
         </div>
       </div>
 
-      {notice && (
-        <div className="callout callout-success" style={{ marginBottom: 16 }}>
-          <CheckCircle2 size={17} />
-          <span>{notice}</span>
-        </div>
-      )}
+      {subTab === 'roster' ? (
+        <RosterView players={players} onRefresh={onRefresh} />
+      ) : (
+        <>
+          <div className="page-header">
+            <div>
+              <h1>Team &amp; Google Drive Settings</h1>
+              <p>Configure Google Drive folder routing, disk cleanup, Gemini API status, and Coach email delivery.</p>
+            </div>
+          </div>
 
-      <form onSubmit={save}>
+          {notice && (
+            <div className="callout callout-success" style={{ marginBottom: 16 }}>
+              <CheckCircle2 size={17} />
+              <span>{notice}</span>
+            </div>
+          )}
+
+          <form onSubmit={save}>
         <section className="panel">
           <div className="panel-header">
             <div>
@@ -235,6 +269,8 @@ export function SettingsView({ settings, onRefresh }: Props) {
           </div>
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

@@ -1538,7 +1538,14 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
             {report && (
               <>
                 <a href={`/api/opponent-scouts/${detail.id}/export-csv`} className="btn btn-secondary" download>
-                  <Download size={15} /> Export CSV
+                  <Download size={15} /> Box Score CSV
+                </a>
+                <a
+                  href={`/api/opponent-scouts/${detail.id}/export-play-by-play-csv`}
+                  className="btn btn-secondary"
+                  download
+                >
+                  <Download size={15} /> Play-by-Play CSV
                 </a>
                 <button
                   type="button"
@@ -1875,16 +1882,25 @@ export function OpponentScoutView({ scouts, settings, onRefresh }: Props) {
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   {!editMode ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => {
-                        setDraftEvents(detail.events_json || []);
-                        setEditMode(true);
-                      }}
-                    >
-                      <Edit3 size={14} /> Edit / Verify Stats
-                    </button>
+                    <>
+                      <a
+                        href={`/api/opponent-scouts/${detail.id}/export-play-by-play-csv`}
+                        className="btn btn-secondary btn-sm"
+                        download
+                      >
+                        <Download size={14} /> Export Play-by-Play CSV
+                      </a>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          setDraftEvents(detail.events_json || []);
+                          setEditMode(true);
+                        }}
+                      >
+                        <Edit3 size={14} /> Edit / Verify Stats
+                      </button>
+                    </>
                   ) : (
                     <>
                       <button type="button" className="btn btn-secondary btn-sm" onClick={addManualEvent}>

@@ -194,19 +194,42 @@ def build_team_summary_doc_requests(
     return _compile_docs_requests(lines)
 
 
+class GoogleAuthExpiredError(RuntimeError):
+    """Raised when the stored Google OAuth token is expired or revoked and must be reconnected."""
+
+
+def _utf16_len(text: str) -> int:
+    """Google Docs API indices count UTF-16 code units (non-BMP emojis count as 2, not 1)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _compile_docs_requests(lines: list[tuple[str, str]]) -> tuple[str, list[dict]]:
     """Compile styled segments into Google Docs API batchUpdate requests with shaded Coach's Notes callout."""
-    full_text = "".join(text for text, _ in lines)
+    normalized_lines: list[tuple[str, str]] = []
+    for raw_text, style in lines:
+        if not raw_text:
+            continue
+        # Google Docs normalizes CRLF/CR line endings to LF; normalize upfront so indices stay exact.
+        clean_text = str(raw_text).replace("\r\n", "\n").replace("\r", "\n")
+        if clean_text:
+            normalized_lines.append((clean_text, style))
+
+    full_text = "".join(text for text, _ in normalized_lines)
+    if not full_text:
+        return "", []
+
     requests: list[dict] = [{"insertText": {"location": {"index": 1}, "text": full_text}}]
 
     cursor = 1
-    for text, style in lines:
-        end_idx = cursor + len(text)
+    for text, style in normalized_lines:
+        seg_len = _utf16_len(text)
+        end_idx = cursor + seg_len
+        style_end = max(cursor + 1, end_idx - 1) if (text.endswith("\n") and seg_len > 1) else end_idx
         if style in ("HEADING_1", "HEADING_2", "HEADING_3", "SUBTITLE"):
             requests.append(
                 {
                     "updateParagraphStyle": {
-                        "range": {"startIndex": cursor, "endIndex": max(cursor + 1, end_idx - 1)},
+                        "range": {"startIndex": cursor, "endIndex": style_end},
                         "paragraphStyle": {"namedStyleType": style},
                         "fields": "namedStyleType",
                     }
@@ -216,7 +239,7 @@ def _compile_docs_requests(lines: list[tuple[str, str]]) -> tuple[str, list[dict
             requests.append(
                 {
                     "updateParagraphStyle": {
-                        "range": {"startIndex": cursor, "endIndex": max(cursor + 1, end_idx - 1)},
+                        "range": {"startIndex": cursor, "endIndex": style_end},
                         "paragraphStyle": {
                             "shading": {"backgroundColor": {"color": {"rgbColor": {"red": 0.99, "green": 0.96, "blue": 0.91}}}},
                             "indentStart": {"magnitude": 14, "unit": "PT"},
@@ -247,19 +270,35 @@ class GoogleWorkspacePublisher:
         return self.token_path.exists()
 
     def _load_credentials(self):
+        from google.auth.exceptions import RefreshError
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
 
         if not self.token_path.exists():
             return None
-        creds = Credentials.from_authorized_user_file(str(self.token_path), GOOGLE_SCOPES)
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            self.token_path.write_text(creds.to_json(), encoding="utf-8")
+        try:
+            creds = Credentials.from_authorized_user_file(str(self.token_path), GOOGLE_SCOPES)
+        except Exception as exc:
+            raise GoogleAuthExpiredError(
+                f"Saved Google OAuth token could not be read ({exc}). Please reconnect Google Workspace in Settings."
+            ) from exc
+
+        if creds and creds.expired:
+            if not creds.refresh_token:
+                raise GoogleAuthExpiredError(
+                    "Google OAuth access token expired and has no refresh token. Please reconnect Google Workspace in Settings."
+                )
+            try:
+                creds.refresh(Request())
+                self.token_path.write_text(creds.to_json(), encoding="utf-8")
+            except RefreshError as exc:
+                raise GoogleAuthExpiredError(
+                    "Google OAuth session expired or was revoked (invalid_grant). Please reconnect Google Workspace in Settings and try again."
+                ) from exc
         return creds
 
     def _find_or_create_folder(self, drive_svc, name: str, parent_id: str | None = None) -> dict:
-        safe_name = name.replace("'", "\\'")
+        safe_name = name.replace("\\", "\\\\").replace("'", "\\'")
         q = f"mimeType='application/vnd.google-apps.folder' and name='{safe_name}' and trashed=false"
         if parent_id:
             q += f" and '{parent_id}' in parents"
@@ -286,10 +325,18 @@ class GoogleWorkspacePublisher:
             .execute()
         )
         if requests:
-            docs_svc.documents().batchUpdate(
-                documentId=doc_file["id"],
-                body={"requests": requests},
-            ).execute()
+            try:
+                docs_svc.documents().batchUpdate(
+                    documentId=doc_file["id"],
+                    body={"requests": requests},
+                ).execute()
+            except Exception:
+                # Best-effort cleanup so failed batchUpdate doesn't leave blank orphan Google Docs in Drive
+                try:
+                    drive_svc.files().delete(fileId=doc_file["id"]).execute()
+                except Exception:
+                    pass
+                raise
         return doc_file
 
     def publish_session_packet(
@@ -459,7 +506,8 @@ class GoogleWorkspacePublisher:
         if local_export_dir:
             mirror_dir = local_export_dir / root / sub
             mirror_dir.mkdir(parents=True, exist_ok=True)
-            (mirror_dir / f"{doc_title}.txt").write_text(full_text, encoding="utf-8")
+            safe_stem = doc_title[:180].strip(" .") or "Opponent Scout Report"
+            (mirror_dir / f"{safe_stem}.txt").write_text(full_text, encoding="utf-8")
 
         creds = self._load_credentials()
         if creds is None:
@@ -490,4 +538,38 @@ class GoogleWorkspacePublisher:
             "doc_url": doc_obj.get("webViewLink", f"https://docs.google.com/document/d/{doc_obj['id']}/edit"),
             "message": f"Published Opponent Scout Google Doc to {root}/{sub}/{doc_title}.",
         }
+
+
+def extract_google_api_error(exc: Exception) -> tuple[int, str]:
+    """Map Google OAuth / Drive / Docs API exceptions into an actionable (http_status, detail_message)."""
+    if isinstance(exc, GoogleAuthExpiredError):
+        return 401, str(exc)
+
+    status_code = getattr(getattr(exc, "resp", None), "status", None)
+    raw_content = getattr(exc, "content", None)
+    if status_code is not None:
+        api_msg = ""
+        if raw_content:
+            try:
+                decoded = raw_content.decode("utf-8", errors="ignore") if isinstance(raw_content, bytes) else str(raw_content)
+                parsed = json.loads(decoded)
+                err_obj = parsed.get("error") if isinstance(parsed, dict) else None
+                if isinstance(err_obj, dict):
+                    api_msg = str(err_obj.get("message") or "").strip()
+                elif isinstance(err_obj, str):
+                    api_msg = err_obj.strip()
+            except Exception:
+                api_msg = ""
+        api_msg = api_msg or str(exc)
+        if int(status_code) == 401:
+            return 401, f"Google Workspace authorization failed ({api_msg}). Please reconnect Google in Settings."
+        if int(status_code) == 403:
+            return 502, (
+                f"Google Drive/Docs API rejected the request (HTTP 403: {api_msg}). "
+                "Verify Google Docs API & Google Drive API are enabled in your GCP project and reconnect Google in Settings if scopes changed."
+            )
+        return 502, f"Google Drive/Docs API error (HTTP {status_code}): {api_msg}"
+
+    return 500, f"Google Doc publish failed ({type(exc).__name__}: {exc})"
+
 
