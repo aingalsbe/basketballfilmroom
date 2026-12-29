@@ -381,6 +381,10 @@ export interface HudlStreamInspectResponse {
   variants: HudlStreamVariant[];
 }
 
+export type ScoutEventPeriod = '' | 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'OT';
+export type ScoutShotZone = '' | 'rim_paint' | 'mid_range' | 'three_pt';
+export type ScoutPlayContext = '' | 'transition' | 'half_court' | 'second_chance' | 'blob_slob' | 'press_break';
+
 export interface OpponentScoutEvent {
   timestamp: string;
   timestamp_sec: number;
@@ -388,12 +392,16 @@ export interface OpponentScoutEvent {
   event_type: ScoutEventType;
   player_jersey: string;
   jersey_color_seen: string;
+  period?: ScoutEventPeriod;
+  shot_zone?: ScoutShotZone;
+  play_context?: ScoutPlayContext;
   confidence: 'high' | 'medium' | 'low';
   description: string;
 }
 
 export interface ThreePointShooterStat {
   jersey_number: string;
+  player_name?: string;
   three_pt_made: number;
   three_pt_attempted: number;
   three_pt_pct: number;
@@ -403,6 +411,7 @@ export interface ThreePointShooterStat {
 
 export interface TopScorerStat {
   jersey_number: string;
+  player_name?: string;
   points: number;
   two_pt_made: number;
   two_pt_attempted: number;
@@ -415,10 +424,44 @@ export interface TopScorerStat {
 
 export interface TopRebounderStat {
   jersey_number: string;
+  player_name?: string;
   total_rebounds: number;
   offensive_rebounds: number;
   defensive_rebounds: number;
   rebound_timestamps: string[];
+}
+
+export interface PlayerBoxStat {
+  jersey_number: string;
+  player_name?: string;
+  position?: string;
+  points: number;
+  two_pt_made: number;
+  two_pt_attempted: number;
+  three_pt_made: number;
+  three_pt_attempted: number;
+  fg_made: number;
+  fg_attempted: number;
+  fg_pct: number | null;
+  three_pt_pct: number | null;
+  ft_made: number;
+  ft_attempted: number;
+  ft_pct: number | null;
+  total_rebounds: number;
+  offensive_rebounds: number;
+  defensive_rebounds: number;
+  assists: number;
+  steals: number;
+  turnovers: number;
+  efg_pct: number | null;
+  key_timestamps: string[];
+  roster_warning?: string;
+}
+
+export interface QuarterScoreRow {
+  period: string;
+  team_a_points: number;
+  team_b_points: number;
 }
 
 export interface DefenseSchemeSummary {
@@ -458,6 +501,26 @@ export interface TeamBoxStats {
   turnovers: number;
   steals: number;
   assists: number;
+  efg_pct?: number | null;
+  ts_pct?: number | null;
+  three_pt_rate?: number | null;
+  ft_rate?: number | null;
+  oreb_pct?: number | null;
+  tov_pct?: number | null;
+  ast_pct?: number | null;
+  est_possessions?: number;
+  ppp?: number | null;
+  rim_paint_made?: number;
+  rim_paint_attempted?: number;
+  rim_paint_pct?: number | null;
+  mid_range_made?: number;
+  mid_range_attempted?: number;
+  mid_range_pct?: number | null;
+  transition_points?: number;
+  second_chance_points?: number;
+  blob_slob_points?: number;
+  unattributed_points?: number;
+  player_box_score?: PlayerBoxStat[];
   three_pt_shooters: ThreePointShooterStat[];
   unattributed_three_pt_made: number;
   unattributed_three_pt_attempted: number;
@@ -517,6 +580,7 @@ export interface OpponentScoutingBrief {
 export interface OpponentScoutReport {
   team_a: TeamBoxStats;
   team_b: TeamBoxStats;
+  quarter_scores?: QuarterScoreRow[];
   scouting_brief: OpponentScoutingBrief;
   scoreboard_verification?: ScoreboardVerification | null;
   focus_target_team?: FocusTargetTeam;
@@ -557,8 +621,10 @@ export interface OpponentScoutDetail {
   broadcast_id: string;
   team_a_name: string;
   team_a_color: string;
+  team_a_roster_text?: string;
   team_b_name: string;
   team_b_color: string;
+  team_b_roster_text?: string;
   start_ts: string;
   end_ts: string;
   focus_target_team?: FocusTargetTeam;
@@ -568,6 +634,7 @@ export interface OpponentScoutDetail {
   official_score_team_b?: number | null;
   video_filename: string;
   gcs_uri: string;
+  has_playable_video?: boolean;
   duration_sec: number;
   status: string;
   progress_pct: number;
@@ -581,4 +648,97 @@ export interface OpponentScoutDetail {
   created_at: string;
   updated_at: string;
 }
+
+export interface OpponentProfileListItem {
+  team_name: string;
+  normalized_name: string;
+  games_scouted: number;
+  latest_game_date: string;
+  avg_points: number;
+  two_pt_pct: number | null;
+  three_pt_pct: number | null;
+  ft_pct: number | null;
+  efg_pct: number | null;
+  ppp: number | null;
+  top_defense: string;
+}
+
+export interface OpponentProfileGameRow {
+  scout_id: string;
+  title: string;
+  game_date: string;
+  opponent_name: string;
+  team_points: number;
+  opponent_points: number;
+  two_pt_pct: number | null;
+  three_pt_pct: number | null;
+  efg_pct: number | null;
+  ppp: number | null;
+}
+
+export interface OpponentProfilePlayerStat {
+  jersey_number: string;
+  player_name: string;
+  games_played: number;
+  total_points: number;
+  ppg: number;
+  two_pt_made: number;
+  two_pt_attempted: number;
+  three_pt_made: number;
+  three_pt_attempted: number;
+  three_pt_pct: number | null;
+  ft_made: number;
+  ft_attempted: number;
+  total_rebounds: number;
+  rpg: number;
+  assists: number;
+  steals: number;
+  turnovers: number;
+}
+
+export interface OpponentProfileDetail {
+  team_name: string;
+  normalized_name: string;
+  games_scouted: number;
+  total_points: number;
+  avg_points: number;
+  two_pt_made: number;
+  two_pt_attempted: number;
+  two_pt_pct: number | null;
+  three_pt_made: number;
+  three_pt_attempted: number;
+  three_pt_pct: number | null;
+  ft_made: number;
+  ft_attempted: number;
+  ft_pct: number | null;
+  total_rebounds: number;
+  offensive_rebounds: number;
+  defensive_rebounds: number;
+  assists: number;
+  steals: number;
+  turnovers: number;
+  efg_pct: number | null;
+  ts_pct: number | null;
+  three_pt_rate: number | null;
+  ft_rate: number | null;
+  oreb_pct: number | null;
+  tov_pct: number | null;
+  ast_pct: number | null;
+  est_possessions: number;
+  ppp: number | null;
+  rim_paint_made: number;
+  rim_paint_attempted: number;
+  rim_paint_pct: number | null;
+  mid_range_made: number;
+  mid_range_attempted: number;
+  mid_range_pct: number | null;
+  transition_points: number;
+  second_chance_points: number;
+  blob_slob_points: number;
+  defenses_run: DefenseSchemeSummary[];
+  three_pt_shooters: OpponentProfilePlayerStat[];
+  player_box_score: OpponentProfilePlayerStat[];
+  games: OpponentProfileGameRow[];
+}
+
 

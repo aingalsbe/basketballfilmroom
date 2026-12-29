@@ -1,7 +1,14 @@
 import { useMemo, useState } from 'react';
-import { Download, Edit3, Plus, Save, Search, Trash2, X } from 'lucide-react';
-import type { OpponentScoutEvent, ScoutEventType, TeamSide } from '../../types';
-import { EVENT_LABELS } from './scoutHelpers';
+import { Download, Edit3, Play, Plus, Save, Search, Trash2, X } from 'lucide-react';
+import type {
+  OpponentScoutEvent,
+  ScoutEventPeriod,
+  ScoutEventType,
+  ScoutPlayContext,
+  ScoutShotZone,
+  TeamSide,
+} from '../../types';
+import { EVENT_LABELS, PLAY_CONTEXT_LABELS, SHOT_ZONE_LABELS } from './scoutHelpers';
 
 interface Props {
   scoutId: string;
@@ -11,6 +18,7 @@ interface Props {
   timeWindowFilter: { startSec: number; endSec: number; label: string } | null;
   onClearTimeWindow: () => void;
   onSaveEvents: (events: OpponentScoutEvent[]) => Promise<void>;
+  onSeekTimestamp?: (ts: string) => void;
 }
 
 export function ScoutPlayByPlayPanel({
@@ -21,6 +29,7 @@ export function ScoutPlayByPlayPanel({
   timeWindowFilter,
   onClearTimeWindow,
   onSaveEvents,
+  onSeekTimestamp,
 }: Props) {
   const [eventTeamFilter, setEventTeamFilter] = useState<'all' | TeamSide>('all');
   const [eventCatFilter, setEventCatFilter] = useState<'all' | '3pt' | '2pt' | 'ft' | 'reb' | 'tov_stl' | 'ast'>('all');
@@ -46,7 +55,7 @@ export function ScoutPlayByPlayPanel({
         if (eventCatFilter === 'tov_stl' && ev.event_type !== 'turnover' && ev.event_type !== 'steal') return false;
         if (eventCatFilter === 'ast' && ev.event_type !== 'assist') return false;
         if (q) {
-          const hay = `${ev.timestamp} #${ev.player_jersey} ${ev.description} ${EVENT_LABELS[ev.event_type] || ''}`.toLowerCase();
+          const hay = `${ev.timestamp} ${ev.period || ''} #${ev.player_jersey} ${ev.description} ${EVENT_LABELS[ev.event_type] || ''} ${ev.shot_zone || ''} ${ev.play_context || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -68,6 +77,9 @@ export function ScoutPlayByPlayPanel({
         event_type: 'two_pt_make',
         player_jersey: '',
         jersey_color_seen: '',
+        period: '',
+        shot_zone: '',
+        play_context: '',
         confidence: 'high',
         description: 'Manual coach entry',
       },
@@ -90,7 +102,7 @@ export function ScoutPlayByPlayPanel({
         <div>
           <h2 className="panel-title">Charted Play-by-Play Log ({filteredEvents.length})</h2>
           <p className="panel-subtitle">
-            Verify any shot, jersey #, or stat — saving immediately recalculates General Stats, Points, Scoreboard Verification, and Focus Panels.
+            Verify any shot, jersey #, or tactical tag — saving recalculates General Stats, Four Factors, Player Box Score, and Quarter Splits immediately.
           </p>
         </div>
         <div className="page-actions no-print">
@@ -143,7 +155,7 @@ export function ScoutPlayByPlayPanel({
             className="input"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Filter by #jersey, time, or play…"
+            placeholder="Filter by #jersey, quarter, time, or play…"
             aria-label="Filter play-by-play events"
           />
         </div>
@@ -200,10 +212,11 @@ export function ScoutPlayByPlayPanel({
             <thead>
               <tr>
                 <th>Time</th>
+                <th>Qtr</th>
                 <th>Team</th>
                 <th>Event</th>
                 <th>Jersey #</th>
-                <th>Description</th>
+                <th>Tags &amp; Description</th>
                 {editMode && <th style={{ width: 48 }} />}
               </tr>
             </thead>
@@ -222,8 +235,45 @@ export function ScoutPlayByPlayPanel({
                           )
                         }
                       />
+                    ) : onSeekTimestamp ? (
+                      <button
+                        type="button"
+                        className="ts-chip"
+                        style={{ cursor: 'pointer', border: 'none', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        title="Jump to this moment on film"
+                        onClick={() => onSeekTimestamp(ev.timestamp)}
+                      >
+                        <Play size={10} /> {ev.timestamp}
+                      </button>
                     ) : (
                       <span className="ts-chip">{ev.timestamp}</span>
+                    )}
+                  </td>
+                  <td className="mono">
+                    {editMode ? (
+                      <select
+                        className="select"
+                        style={{ padding: '5px 6px', width: 68 }}
+                        value={ev.period || ''}
+                        onChange={(e) =>
+                          setDraftEvents((prev) =>
+                            prev.map((item, idx) =>
+                              idx === origIdx ? { ...item, period: e.target.value as ScoutEventPeriod } : item,
+                            ),
+                          )
+                        }
+                      >
+                        <option value="">—</option>
+                        <option value="Q1">Q1</option>
+                        <option value="Q2">Q2</option>
+                        <option value="Q3">Q3</option>
+                        <option value="Q4">Q4</option>
+                        <option value="OT">OT</option>
+                      </select>
+                    ) : ev.period ? (
+                      <span className="tag mono">{ev.period}</span>
+                    ) : (
+                      <span style={{ color: 'var(--text-muted)' }}>—</span>
                     )}
                   </td>
                   <td>
@@ -275,7 +325,7 @@ export function ScoutPlayByPlayPanel({
                     {editMode ? (
                       <input
                         className="input mono"
-                        style={{ width: 72, padding: '5px 8px' }}
+                        style={{ width: 68, padding: '5px 8px' }}
                         value={ev.player_jersey}
                         placeholder="#"
                         onChange={(e) =>
@@ -292,29 +342,79 @@ export function ScoutPlayByPlayPanel({
                   </td>
                   <td style={{ color: 'var(--text-secondary)' }}>
                     {editMode ? (
-                      <input
-                        className="input"
-                        style={{ padding: '5px 8px' }}
-                        value={ev.description}
-                        onChange={(e) =>
-                          setDraftEvents((prev) =>
-                            prev.map((item, idx) => (idx === origIdx ? { ...item, description: e.target.value } : item)),
-                          )
-                        }
-                      />
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <select
+                          className="select"
+                          style={{ padding: '5px 6px', width: 112 }}
+                          value={ev.shot_zone || ''}
+                          onChange={(e) =>
+                            setDraftEvents((prev) =>
+                              prev.map((item, idx) =>
+                                idx === origIdx ? { ...item, shot_zone: e.target.value as ScoutShotZone } : item,
+                              ),
+                            )
+                          }
+                        >
+                          <option value="">Zone…</option>
+                          <option value="rim_paint">Rim/Paint</option>
+                          <option value="mid_range">Mid-Range</option>
+                          <option value="three_pt">3PT Arc</option>
+                        </select>
+                        <select
+                          className="select"
+                          style={{ padding: '5px 6px', width: 118 }}
+                          value={ev.play_context || ''}
+                          onChange={(e) =>
+                            setDraftEvents((prev) =>
+                              prev.map((item, idx) =>
+                                idx === origIdx ? { ...item, play_context: e.target.value as ScoutPlayContext } : item,
+                              ),
+                            )
+                          }
+                        >
+                          <option value="">Context…</option>
+                          <option value="transition">Transition</option>
+                          <option value="half_court">Half-Court</option>
+                          <option value="second_chance">2nd Chance</option>
+                          <option value="blob_slob">BLOB/SLOB</option>
+                          <option value="press_break">Press Break</option>
+                        </select>
+                        <input
+                          className="input"
+                          style={{ padding: '5px 8px', flex: '1 1 180px' }}
+                          value={ev.description}
+                          onChange={(e) =>
+                            setDraftEvents((prev) =>
+                              prev.map((item, idx) => (idx === origIdx ? { ...item, description: e.target.value } : item)),
+                            )
+                          }
+                        />
+                      </div>
                     ) : (
-                      ev.description || '—'
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {ev.shot_zone && SHOT_ZONE_LABELS[ev.shot_zone] && (
+                          <span className="tag" style={{ fontSize: 11 }}>
+                            {SHOT_ZONE_LABELS[ev.shot_zone]}
+                          </span>
+                        )}
+                        {ev.play_context && PLAY_CONTEXT_LABELS[ev.play_context] && (
+                          <span className="tag" style={{ fontSize: 11 }}>
+                            {PLAY_CONTEXT_LABELS[ev.play_context]}
+                          </span>
+                        )}
+                        <span>{ev.description || '—'}</span>
+                      </div>
                     )}
                   </td>
                   {editMode && (
                     <td>
                       <button
                         type="button"
-                        className="btn btn-danger-ghost btn-sm"
+                        className="btn btn-ghost btn-icon"
                         onClick={() => setDraftEvents((prev) => prev.filter((_, idx) => idx !== origIdx))}
-                        aria-label="Remove event"
+                        aria-label="Remove play"
                       >
-                        <Trash2 size={14} />
+                        <Trash2 size={14} color="var(--danger-text)" />
                       </button>
                     </td>
                   )}

@@ -1326,6 +1326,10 @@ def test_export_box_score_and_play_by_play_csv_are_separate_files():
             "Perry Score",
             "Confidence",
             "Description",
+            "Player Name",
+            "Period",
+            "Shot Zone",
+            "Play Context",
         ]
         play_rows = rows[3:]
         assert len(play_rows) == 3
@@ -1345,6 +1349,355 @@ def test_export_box_score_and_play_by_play_csv_are_separate_files():
         assert play_rows[2][9:12] == ["1", "4", "2"]
 
         assert client.delete(f"/api/opponent-scouts/{scout_id}").status_code == 204
+
+
+# ---------------------------------------------------------------------------
+# Chunk 2 (P0–P3) Enhancement Tests
+# ---------------------------------------------------------------------------
+
+def test_cross_type_boundary_dedupe_collapses_2pt_and_3pt_within_3s():
+    """Adjacent-window boundary duplicate logged as 2PT in Win 0 and 3PT in Win 1 within <=3s collapses cleanly."""
+    events = [
+        OpponentScoutEvent(
+            timestamp="02:11",
+            timestamp_sec=131.0,
+            team="team_a",
+            event_type="two_pt_make",
+            player_jersey="14",
+            confidence="low",
+            shot_zone="mid_range",
+            description="Long jumper",
+        ),
+        OpponentScoutEvent(
+            timestamp="02:12",
+            timestamp_sec=132.0,
+            team="team_a",
+            event_type="three_pt_make",
+            player_jersey="14",
+            confidence="high",
+            shot_zone="three_pt",
+            description="Deep wing 3PT",
+        ),
+        # Distinct genuine 2PT inside the SAME window 1 should NOT collapse with the 3PT
+        OpponentScoutEvent(
+            timestamp="02:14",
+            timestamp_sec=134.0,
+            team="team_a",
+            event_type="two_pt_make",
+            player_jersey="22",
+            confidence="high",
+            shot_zone="rim_paint",
+            description="Putback layup",
+        ),
+    ]
+    deduped, team_a, _ = coordinate_and_calculate_opponent_stats(
+        events,
+        team_a_name="Waverly",
+        team_b_name="Perry",
+        event_window_indices=[0, 1, 1],
+    )
+    assert len(deduped) == 2
+    assert team_a.three_pt_made == 1
+    assert team_a.two_pt_made == 1
+    assert team_a.points == 5
+
+
+def test_roster_quick_paste_parsing_four_factors_player_box_and_quarter_splits():
+    """Roster parser, deterministic Four Factors, full individual Player Box Score, shot zones & quarter splits."""
+    from app.services.opponent_scout import (
+        build_opponent_scout_csv,
+        build_opponent_scout_doc_requests,
+        compute_quarter_scores,
+        parse_opponent_roster_text,
+    )
+
+    roster_a = parse_opponent_roster_text("#14 Alex Smith (G)\n22 Jordan Davis - C\n3, 10")
+    assert roster_a["14"] == {"name": "Alex Smith", "position": "G"}
+    assert roster_a["22"] == {"name": "Jordan Davis", "position": "C"}
+    assert "3" in roster_a and "10" in roster_a
+
+    roster_b = parse_opponent_roster_text("#2 Sam Miller (PG), #23 Chris Brooks (G)")
+    assert roster_b["2"]["name"] == "Sam Miller"
+    assert roster_b["23"]["position"] == "G"
+
+    events = [
+        OpponentScoutEvent(timestamp="01:10", period="Q1", shot_zone="three_pt", play_context="transition", team="team_a", event_type="three_pt_make", player_jersey="14", confidence="high"),
+        OpponentScoutEvent(timestamp="01:10", period="Q1", play_context="transition", team="team_a", event_type="assist", player_jersey="3", confidence="high"),
+        OpponentScoutEvent(timestamp="02:00", period="Q1", shot_zone="rim_paint", play_context="second_chance", team="team_a", event_type="two_pt_make", player_jersey="22", confidence="high"),
+        OpponentScoutEvent(timestamp="02:30", period="Q1", play_context="half_court", team="team_a", event_type="offensive_rebound", player_jersey="22", confidence="high"),
+        OpponentScoutEvent(timestamp="03:10", period="Q2", shot_zone="mid_range", play_context="blob_slob", team="team_a", event_type="two_pt_make", player_jersey="", confidence="medium"),
+        OpponentScoutEvent(timestamp="03:40", period="Q2", play_context="half_court", team="team_a", event_type="turnover", player_jersey="99", confidence="low"),
+        OpponentScoutEvent(timestamp="04:00", period="Q1", shot_zone="rim_paint", play_context="half_court", team="team_b", event_type="two_pt_make", player_jersey="2", confidence="high"),
+        OpponentScoutEvent(timestamp="04:20", period="Q2", play_context="half_court", team="team_b", event_type="defensive_rebound", player_jersey="23", confidence="high"),
+        OpponentScoutEvent(timestamp="04:25", period="Q2", play_context="transition", team="team_b", event_type="steal", player_jersey="2", confidence="high"),
+    ]
+    deduped, ta, tb = coordinate_and_calculate_opponent_stats(
+        events,
+        team_a_name="Waverly",
+        team_b_name="Perry",
+        selected_focus_keys=["three_pt_shooters", "top_scorers"],
+        team_a_roster=roster_a,
+        team_b_roster=roster_b,
+    )
+    q_scores = compute_quarter_scores(deduped)
+    assert [(q.period, q.team_a_points, q.team_b_points) for q in q_scores] == [("Q1", 5, 2), ("Q2", 2, 0)]
+
+    # Four Factors & Tactical splits
+    assert ta.points == 7
+    assert ta.efg_pct == round(((3 + 0.5 * 1) / 3) * 100.0, 1)
+    assert ta.oreb_pct == 50.0  # 1 OREB / (1 OREB + 1 opp DREB)
+    assert ta.rim_paint_made == 1 and ta.rim_paint_attempted == 1
+    assert ta.mid_range_made == 1 and ta.mid_range_attempted == 1
+    assert ta.transition_points == 3
+    assert ta.second_chance_points == 2
+    assert ta.blob_slob_points == 2
+    assert ta.unattributed_points == 2
+
+    # Full Individual Player Box Score (including AST/STL/TOV + roster names + roster warning on #99)
+    pbox_a = {p.jersey_number: p for p in ta.player_box_score}
+    assert pbox_a["14"].player_name == "Alex Smith"
+    assert pbox_a["14"].position == "G"
+    assert pbox_a["3"].assists == 1
+    assert pbox_a["99"].turnovers == 1
+    assert "Not on pasted roster" in pbox_a["99"].roster_warning
+
+    pbox_b = {p.jersey_number: p for p in tb.player_box_score}
+    assert pbox_b["2"].steals == 1
+    assert pbox_b["2"].player_name == "Sam Miller"
+
+    # Prompt grounding includes roster entries
+    pipeline = OpponentScoutPipeline()
+    from app.services.media_prep import VideoWindow
+    prompt = pipeline._build_watcher_prompt(
+        VideoWindow(0, "s1", "Game", "game_quarter", 0, 120, "full", ""),
+        "Waverly",
+        "Perry",
+        "White",
+        "Blue",
+        team_a_roster=roster_a,
+        team_b_roster=roster_b,
+        scoreboard_left_team="team_a",
+    )
+    assert "#14 Alex Smith (G)" in prompt
+    assert "SCOREBOARD SLOT LOCK" in prompt
+
+    # CSV & Google Doc include Four Factors, Quarter Scores, and Player Names
+    rep_dict = {
+        "team_a": ta.model_dump(),
+        "team_b": tb.model_dump(),
+        "quarter_scores": [q.model_dump() for q in q_scores],
+        "selected_focus_keys": ["three_pt_shooters", "top_scorers"],
+        "scouting_brief": {"executive_summary": "Summary", "focus_findings": [], "game_plan_keys": []},
+    }
+    csv_text = build_opponent_scout_csv("Waverly vs Perry", "2026-12-12", rep_dict)
+    assert "eFG%" in csv_text
+    assert "Quarter-by-Quarter Scoring" in csv_text
+    assert "Individual Player Box Score" in csv_text
+    assert "Alex Smith" in csv_text
+
+    doc_text, _ = build_opponent_scout_doc_requests("Varsity", "Waverly vs Perry", "2026-12-12", "", rep_dict)
+    assert "QUARTER-BY-QUARTER SCORING" in doc_text
+    assert "INDIVIDUAL PLAYER BOX SCORE" in doc_text
+    assert "#14 Alex Smith" in doc_text
+
+
+@pytest.mark.asyncio
+async def test_start_end_ts_honored_on_local_mp4_and_stage1_5_runs_at_3fps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """start_sec/end_sec strictly bound watched windows on local/GCS uploads, and Stage 1.5 re-watches at 3.0 FPS with slot lock."""
+    monkeypatch.setattr(settings, "use_vertex_ai", True)
+    monkeypatch.setattr(settings, "gcp_project_id", "test-gcp")
+    monkeypatch.setattr(settings, "gcs_bucket_name", "test-bucket")
+    monkeypatch.setattr(settings, "enable_dead_time_filter", False)
+
+    fake_gemini = MagicMock()
+    fake_gemini.is_vertex_ai = True
+    fake_gemini.is_live = True
+
+    calls: list[dict] = []
+
+    async def _fake_remote(**kwargs):
+        calls.append(kwargs)
+        label = kwargs.get("label", "")
+        if label.startswith("scout-audit:"):
+            assert kwargs.get("fps") == 3.0
+            assert "SCOREBOARD SLOT LOCK" in kwargs.get("prompt", "")
+            return OpponentWatcherWindowOutput(
+                scoreboard_visible=True,
+                scoreboard_left_team="team_a",
+                scoreboard_start_team_a=10,
+                scoreboard_end_team_a=15,
+                scoreboard_start_team_b=8,
+                scoreboard_end_team_b=10,
+                events=[
+                    OpponentScoutEvent(timestamp="00:20", period="Q2", team="team_a", event_type="three_pt_make", player_jersey="14"),
+                    OpponentScoutEvent(timestamp="00:45", period="Q2", team="team_a", event_type="two_pt_make", player_jersey="22"),
+                    OpponentScoutEvent(timestamp="01:00", period="Q2", team="team_b", event_type="two_pt_make", player_jersey="2"),
+                ],
+            )
+        # First pass misses Team A's 3-pointer (10->15 expected +5, charted +2)
+        return OpponentWatcherWindowOutput(
+            scoreboard_visible=True,
+            scoreboard_left_team="team_a",
+            scoreboard_start_team_a=10,
+            scoreboard_end_team_a=15,
+            scoreboard_start_team_b=8,
+            scoreboard_end_team_b=10,
+            events=[
+                OpponentScoutEvent(timestamp="00:45", period="Q2", team="team_a", event_type="two_pt_make", player_jersey="22"),
+                OpponentScoutEvent(timestamp="01:00", period="Q2", team="team_b", event_type="two_pt_make", player_jersey="2"),
+            ],
+        )
+
+    async def _fake_structured(**kwargs):
+        return OpponentScoutingBriefOutput(executive_summary="Bounded clip analyzed.")
+
+    fake_gemini.analyze_remote_video = _fake_remote
+    fake_gemini.generate_structured = _fake_structured
+
+    with patch("app.services.gcs_storage.get_gcs_blob_size", return_value=20 * 1024 * 1024):
+        pipeline = OpponentScoutPipeline(gemini=fake_gemini)
+        res = await pipeline.run(
+            title="Bounded MP4 Test",
+            team_a_name="Waverly",
+            team_b_name="Perry",
+            gcs_uri="gs://test-bucket/courtiq/sessions/s2/multi_game.mp4",
+            video_duration_sec=3600.0,  # 60 min multi-game file
+            start_sec=600.0,  # 10:00
+            end_sec=720.0,  # 12:00 (2-min slice -> 1 window!)
+            work_dir=tmp_path / "work",
+            deferred_retry_cooldown_sec=0.0,
+        )
+
+    assert len(calls) == 2  # 1 Pass-1 window inside [600, 720] + 1 Stage 1.5 3.0 FPS re-watch
+    assert calls[0]["start_sec"] == 600.0
+    assert calls[0]["end_sec"] == 720.0
+    assert calls[1]["fps"] == 3.0
+    assert res.report.team_a.points == 5
+    assert res.report.scoreboard_verification is not None
+    assert res.report.scoreboard_verification.status == "verified"
+    assert res.checkpoint is not None
+    assert res.checkpoint["scoreboard_left_team"] == "team_a"
+
+
+def test_cancel_resynthesize_multi_game_profiles_and_video_stream_range(tmp_path: Path):
+    """End-to-end API checks for /cancel, /resynthesize, /profiles multi-game rollups, and /video-stream Range + GCS redirect."""
+    from app.db import SessionLocal
+    from app.models import OpponentScout
+
+    with TestClient(app) as client:
+        # 1. Verify 3 new built-in P2 focus presets are seeded
+        tpls = client.get("/api/opponent-scouts/focus-templates").json()
+        slugs = {t["slug"] for t in tpls}
+        assert {"blob_slob_sets", "press_packages", "key_player_tendencies"}.issubset(slugs)
+
+        # 2. Create 2 scouts featuring "Waverly High" (different casing) and run them in Demo mode
+        s1 = client.post(
+            "/api/opponent-scouts",
+            json={
+                "title": "Waverly vs Perry",
+                "game_date": "2026-12-10",
+                "team_a_name": "Waverly High",
+                "team_a_color": "White",
+                "team_a_roster_text": "#14 Alex Smith (G), #22 Jordan Davis (C)",
+                "team_b_name": "Perry",
+                "team_b_color": "Blue",
+                "selected_focuses": ["three_pt_shooters", "top_scorers", "defenses_run"],
+            },
+        ).json()
+        s2 = client.post(
+            "/api/opponent-scouts",
+            json={
+                "title": "Shawnee vs Waverly",
+                "game_date": "2026-12-14",
+                "team_a_name": "Shawnee",
+                "team_a_color": "Red",
+                "team_b_name": "waverly high",
+                "team_b_color": "White",
+                "selected_focuses": ["three_pt_shooters", "top_scorers", "defenses_run"],
+            },
+        ).json()
+
+        for sid in (s1["id"], s2["id"]):
+            client.post(f"/api/opponent-scouts/{sid}/run")
+            for _ in range(40):
+                d = client.get(f"/api/opponent-scouts/{sid}").json()
+                if d["status"] == "ready":
+                    break
+                time.sleep(0.05)
+
+        # 3. Verify Multi-Game Opponent Profile rolls up both games cleanly
+        profiles = client.get("/api/opponent-scouts/profiles").json()
+        waverly_item = next((p for p in profiles if p["normalized_name"] == "waverly high"), None)
+        assert waverly_item is not None
+        assert waverly_item["games_scouted"] == 2
+
+        prof_detail = client.get("/api/opponent-scouts/profiles/Waverly%20High").json()
+        assert prof_detail["games_scouted"] == 2
+        assert len(prof_detail["games"]) == 2
+        assert prof_detail["total_points"] > 30
+        assert prof_detail["efg_pct"] is not None
+        assert len(prof_detail["defenses_run"]) >= 1
+        assert len(prof_detail["player_box_score"]) >= 1
+
+        # 4. Verify /resynthesize refreshes Scouting Brief after event edit while keeping defenses
+        resyn = client.post(f"/api/opponent-scouts/{s1['id']}/resynthesize")
+        assert resyn.status_code == 200
+        resyn_data = resyn.json()
+        assert resyn_data["status"] == "ready"
+        assert len(resyn_data["report_json"]["team_a"]["defenses_run"]) >= 1
+        assert len(resyn_data["report_json"]["quarter_scores"]) == 4
+        assert any(p["player_name"] == "Alex Smith" for p in resyn_data["report_json"]["team_a"]["player_box_score"])
+
+        # 5. Verify /cancel marks an active scout cancelled
+        with SessionLocal() as db:
+            row = db.get(OpponentScout, s2["id"])
+            assert row is not None
+            row.status = "watching"
+            db.commit()
+        cancel_res = client.post(f"/api/opponent-scouts/{s2['id']}/cancel")
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["status"] == "cancelled"
+
+        # 6. Verify /video-stream HTTP Range (206) for local MP4 & 307 redirect for GCS URI
+        fake_mp4 = tmp_path / "game_clip.mp4"
+        fake_mp4.write_bytes(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        with SessionLocal() as db:
+            row = db.get(OpponentScout, s1["id"])
+            assert row is not None
+            row.video_path = str(fake_mp4)
+            db.commit()
+
+        d1 = client.get(f"/api/opponent-scouts/{s1['id']}").json()
+        assert d1["has_playable_video"] is True
+
+        range_res = client.get(
+            f"/api/opponent-scouts/{s1['id']}/video-stream",
+            headers={"Range": "bytes=0-9"},
+        )
+        assert range_res.status_code == 206
+        assert range_res.content == b"0123456789"
+        assert range_res.headers["content-range"] == "bytes 0-9/36"
+
+        with SessionLocal() as db:
+            row = db.get(OpponentScout, s2["id"])
+            assert row is not None
+            row.video_path = ""
+            row.gcs_uri = "gs://test-bucket/courtiq/sessions/scout-2/clip.mp4"
+            db.commit()
+
+        with patch(
+            "app.routers.opponent_scouts.generate_signed_read_url",
+            return_value="https://storage.googleapis.com/signed-clip.mp4?sig=abc",
+        ):
+            redir = client.get(f"/api/opponent-scouts/{s2['id']}/video-stream", follow_redirects=False)
+            assert redir.status_code == 307
+            assert redir.headers["location"] == "https://storage.googleapis.com/signed-clip.mp4?sig=abc"
+
+        assert client.delete(f"/api/opponent-scouts/{s1['id']}").status_code == 204
+        assert client.delete(f"/api/opponent-scouts/{s2['id']}").status_code == 204
+
 
 
 

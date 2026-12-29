@@ -224,10 +224,12 @@ class OpponentScout(Base):
     # Both teams being charted
     team_a_name: Mapped[str] = mapped_column(String(140), nullable=False, default="Team A")
     team_a_color: Mapped[str] = mapped_column(String(48), default="")
+    team_a_roster_text: Mapped[str] = mapped_column(Text, default="")
     team_b_name: Mapped[str] = mapped_column(String(140), nullable=False, default="Team B")
     team_b_color: Mapped[str] = mapped_column(String(48), default="")
+    team_b_roster_text: Mapped[str] = mapped_column(Text, default="")
 
-    # Optional clip bounds (crucial for multi-game Hudl gym broadcasts)
+    # Optional clip bounds (crucial for multi-game Hudl gym broadcasts & multi-game MP4 uploads)
     start_ts: Mapped[str] = mapped_column(String(16), default="")
     end_ts: Mapped[str] = mapped_column(String(16), default="")
 
@@ -250,14 +252,15 @@ class OpponentScout(Base):
     gemini_file_expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Pipeline execution state
-    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | fetching_stream | watching | aggregating | synthesizing | ready | failed
+    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | fetching_stream | watching | aggregating | synthesizing | ready | failed | cancelled
     progress_pct: Mapped[int] = mapped_column(Integer, default=0)
     status_message: Mapped[str] = mapped_column(Text, default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
     execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
 
-    # Checkpointed play-by-play events & computed two-team report
+    # Checkpointed play-by-play events, Stage 1.5/2 observations checkpoint & computed two-team report
     events_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    checkpoint_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     report_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # Optional Google Drive publish links

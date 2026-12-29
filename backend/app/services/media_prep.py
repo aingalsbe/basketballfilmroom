@@ -206,6 +206,7 @@ def slice_window_with_ffmpeg(
     source_video: Path | str,
     window: VideoWindow,
     output_dir: Path,
+    fps: float | None = None,
 ) -> Path:
     """Slice a specific time window from Hudl MP4 (local Path or signed HTTPS URL), preserving audio and optional half-court crop.
 
@@ -213,7 +214,9 @@ def slice_window_with_ffmpeg(
     seam stays visible while effectively boosting jersey pixel resolution for the VLM.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    out_path = output_dir / f"win_{window.window_index:03d}_{window.segment_id[:8]}.mp4"
+    fps_val = float(fps) if (fps is not None and fps > 0) else float(settings.gemini_video_fps or 2.0)
+    fps_tag = f"_{int(round(fps_val * 10))}dfps" if fps is not None else ""
+    out_path = output_dir / f"win_{window.window_index:03d}_{window.segment_id[:8]}{fps_tag}.mp4"
     duration = max(1.0, window.end_sec - window.start_sec)
     is_http = isinstance(source_video, str) and source_video.startswith(("http://", "https://"))
 
@@ -223,9 +226,10 @@ def slice_window_with_ffmpeg(
     elif window.court_zone == "right_half":
         vf_filters.append("crop=iw*0.58:ih:iw*0.42:0")
 
-    # Gemini samples video at 1-2 FPS; encoding at 2 FPS + 960px wide with ultrafast preset is ~15x faster
+    # Gemini samples video at 1-3 FPS; encoding at target FPS + 960px wide with ultrafast preset is ~15x faster
     # on CPU-only droplets and 10x smaller to upload while keeping crisp jersey edges and full audio.
-    vf_filters.append("fps=2")
+    fps_str = f"{fps_val:.1f}".rstrip("0").rstrip(".")
+    vf_filters.append(f"fps={fps_str}")
     vf_filters.append("scale='min(960,iw)':-2")
 
     cmd = ["ffmpeg", "-y"]

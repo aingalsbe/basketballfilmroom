@@ -110,6 +110,42 @@ DEFAULT_SCOUT_FOCUSES = [
         "default_enabled": False,
         "sort_order": 70,
     },
+    {
+        "slug": "blob_slob_sets",
+        "name": "BLOB / SLOB Set Plays",
+        "description": "Baseline & sideline out-of-bounds alignments (Box, Stack, Line), primary cutters, and inbounders.",
+        "prompt_instructions": (
+            "Chart every baseline out-of-bounds (BLOB) and sideline out-of-bounds (SLOB) formation (e.g., Box, Stack, 4-Low), "
+            "the inbounder's jersey #, primary screening action, and target shooter/cutter with timestamps in focus_observations."
+        ),
+        "is_builtin": True,
+        "default_enabled": False,
+        "sort_order": 80,
+    },
+    {
+        "slug": "press_packages",
+        "name": "Press & Press-Break Packages",
+        "description": "Full-court press triggers, trap zones (corners/half-court), and press-break alignments.",
+        "prompt_instructions": (
+            "Document when full-court or 3/4-court pressure is deployed (after made FT, after made FG, timeout), "
+            "exact trap zones, and how they attack or break opposing presses (middle flasher, sideline outlets) in focus_observations."
+        ),
+        "is_builtin": True,
+        "default_enabled": False,
+        "sort_order": 90,
+    },
+    {
+        "slug": "key_player_tendencies",
+        "name": "Key Player Tendencies (Hand & Spots)",
+        "description": "Dominant driving hand, favorite shooting spots, and counter moves of top offensive players.",
+        "prompt_instructions": (
+            "For the top offensive threats (by jersey #), record dominant driving hand (right vs left), preferred shot spots "
+            "(corner 3, wing pull-up, rim finisher), screen preferences, and weak-hand vulnerabilities in focus_observations."
+        ),
+        "is_builtin": True,
+        "default_enabled": False,
+        "sort_order": 100,
+    },
 ]
 
 
@@ -213,6 +249,9 @@ def _run_lightweight_migrations() -> None:
             ("custom_focus_notes", "TEXT DEFAULT ''"),
             ("official_score_team_a", "INTEGER"),
             ("official_score_team_b", "INTEGER"),
+            ("team_a_roster_text", "TEXT DEFAULT ''"),
+            ("team_b_roster_text", "TEXT DEFAULT ''"),
+            ("checkpoint_json", "JSON"),
         ],
     }
 

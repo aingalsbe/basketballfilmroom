@@ -15,7 +15,9 @@ import {
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
+  Users,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -29,17 +31,29 @@ import type {
 } from '../types';
 import { CreateScoutForm } from './scout/CreateScoutForm';
 import { FocusPicker } from './scout/FocusPicker';
+import { OpponentProfilesPanel } from './scout/OpponentProfilesPanel';
+import { ScoutClipModal } from './scout/ScoutClipModal';
 import { ScoutPlayByPlayPanel } from './scout/ScoutPlayByPlayPanel';
 import {
   DefensesRunPanel,
   FocusFindingsPanel,
+  FourFactorsPanel,
+  PlayerBoxScorePanel,
+  QuarterScoringPanel,
   ScoreboardVerificationBanner,
   ScoutProgressStepper,
   ShooterPanel,
   TopReboundersPanel,
   TopScorersPanel,
 } from './scout/ScoutReportPanels';
-import { CORE_3_FOCUSES, RUNNING_STATUSES, fmtDuration, fmtPct, teamInScope } from './scout/scoutHelpers';
+import {
+  CORE_3_FOCUSES,
+  RUNNING_STATUSES,
+  fmtDuration,
+  fmtPct,
+  parseTsToSec,
+  teamInScope,
+} from './scout/scoutHelpers';
 import { ConfirmDialog } from './ui/ConfirmDialog';
 import { ExportMenu } from './ui/ExportMenu';
 import type { ActionMenuItem } from './ui/ExportMenu';
@@ -55,7 +69,7 @@ interface Props {
 }
 
 type DetailTab = 'overview' | 'focuses' | 'play_by_play';
-type HubMode = 'list' | 'new';
+type HubMode = 'list' | 'profiles' | 'new';
 
 export function OpponentScoutView({
   scouts,
@@ -73,10 +87,13 @@ export function OpponentScoutView({
   const [detailTab, setDetailTab] = useState<DetailTab>('overview');
   const [detailError, setDetailError] = useState('');
   const [publishing, setPublishing] = useState(false);
+  const [resynthesizing, setResynthesizing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [publishMsg, setPublishMsg] = useState<{ text: string; url?: string } | null>(null);
   const [timeWindowFilter, setTimeWindowFilter] = useState<{ startSec: number; endSec: number; label: string } | null>(
     null,
   );
+  const [activeClip, setActiveClip] = useState<{ ts: string; sec: number } | null>(null);
 
   // Confirm dialogs
   const [pendingDeleteScout, setPendingDeleteScout] = useState<OpponentScoutListItem | null>(null);
@@ -95,6 +112,8 @@ export function OpponentScoutView({
   const [editFocusSlugs, setEditFocusSlugs] = useState<string[]>([]);
   const [editFocusTarget, setEditFocusTarget] = useState<FocusTargetTeam>('both');
   const [editFocusNotes, setEditFocusNotes] = useState('');
+  const [editTeamARoster, setEditTeamARoster] = useState('');
+  const [editTeamBRoster, setEditTeamBRoster] = useState('');
   const [savingFocuses, setSavingFocuses] = useState(false);
 
   useEffect(() => {
@@ -162,6 +181,7 @@ export function OpponentScoutView({
     setPublishMsg(null);
     setEditingFocuses(false);
     setTimeWindowFilter(null);
+    setActiveClip(null);
     setDetailTab('overview');
     onSelectScout(id);
   }
@@ -172,6 +192,7 @@ export function OpponentScoutView({
     setPublishMsg(null);
     setEditingFocuses(false);
     setTimeWindowFilter(null);
+    setActiveClip(null);
     onSelectScout(null);
     setHubMode('list');
   }
@@ -241,11 +262,49 @@ export function OpponentScoutView({
     await refreshDetail(detail.id);
   }
 
+  async function handleCancelScout() {
+    if (!detail) return;
+    setCancelling(true);
+    setDetailError('');
+    try {
+      const updated = await api.cancelOpponentScout(detail.id);
+      setDetail(updated);
+      pushToast('Cancelled Opponent Scout.', 'info');
+      onRefresh();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not cancel scout';
+      setDetailError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  async function handleResynthesizeBrief() {
+    if (!detail) return;
+    setResynthesizing(true);
+    setDetailError('');
+    try {
+      const updated = await api.resynthesizeOpponentScout(detail.id);
+      setDetail(updated);
+      pushToast('Refreshed Scouting Brief from current play-by-play stats.', 'success');
+      onRefresh();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to refresh Scouting Brief';
+      setDetailError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setResynthesizing(false);
+    }
+  }
+
   function openEditFocuses() {
     if (!detail) return;
     setEditFocusSlugs(detail.selected_focuses_json || CORE_3_FOCUSES);
     setEditFocusTarget(detail.focus_target_team || 'both');
     setEditFocusNotes(detail.custom_focus_notes || '');
+    setEditTeamARoster(detail.team_a_roster_text || '');
+    setEditTeamBRoster(detail.team_b_roster_text || '');
     setEditingFocuses(true);
   }
 
@@ -258,10 +317,12 @@ export function OpponentScoutView({
         focus_target_team: editFocusTarget,
         selected_focuses: editFocusSlugs,
         custom_focus_notes: editFocusNotes.trim(),
+        team_a_roster_text: editTeamARoster.trim(),
+        team_b_roster_text: editTeamBRoster.trim(),
       });
       await api.runOpponentScout(detail.id);
       setEditingFocuses(false);
-      pushToast('Updated focuses and started re-run.', 'success');
+      pushToast('Updated focuses & rosters and started re-run.', 'success');
       await refreshDetail(detail.id);
       onRefresh();
     } catch (e) {
@@ -474,6 +535,16 @@ export function OpponentScoutView({
           onCancel={() => setConfirmDeleteVideo(false)}
         />
 
+        {activeClip && detail.has_playable_video && (
+          <ScoutClipModal
+            scoutId={detail.id}
+            title={detail.title}
+            targetTimestamp={activeClip.ts}
+            targetSec={activeClip.sec}
+            onClose={() => setActiveClip(null)}
+          />
+        )}
+
         {/* Sticky Compact Matchup Header */}
         <div className="sticky-subbar">
           <div className="no-print" style={{ marginBottom: 8 }}>
@@ -547,9 +618,9 @@ export function OpponentScoutView({
           <section className="panel no-print" style={{ marginBottom: 18, borderColor: 'var(--hipfog-primary)' }}>
             <div className="panel-header">
               <div>
-                <h2 className="panel-title">Edit Scout Focuses &amp; Re-Run</h2>
+                <h2 className="panel-title">Edit Scout Focuses, Rosters &amp; Re-Run</h2>
                 <p className="panel-subtitle">
-                  Change which focuses to chart for this game—reuses your already-staged video cache when available.
+                  Change focuses or paste team rosters—reuses your already-staged video cache when available.
                 </p>
               </div>
               <div className="page-actions">
@@ -562,8 +633,32 @@ export function OpponentScoutView({
                   onClick={handleSaveFocusesAndRerun}
                   disabled={savingFocuses}
                 >
-                  <RefreshCw size={14} /> {savingFocuses ? 'Starting Re-Run…' : 'Save Focuses & Re-Run'}
+                  <RefreshCw size={14} /> {savingFocuses ? 'Starting Re-Run…' : 'Save & Re-Run'}
                 </button>
+              </div>
+            </div>
+            <div className="form-grid" style={{ marginBottom: 14 }}>
+              <div className="field">
+                <label htmlFor="edit-team-a-roster">{detail.team_a_name} Roster (Optional)</label>
+                <textarea
+                  id="edit-team-a-roster"
+                  className="textarea"
+                  rows={2}
+                  value={editTeamARoster}
+                  onChange={(e) => setEditTeamARoster(e.target.value)}
+                  placeholder="#4 Smith (G), #12 Jones (F) or 4, 10, 12, 14"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="edit-team-b-roster">{detail.team_b_name} Roster (Optional)</label>
+                <textarea
+                  id="edit-team-b-roster"
+                  className="textarea"
+                  rows={2}
+                  value={editTeamBRoster}
+                  onChange={(e) => setEditTeamBRoster(e.target.value)}
+                  placeholder="#2 Miller (PG), #23 Brooks (G)"
+                />
               </div>
             </div>
             <FocusPicker
@@ -580,6 +675,18 @@ export function OpponentScoutView({
               onDeleteTemplate={handleDeleteFocusTemplate}
             />
           </section>
+        )}
+
+        {detail.status === 'cancelled' && (
+          <div className="callout callout-warn" style={{ marginBottom: 16 }}>
+            <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>Opponent Scout Cancelled</strong>
+              <div style={{ marginTop: 2, fontSize: 13 }}>
+                {detail.status_message || 'Cancelled by coach.'} Click <strong>Re-Run</strong> above to start again anytime.
+              </div>
+            </div>
+          </div>
         )}
 
         {(detailError || detail.status === 'failed' || detail.error_message) && (
@@ -615,273 +722,311 @@ export function OpponentScoutView({
             status={detail.status}
             progressPct={detail.progress_pct}
             statusMessage={detail.status_message}
+            onCancel={handleCancelScout}
+            cancelling={cancelling}
           />
         )}
 
-        {report && teamA && teamB && (
-          <>
-            {/* Detail Section Tabs */}
-            <div className="no-print" style={{ marginBottom: 18 }}>
-              <div className="segmented" role="tablist" aria-label="Opponent Scout Sections">
-                <button
-                  id="scout-tab-overview"
-                  type="button"
-                  role="tab"
-                  aria-selected={detailTab === 'overview'}
-                  className={detailTab === 'overview' ? 'active' : ''}
-                  onClick={() => setDetailTab('overview')}
-                >
-                  Overview &amp; Box Score
-                </button>
-                {hasFocusPanels && (
+        {report && teamA && teamB && (() => {
+          const onSeekTimestamp = detail.has_playable_video
+            ? (ts: string) => setActiveClip({ ts, sec: parseTsToSec(ts) })
+            : undefined;
+          return (
+            <>
+              {/* Detail Section Tabs */}
+              <div className="no-print" style={{ marginBottom: 18 }}>
+                <div className="segmented" role="tablist" aria-label="Opponent Scout Sections">
                   <button
-                    id="scout-tab-focuses"
+                    id="scout-tab-overview"
                     type="button"
                     role="tab"
-                    aria-selected={detailTab === 'focuses'}
-                    className={detailTab === 'focuses' ? 'active' : ''}
-                    onClick={() => setDetailTab('focuses')}
+                    aria-selected={detailTab === 'overview'}
+                    className={detailTab === 'overview' ? 'active' : ''}
+                    onClick={() => setDetailTab('overview')}
                   >
-                    Focus Breakdown ({focusLabels.length})
+                    Overview &amp; Box Score
                   </button>
-                )}
-                <button
-                  id="scout-tab-play-by-play"
-                  type="button"
-                  role="tab"
-                  aria-selected={detailTab === 'play_by_play'}
-                  className={detailTab === 'play_by_play' ? 'active' : ''}
-                  onClick={() => setDetailTab('play_by_play')}
-                >
-                  <List size={14} /> Play-by-Play ({(detail.events_json || []).length})
-                </button>
+                  {hasFocusPanels && (
+                    <button
+                      id="scout-tab-focuses"
+                      type="button"
+                      role="tab"
+                      aria-selected={detailTab === 'focuses'}
+                      className={detailTab === 'focuses' ? 'active' : ''}
+                      onClick={() => setDetailTab('focuses')}
+                    >
+                      Focus Breakdown ({focusLabels.length})
+                    </button>
+                  )}
+                  <button
+                    id="scout-tab-play-by-play"
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === 'play_by_play'}
+                    className={detailTab === 'play_by_play' ? 'active' : ''}
+                    onClick={() => setDetailTab('play_by_play')}
+                  >
+                    <List size={14} /> Play-by-Play ({(detail.events_json || []).length})
+                  </button>
+                </div>
               </div>
-            </div>
 
-            {/* TAB 1: Overview & Box Score */}
-            {detailTab === 'overview' && (
-              <>
-                <ScoreboardVerificationBanner
-                  verification={
-                    sbVerification || {
-                      status: 'no_scoreboard',
-                      source: 'none',
-                      scoreboard_team_a: null,
-                      scoreboard_team_b: null,
-                      scoreboard_start_team_a: null,
-                      scoreboard_start_team_b: null,
-                      charted_team_a: ptsA,
-                      charted_team_b: ptsB,
-                      delta_team_a: 0,
-                      delta_team_b: 0,
-                      windows_checked: 0,
-                      windows_rewatched: 0,
-                      gaps_backfilled: 0,
-                      failed_windows: 0,
-                      summary: 'Enter an official final score to check it against the charted box score.',
-                      unresolved_windows: [],
+              {/* TAB 1: Overview & Box Score */}
+              {detailTab === 'overview' && (
+                <>
+                  <ScoreboardVerificationBanner
+                    verification={
+                      sbVerification || {
+                        status: 'no_scoreboard',
+                        source: 'none',
+                        scoreboard_team_a: null,
+                        scoreboard_team_b: null,
+                        scoreboard_start_team_a: null,
+                        scoreboard_start_team_b: null,
+                        charted_team_a: ptsA,
+                        charted_team_b: ptsB,
+                        delta_team_a: 0,
+                        delta_team_b: 0,
+                        windows_checked: 0,
+                        windows_rewatched: 0,
+                        gaps_backfilled: 0,
+                        failed_windows: 0,
+                        summary: 'Enter an official final score to check it against the charted box score.',
+                        unresolved_windows: [],
+                      }
                     }
-                  }
-                  teamAName={teamA.team_name}
-                  teamBName={teamB.team_name}
-                  officialA={detail.official_score_team_a}
-                  officialB={detail.official_score_team_b}
-                  onSaveOfficialScore={handleSaveOfficialScore}
-                  onInspectWindow={handleInspectWindow}
-                />
-
-                <section className="panel">
-                  <div className="panel-header">
-                    <div>
-                      <h2 className="panel-title">General Team Stats Comparison</h2>
-                      <p className="panel-subtitle">
-                        Always charted for both teams from {report.total_events_logged} verified film events.
-                      </p>
-                    </div>
-                    <span className="tag mono">General Stats (Both Teams)</span>
-                  </div>
-
-                  <div className="table-wrap">
-                    <table className="data-table sticky-col">
-                      <thead>
-                        <tr>
-                          <th style={{ width: '32%' }}>Stat Category</th>
-                          <th style={{ width: '34%' }}>
-                            {teamA.team_name}
-                            {teamA.jersey_color ? ` (${teamA.jersey_color})` : ''}
-                          </th>
-                          <th style={{ width: '34%' }}>
-                            {teamB.team_name}
-                            {teamB.jersey_color ? ` (${teamB.jersey_color})` : ''}
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {statRows.map((row) => (
-                          <tr key={row.label}>
-                            <td style={{ fontWeight: row.highlight ? 700 : 600 }}>{row.label}</td>
-                            <td
-                              className="mono"
-                              style={{ fontWeight: row.highlight ? 700 : 600, fontSize: row.highlight ? 14.5 : 13.5 }}
-                            >
-                              {row.a}
-                            </td>
-                            <td
-                              className="mono"
-                              style={{ fontWeight: row.highlight ? 700 : 600, fontSize: row.highlight ? 14.5 : 13.5 }}
-                            >
-                              {row.b}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                {brief && (
-                  <section className="panel" style={{ marginTop: 18 }}>
-                    <div className="panel-header">
-                      <div>
-                        <h2 className="panel-title">Scouting Brief &amp; Game Plan</h2>
-                        <p className="panel-subtitle">
-                          Actionable summary grounded in computed stats ({settings?.report_style === 'detailed' ? 'Detailed' : 'Clipboard'} style).
-                        </p>
-                      </div>
-                    </div>
-
-                    {brief.executive_summary && (
-                      <div className="coach-notes-box" style={{ marginBottom: 16 }}>
-                        <div
-                          style={{
-                            fontWeight: 700,
-                            fontSize: 12,
-                            textTransform: 'uppercase',
-                            letterSpacing: '0.04em',
-                            color: 'var(--secondary-text)',
-                            marginBottom: 4,
-                          }}
-                        >
-                          Executive Summary
-                        </div>
-                        <p style={{ margin: 0 }}>{brief.executive_summary}</p>
-                      </div>
-                    )}
-
-                    <div className="form-grid" style={{ gap: 18 }}>
-                      {brief.perimeter_threat_notes.length > 0 && (
-                        <div>
-                          <h4 style={{ margin: '0 0 8px', fontSize: 13, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)' }}>
-                            3PT Perimeter Threats
-                          </h4>
-                          <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            {brief.perimeter_threat_notes.map((n, i) => (
-                              <li key={i}>{n}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-
-                      {brief.game_plan_keys.length > 0 && (
-                        <div>
-                          <h4 style={{ margin: '0 0 8px', fontSize: 13, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)' }}>
-                            Game Plan Keys
-                          </h4>
-                          <ol style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                            {brief.game_plan_keys.map((k, i) => (
-                              <li key={i}>{k}</li>
-                            ))}
-                          </ol>
-                        </div>
-                      )}
-                    </div>
-
-                    {(brief.team_a_tendencies.length > 0 || brief.team_b_tendencies.length > 0) && (
-                      <div className="form-grid" style={{ gap: 18, marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--border-subtle)' }}>
-                        <div>
-                          <h4 style={{ margin: '0 0 8px', fontSize: 13.5 }}>{teamA.team_name} Tendencies</h4>
-                          <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 5 }}>
-                            {brief.team_a_tendencies.map((t, i) => (
-                              <li key={i}>{t}</li>
-                            ))}
-                          </ul>
-                        </div>
-                        <div>
-                          <h4 style={{ margin: '0 0 8px', fontSize: 13.5 }}>{teamB.team_name} Tendencies</h4>
-                          <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 5 }}>
-                            {brief.team_b_tendencies.map((t, i) => (
-                              <li key={i}>{t}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      </div>
-                    )}
-                  </section>
-                )}
-              </>
-            )}
-
-            {/* TAB 2: Focus Breakdown */}
-            {detailTab === 'focuses' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-                {activeKeys.has('three_pt_shooters') && (
-                  <div className="two-col-grid">
-                    {teamInScope('team_a', activeTarget) && <ShooterPanel stats={teamA} />}
-                    {teamInScope('team_b', activeTarget) && <ShooterPanel stats={teamB} />}
-                  </div>
-                )}
-
-                {activeKeys.has('top_scorers') && (
-                  <div className="two-col-grid">
-                    {teamInScope('team_a', activeTarget) && <TopScorersPanel stats={teamA} />}
-                    {teamInScope('team_b', activeTarget) && <TopScorersPanel stats={teamB} />}
-                  </div>
-                )}
-
-                {activeKeys.has('defenses_run') && (
-                  <div className="two-col-grid">
-                    {teamInScope('team_a', activeTarget) && <DefensesRunPanel stats={teamA} />}
-                    {teamInScope('team_b', activeTarget) && <DefensesRunPanel stats={teamB} />}
-                  </div>
-                )}
-
-                {activeKeys.has('top_rebounders') && (
-                  <div className="two-col-grid">
-                    {teamInScope('team_a', activeTarget) && <TopReboundersPanel stats={teamA} />}
-                    {teamInScope('team_b', activeTarget) && <TopReboundersPanel stats={teamB} />}
-                  </div>
-                )}
-
-                {brief?.focus_findings && brief.focus_findings.length > 0 && (
-                  <FocusFindingsPanel
-                    findings={brief.focus_findings}
                     teamAName={teamA.team_name}
                     teamBName={teamB.team_name}
+                    officialA={detail.official_score_team_a}
+                    officialB={detail.official_score_team_b}
+                    onSaveOfficialScore={handleSaveOfficialScore}
+                    onInspectWindow={handleInspectWindow}
                   />
-                )}
-              </div>
-            )}
 
-            {/* TAB 3: Play-by-Play Verification & Coach Editing */}
-            {detailTab === 'play_by_play' && (
-              <ScoutPlayByPlayPanel
-                scoutId={detail.id}
-                teamAName={teamA.team_name}
-                teamBName={teamB.team_name}
-                events={detail.events_json || []}
-                timeWindowFilter={timeWindowFilter}
-                onClearTimeWindow={() => setTimeWindowFilter(null)}
-                onSaveEvents={handleSaveEditedEvents}
-              />
-            )}
-          </>
-        )}
+                  {report.quarter_scores && report.quarter_scores.length > 0 && (
+                    <QuarterScoringPanel
+                      quarterScores={report.quarter_scores}
+                      teamAName={teamA.team_name}
+                      teamBName={teamB.team_name}
+                      ptsA={ptsA}
+                      ptsB={ptsB}
+                    />
+                  )}
+
+                  <section className="panel" style={{ marginBottom: 18 }}>
+                    <div className="panel-header">
+                      <div>
+                        <h2 className="panel-title">General Team Stats Comparison</h2>
+                        <p className="panel-subtitle">
+                          Always charted for both teams from {report.total_events_logged} verified film events.
+                        </p>
+                      </div>
+                      <span className="tag mono">General Stats (Both Teams)</span>
+                    </div>
+
+                    <div className="table-wrap">
+                      <table className="data-table sticky-col">
+                        <thead>
+                          <tr>
+                            <th style={{ width: '32%' }}>Stat Category</th>
+                            <th style={{ width: '34%' }}>
+                              {teamA.team_name}
+                              {teamA.jersey_color ? ` (${teamA.jersey_color})` : ''}
+                            </th>
+                            <th style={{ width: '34%' }}>
+                              {teamB.team_name}
+                              {teamB.jersey_color ? ` (${teamB.jersey_color})` : ''}
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {statRows.map((row) => (
+                            <tr key={row.label}>
+                              <td style={{ fontWeight: row.highlight ? 700 : 600 }}>{row.label}</td>
+                              <td
+                                className="mono"
+                                style={{ fontWeight: row.highlight ? 700 : 600, fontSize: row.highlight ? 14.5 : 13.5 }}
+                              >
+                                {row.a}
+                              </td>
+                              <td
+                                className="mono"
+                                style={{ fontWeight: row.highlight ? 700 : 600, fontSize: row.highlight ? 14.5 : 13.5 }}
+                              >
+                                {row.b}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </section>
+
+                  <FourFactorsPanel teamA={teamA} teamB={teamB} />
+
+                  {((teamA.player_box_score && teamA.player_box_score.length > 0) ||
+                    (teamB.player_box_score && teamB.player_box_score.length > 0)) && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 18, marginBottom: 18 }}>
+                      <PlayerBoxScorePanel stats={teamA} onSeekTimestamp={onSeekTimestamp} />
+                      <PlayerBoxScorePanel stats={teamB} onSeekTimestamp={onSeekTimestamp} />
+                    </div>
+                  )}
+
+                  {brief && (
+                    <section className="panel">
+                      <div className="panel-header">
+                        <div>
+                          <h2 className="panel-title">Scouting Brief &amp; Game Plan</h2>
+                          <p className="panel-subtitle">
+                            Actionable summary grounded in computed stats ({settings?.report_style === 'detailed' ? 'Detailed' : 'Clipboard'} style).
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm no-print"
+                          onClick={handleResynthesizeBrief}
+                          disabled={resynthesizing || isRunning}
+                          title="Re-generate only the written Scouting Brief from your current/edited Play-by-Play stats (~5s, ~$0.01)"
+                        >
+                          <Sparkles size={14} /> {resynthesizing ? 'Refreshing Brief…' : 'Refresh Brief (~$0.01)'}
+                        </button>
+                      </div>
+
+                      {brief.executive_summary && (
+                        <div className="coach-notes-box" style={{ marginBottom: 16 }}>
+                          <div
+                            style={{
+                              fontWeight: 700,
+                              fontSize: 12,
+                              textTransform: 'uppercase',
+                              letterSpacing: '0.04em',
+                              color: 'var(--secondary-text)',
+                              marginBottom: 4,
+                            }}
+                          >
+                            Executive Summary
+                          </div>
+                          <p style={{ margin: 0 }}>{brief.executive_summary}</p>
+                        </div>
+                      )}
+
+                      <div className="form-grid" style={{ gap: 18 }}>
+                        {brief.perimeter_threat_notes.length > 0 && (
+                          <div>
+                            <h4 style={{ margin: '0 0 8px', fontSize: 13, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)' }}>
+                              3PT Perimeter Threats
+                            </h4>
+                            <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                              {brief.perimeter_threat_notes.map((n, i) => (
+                                <li key={i}>{n}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {brief.game_plan_keys.length > 0 && (
+                          <div>
+                            <h4 style={{ margin: '0 0 8px', fontSize: 13, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)' }}>
+                              Game Plan Keys
+                            </h4>
+                            <ol style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                              {brief.game_plan_keys.map((k, i) => (
+                                <li key={i}>{k}</li>
+                              ))}
+                            </ol>
+                          </div>
+                        )}
+                      </div>
+
+                      {(brief.team_a_tendencies.length > 0 || brief.team_b_tendencies.length > 0) && (
+                        <div className="form-grid" style={{ gap: 18, marginTop: 16, paddingTop: 16, borderTop: '1px solid var(--border-subtle)' }}>
+                          <div>
+                            <h4 style={{ margin: '0 0 8px', fontSize: 13.5 }}>{teamA.team_name} Tendencies</h4>
+                            <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                              {brief.team_a_tendencies.map((t, i) => (
+                                <li key={i}>{t}</li>
+                              ))}
+                            </ul>
+                          </div>
+                          <div>
+                            <h4 style={{ margin: '0 0 8px', fontSize: 13.5 }}>{teamB.team_name} Tendencies</h4>
+                            <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                              {brief.team_b_tendencies.map((t, i) => (
+                                <li key={i}>{t}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+                  )}
+                </>
+              )}
+
+              {/* TAB 2: Focus Breakdown */}
+              {detailTab === 'focuses' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                  {activeKeys.has('three_pt_shooters') && (
+                    <div className="two-col-grid">
+                      {teamInScope('team_a', activeTarget) && <ShooterPanel stats={teamA} onSeekTimestamp={onSeekTimestamp} />}
+                      {teamInScope('team_b', activeTarget) && <ShooterPanel stats={teamB} onSeekTimestamp={onSeekTimestamp} />}
+                    </div>
+                  )}
+
+                  {activeKeys.has('top_scorers') && (
+                    <div className="two-col-grid">
+                      {teamInScope('team_a', activeTarget) && <TopScorersPanel stats={teamA} onSeekTimestamp={onSeekTimestamp} />}
+                      {teamInScope('team_b', activeTarget) && <TopScorersPanel stats={teamB} onSeekTimestamp={onSeekTimestamp} />}
+                    </div>
+                  )}
+
+                  {activeKeys.has('defenses_run') && (
+                    <div className="two-col-grid">
+                      {teamInScope('team_a', activeTarget) && <DefensesRunPanel stats={teamA} onSeekTimestamp={onSeekTimestamp} />}
+                      {teamInScope('team_b', activeTarget) && <DefensesRunPanel stats={teamB} onSeekTimestamp={onSeekTimestamp} />}
+                    </div>
+                  )}
+
+                  {activeKeys.has('top_rebounders') && (
+                    <div className="two-col-grid">
+                      {teamInScope('team_a', activeTarget) && <TopReboundersPanel stats={teamA} onSeekTimestamp={onSeekTimestamp} />}
+                      {teamInScope('team_b', activeTarget) && <TopReboundersPanel stats={teamB} onSeekTimestamp={onSeekTimestamp} />}
+                    </div>
+                  )}
+
+                  {brief?.focus_findings && brief.focus_findings.length > 0 && (
+                    <FocusFindingsPanel
+                      findings={brief.focus_findings}
+                      teamAName={teamA.team_name}
+                      teamBName={teamB.team_name}
+                      onSeekTimestamp={onSeekTimestamp}
+                    />
+                  )}
+                </div>
+              )}
+
+              {/* TAB 3: Play-by-Play Verification & Coach Editing */}
+              {detailTab === 'play_by_play' && (
+                <ScoutPlayByPlayPanel
+                  scoutId={detail.id}
+                  teamAName={teamA.team_name}
+                  teamBName={teamB.team_name}
+                  events={detail.events_json || []}
+                  timeWindowFilter={timeWindowFilter}
+                  onClearTimeWindow={() => setTimeWindowFilter(null)}
+                  onSaveEvents={handleSaveEditedEvents}
+                  onSeekTimestamp={onSeekTimestamp}
+                />
+              )}
+            </>
+          );
+        })()}
       </div>
     );
   }
 
   // -------------------------------------------------------------------------
-  // Hub View (Clean Toggle: Saved Scouts vs New Opponent Scout)
+  // Hub View (Saved Scouts | Opponent Profiles | New Scout)
   // -------------------------------------------------------------------------
   return (
     <div>
@@ -899,7 +1044,7 @@ export function OpponentScoutView({
         <div>
           <h1>Opponent Scout</h1>
           <p>
-            Chart General Stats for both teams plus customizable focuses—3PT shooters, top scorers, defenses run, and custom coaching questions.
+            Chart General Stats, Four Factors, and individual box scores plus customizable focuses &amp; multi-game Opponent Profiles.
           </p>
         </div>
 
@@ -913,6 +1058,16 @@ export function OpponentScoutView({
             onClick={() => setHubMode('list')}
           >
             <Crosshair size={14} /> Saved Scouts ({scouts.length})
+          </button>
+          <button
+            id="scout-mode-profiles"
+            type="button"
+            role="tab"
+            aria-selected={hubMode === 'profiles'}
+            className={hubMode === 'profiles' ? 'active' : ''}
+            onClick={() => setHubMode('profiles')}
+          >
+            <Users size={14} /> Opponent Profiles
           </button>
           <button
             id="scout-mode-new"
@@ -945,6 +1100,8 @@ export function OpponentScoutView({
             openScoutDetail(id);
           }}
         />
+      ) : hubMode === 'profiles' ? (
+        <OpponentProfilesPanel onOpenScout={openScoutDetail} />
       ) : (
         <section className="panel">
           <div className="filter-bar">

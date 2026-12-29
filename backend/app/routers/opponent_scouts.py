@@ -11,18 +11,23 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import SessionLocal, get_db
 from app.models import AppSetting, OpponentScout, ScoutFocusTemplate
 from app.schemas import (
+    DefenseSchemeObservation,
     DefenseSchemeSummary,
+    FocusObservation,
     GcsUploadCompleteRequest,
     GcsUploadUrlRequest,
     GcsUploadUrlResponse,
     HudlStreamInspectRequest,
     HudlStreamInspectResponse,
+    OpponentProfileDetailOut,
+    OpponentProfileListItem,
     OpponentScoutCreate,
     OpponentScoutDetailOut,
     OpponentScoutEvent,
@@ -51,14 +56,31 @@ from app.services.opponent_scout import (
     DEFAULT_CORE_FOCUSES,
     FocusSpec,
     OpponentScoutPipeline,
+    ScoutCancelledError,
     build_opponent_scout_csv,
     build_opponent_scout_play_by_play_csv,
     build_scoreboard_verification,
+    compute_quarter_scores,
     coordinate_and_calculate_opponent_stats,
+    parse_opponent_roster_text,
+)
+from app.services.opponent_scout_profiles import (
+    aggregate_opponent_profiles,
+    build_opponent_profile_detail,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/opponent-scouts", tags=["opponent-scouts"])
+
+_CANCELLED_SCOUT_IDS: set[str] = set()
+
+
+def _to_scout_detail(scout: OpponentScout) -> OpponentScoutDetailOut:
+    """Serialize OpponentScout with computed `has_playable_video` flag for inline clip playback."""
+    detail = OpponentScoutDetailOut.model_validate(scout)
+    has_local = bool(scout.video_path and Path(scout.video_path).exists())
+    has_gcs = bool(scout.gcs_uri and scout.gcs_uri.startswith("gs://"))
+    return detail.model_copy(update={"has_playable_video": has_local or has_gcs})
 
 
 def _load_app_settings(db: Session) -> dict[str, str]:
@@ -157,6 +179,27 @@ def delete_focus_template(template_id: str, db: Session = Depends(get_db)):
 
 
 # ---------------------------------------------------------------------------
+# Multi-Game Opponent Profiles Endpoints (must precede /{scout_id})
+# ---------------------------------------------------------------------------
+
+@router.get("/profiles", response_model=list[OpponentProfileListItem])
+def list_opponent_profiles(db: Session = Depends(get_db)):
+    """Aggregate completed Opponent Scouts into multi-game Opponent Profiles grouped by team name."""
+    scouts = db.query(OpponentScout).filter(OpponentScout.status == "ready").all()
+    return aggregate_opponent_profiles(scouts)
+
+
+@router.get("/profiles/{team_name}", response_model=OpponentProfileDetailOut)
+def get_opponent_profile(team_name: str, db: Session = Depends(get_db)):
+    """Return rolled-up shooting splits, Four Factors, cumulative player box score, and game list for one team."""
+    scouts = db.query(OpponentScout).filter(OpponentScout.status == "ready").all()
+    detail = build_opponent_profile_detail(team_name, scouts)
+    if not detail:
+        raise HTTPException(status_code=404, detail=f"No completed Opponent Scouts found for '{team_name}'.")
+    return detail
+
+
+# ---------------------------------------------------------------------------
 # Hudl Stream Inspection & Opponent Scout Lifecycle Endpoints
 # ---------------------------------------------------------------------------
 
@@ -244,8 +287,10 @@ def create_opponent_scout(payload: OpponentScoutCreate, db: Session = Depends(ge
         hudl_url=hudl_url,
         team_a_name=payload.team_a_name.strip(),
         team_a_color=payload.team_a_color.strip(),
+        team_a_roster_text=payload.team_a_roster_text.strip(),
         team_b_name=payload.team_b_name.strip(),
         team_b_color=payload.team_b_color.strip(),
+        team_b_roster_text=payload.team_b_roster_text.strip(),
         start_ts=start_ts,
         end_ts=end_ts,
         focus_target_team=payload.focus_target_team or "both",
@@ -261,7 +306,7 @@ def create_opponent_scout(payload: OpponentScoutCreate, db: Session = Depends(ge
     db.add(scout)
     db.commit()
     db.refresh(scout)
-    return scout
+    return _to_scout_detail(scout)
 
 
 def _rebuild_scoreboard_verification(
@@ -332,7 +377,7 @@ def update_opponent_scout_official_score(
 
     db.commit()
     db.refresh(scout)
-    return scout
+    return _to_scout_detail(scout)
 
 
 @router.patch("/{scout_id}/focuses", response_model=OpponentScoutDetailOut)
@@ -341,7 +386,7 @@ def update_opponent_scout_focuses(
     payload: OpponentScoutFocusUpdate,
     db: Session = Depends(get_db),
 ):
-    """Update selected focuses / target team / custom notes on an existing scout and invalidate stale Stage 2 checkpoint for re-run."""
+    """Update selected focuses / target team / custom notes / rosters on an existing scout and invalidate stale Stage 2 checkpoint for re-run."""
     scout = db.get(OpponentScout, scout_id)
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
@@ -349,16 +394,21 @@ def update_opponent_scout_focuses(
     scout.focus_target_team = payload.focus_target_team or "both"
     scout.selected_focuses_json = [str(s).strip() for s in payload.selected_focuses if str(s).strip()]
     scout.custom_focus_notes = payload.custom_focus_notes.strip()
+    if payload.team_a_roster_text is not None:
+        scout.team_a_roster_text = payload.team_a_roster_text.strip()
+    if payload.team_b_roster_text is not None:
+        scout.team_b_roster_text = payload.team_b_roster_text.strip()
     # Invalidate Stage 2 checkpoint so Re-Run actively re-watches film for the newly selected focuses
     # while keeping video_path, gcs_uri, and 48h gemini_file_uri cached!
     scout.events_json = None
+    scout.checkpoint_json = None
     scout.report_json = None
     db.commit()
     db.refresh(scout)
-    return scout
+    return _to_scout_detail(scout)
 
 
-def _finalize_uploaded_scout_video(scout: OpponentScout, dest_path: Path, safe_name: str, db: Session) -> OpponentScout:
+def _finalize_uploaded_scout_video(scout: OpponentScout, dest_path: Path, safe_name: str, db: Session) -> OpponentScoutDetailOut:
     meta = probe_video_metadata(dest_path)
     scout.video_filename = safe_name
     scout.video_path = str(dest_path)
@@ -372,7 +422,7 @@ def _finalize_uploaded_scout_video(scout: OpponentScout, dest_path: Path, safe_n
     scout.status_message = f"Uploaded {safe_name} ({round(scout.duration_sec / 60.0, 1)} min)."
     db.commit()
     db.refresh(scout)
-    return scout
+    return _to_scout_detail(scout)
 
 
 @router.post("/{scout_id}/gcs-upload-url", response_model=GcsUploadUrlResponse)
@@ -440,7 +490,7 @@ async def complete_scout_gcs_upload(
     scout.status_message = f"Uploaded {scout.video_filename} to Google Cloud Storage ({round(duration_sec / 60.0, 1)} min)."
     db.commit()
     db.refresh(scout)
-    return scout
+    return _to_scout_detail(scout)
 
 
 @router.post("/{scout_id}/upload-chunk")
@@ -532,6 +582,14 @@ async def upload_scout_video(
     return await asyncio.to_thread(_finalize_uploaded_scout_video, scout, dest_path, safe_name, db)
 
 
+def _is_scout_cancelled(scout_id: str) -> bool:
+    if scout_id in _CANCELLED_SCOUT_IDS:
+        return True
+    with SessionLocal() as c_db:
+        row = c_db.get(OpponentScout, scout_id)
+        return bool(row and row.status == "cancelled")
+
+
 async def _execute_opponent_scout_job(scout_id: str) -> None:
     """Background worker: resolves & captures Hudl Fan stream if needed, then runs Stages 1–3 Opponent Scout."""
     with SessionLocal() as db:
@@ -540,22 +598,33 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
             return
 
         def _on_progress(stage: str, pct: int, msg: str) -> None:
+            if _is_scout_cancelled(scout_id):
+                return
             with SessionLocal() as p_db:
                 row = p_db.get(OpponentScout, scout_id)
-                if row:
+                if row and row.status != "cancelled":
                     row.status = stage
                     row.progress_pct = pct
                     row.status_message = msg
                     p_db.commit()
 
         try:
+            if _is_scout_cancelled(scout_id):
+                raise ScoutCancelledError("Opponent Scout cancelled by coach.")
+
             app_cfg = _load_app_settings(db)
             report_style = app_cfg.get("report_style", "clipboard")
             focus_specs = _resolve_focus_specs(db, scout.selected_focuses_json)
             focus_target_team = scout.focus_target_team if scout.focus_target_team in ("both", "team_a", "team_b") else "both"
+            team_a_roster = parse_opponent_roster_text(scout.team_a_roster_text or "")
+            team_b_roster = parse_opponent_roster_text(scout.team_b_roster_text or "")
 
             has_local = bool(scout.video_path and Path(scout.video_path).exists())
             has_gcs = bool(scout.gcs_uri and scout.gcs_uri.startswith("gs://"))
+            captured_with_bounds = False
+
+            parsed_start_sec = parse_timestamp_to_seconds(scout.start_ts) if (scout.start_ts or "").strip() else None
+            parsed_end_sec = parse_timestamp_to_seconds(scout.end_ts) if (scout.end_ts or "").strip() else None
 
             if settings.has_gemini_key and scout.hudl_url and not has_local and not has_gcs:
                 _on_progress("fetching_stream", 6, "Inspecting Hudl stream & resolving HLS manifest…")
@@ -571,8 +640,9 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                     scout.game_date = info.game_date
                 db.commit()
 
-                start_sec = parse_timestamp_to_seconds(scout.start_ts) if scout.start_ts else None
-                end_sec = parse_timestamp_to_seconds(scout.end_ts) if scout.end_ts else None
+                if _is_scout_cancelled(scout_id):
+                    raise ScoutCancelledError("Opponent Scout cancelled by coach.")
+
                 dest_dir = settings.storage_path / "opponent_scouts" / scout_id
                 dest_mp4 = dest_dir / f"hudl_{info.broadcast_id or 'stream'}.mp4"
 
@@ -584,11 +654,12 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                     capture_hudl_stream_to_mp4,
                     info.resolved_stream_url,
                     dest_mp4,
-                    start_sec,
-                    end_sec,
+                    parsed_start_sec,
+                    parsed_end_sec,
                     info.duration_sec,
                     _capture_prog,
                 )
+                captured_with_bounds = True
                 scout.video_path = captured["video_path"]
                 scout.video_filename = captured["video_filename"]
                 scout.duration_sec = captured["duration_sec"]
@@ -604,6 +675,9 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                     db.commit()
                 except Exception:
                     pass
+
+            if _is_scout_cancelled(scout_id):
+                raise ScoutCancelledError("Opponent Scout cancelled by coach.")
 
             # Stage local MP4s into GCS inside the background worker (never during HTTP upload-complete -> prevents 504).
             # Skip full-file GCS upload for oversized files (>1.5 GB or >90 min) because Vertex AI caps single gs:// files
@@ -648,6 +722,13 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                         row.events_json = [e.model_dump() for e in events]
                         v_db.commit()
 
+            def _on_stage2_checkpoint(cp: dict) -> None:
+                with SessionLocal() as cp_db:
+                    row = cp_db.get(OpponentScout, scout_id)
+                    if row:
+                        row.checkpoint_json = cp
+                        cp_db.commit()
+
             cached_remote: tuple[str, str] | None = None
             now_utc = dt.datetime.now(dt.timezone.utc)
             if scout.gemini_file_uri and scout.gemini_file_expires_at:
@@ -664,9 +745,15 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 except Exception:
                     cached_events = None
 
+            cached_checkpoint = scout.checkpoint_json if isinstance(scout.checkpoint_json, dict) else None
+
             pipeline = OpponentScoutPipeline()
             work_dir = settings.storage_path / "opponent_scouts" / scout_id / "work"
             video_path = Path(scout.video_path) if scout.video_path else None
+
+            # Pass start_sec / end_sec to pipeline whenever the video wasn't already pre-trimmed by Hudl stream capture
+            pipeline_start_sec = None if captured_with_bounds else parsed_start_sec
+            pipeline_end_sec = None if captured_with_bounds else parsed_end_sec
 
             result = await pipeline.run(
                 title=scout.title,
@@ -674,6 +761,8 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 team_b_name=scout.team_b_name,
                 team_a_color=scout.team_a_color or "",
                 team_b_color=scout.team_b_color or "",
+                team_a_roster=team_a_roster,
+                team_b_roster=team_b_roster,
                 focus_specs=focus_specs,
                 focus_target_team=focus_target_team,  # type: ignore[arg-type]
                 custom_focus_notes=scout.custom_focus_notes or "",
@@ -682,13 +771,18 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 work_dir=work_dir,
                 gcs_uri=scout.gcs_uri or "",
                 video_duration_sec=scout.duration_sec or 0.0,
+                start_sec=pipeline_start_sec,
+                end_sec=pipeline_end_sec,
                 cached_remote_file=cached_remote,
                 cached_events=cached_events,
+                cached_checkpoint=cached_checkpoint,
                 official_score_team_a=scout.official_score_team_a,
                 official_score_team_b=scout.official_score_team_b,
                 clip_started_midgame=bool((scout.start_ts or "").strip()),
                 on_remote_file_uploaded=_on_remote_uploaded,
                 on_stage2_verified=_on_stage2_verified,
+                on_stage2_checkpoint=_on_stage2_checkpoint,
+                cancel_check=lambda: _is_scout_cancelled(scout_id),
                 on_progress=_on_progress,
             )
 
@@ -703,6 +797,8 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
 
             scout.execution_mode = result.execution_mode
             scout.events_json = [e.model_dump() for e in result.verified_events]
+            if result.checkpoint is not None:
+                scout.checkpoint_json = result.checkpoint
             scout.report_json = result.report.model_dump()
             if not scout.team_a_color and result.report.team_a.jersey_color:
                 scout.team_a_color = result.report.team_a.jersey_color
@@ -728,6 +824,12 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 scout.video_filename = ""
 
             db.commit()
+        except ScoutCancelledError:
+            logger.info("Opponent Scout %s cancelled by coach.", scout_id)
+            scout.status = "cancelled"
+            scout.error_message = ""
+            scout.status_message = "Opponent Scout cancelled by coach."
+            db.commit()
         except Exception as exc:
             logger.exception("Opponent Scout pipeline failed for %s", scout_id)
             scout.status = "failed"
@@ -735,6 +837,7 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
             scout.status_message = "Opponent Scout failed."
             db.commit()
         finally:
+            _CANCELLED_SCOUT_IDS.discard(scout_id)
             shutil.rmtree(settings.storage_path / "opponent_scouts" / scout_id / "work", ignore_errors=True)
 
 
@@ -751,6 +854,7 @@ def run_opponent_scout(
     scout = db.get(OpponentScout, scout_id)
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+    _CANCELLED_SCOUT_IDS.discard(scout_id)
     scout.status = "queued"
     scout.progress_pct = 3
     scout.status_message = "Queued for Opponent Scout film analysis…"
@@ -758,7 +862,201 @@ def run_opponent_scout(
     db.commit()
     db.refresh(scout)
     background_tasks.add_task(_run_scout_sync_wrapper, scout_id)
-    return scout
+    return _to_scout_detail(scout)
+
+
+@router.post("/{scout_id}/cancel", response_model=OpponentScoutDetailOut)
+def cancel_opponent_scout(scout_id: str, db: Session = Depends(get_db)):
+    """Cooperatively cancel an in-progress Opponent Scout job between film windows."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+    if scout.status in ("queued", "fetching_stream", "watching", "aggregating", "synthesizing"):
+        _CANCELLED_SCOUT_IDS.add(scout_id)
+        scout.status = "cancelled"
+        scout.status_message = "Opponent Scout cancelled by coach."
+        scout.error_message = ""
+        db.commit()
+        db.refresh(scout)
+    return _to_scout_detail(scout)
+
+
+@router.post("/{scout_id}/resynthesize", response_model=OpponentScoutDetailOut)
+async def resynthesize_opponent_scout_brief(scout_id: str, db: Session = Depends(get_db)):
+    """Refresh Stage 3 Scouting Brief from current Play-by-Play events & checkpointed focus observations (~5s, ~$0.01)."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+    if not scout.events_json and not scout.report_json:
+        raise HTTPException(status_code=400, detail="Run the Opponent Scout before refreshing the Scouting Brief.")
+
+    app_cfg = _load_app_settings(db)
+    report_style = app_cfg.get("report_style", "clipboard")
+    focus_specs = _resolve_focus_specs(db, scout.selected_focuses_json)
+    selected_keys = [f.slug for f in focus_specs]
+    selected_labels = [f.name for f in focus_specs]
+    focus_target_team = scout.focus_target_team if scout.focus_target_team in ("both", "team_a", "team_b") else "both"
+    team_a_roster = parse_opponent_roster_text(scout.team_a_roster_text or "")
+    team_b_roster = parse_opponent_roster_text(scout.team_b_roster_text or "")
+
+    raw_events: list[OpponentScoutEvent] = []
+    for item in scout.events_json or []:
+        try:
+            raw_events.append(OpponentScoutEvent.model_validate(item))
+        except Exception:
+            pass
+
+    cp = scout.checkpoint_json if isinstance(scout.checkpoint_json, dict) else {}
+    defense_obs: list[DefenseSchemeObservation] = []
+    for d in cp.get("defense_observations") or []:
+        try:
+            defense_obs.append(DefenseSchemeObservation.model_validate(d))
+        except Exception:
+            pass
+    focus_obs: list[FocusObservation] = []
+    for fo in cp.get("focus_observations") or []:
+        try:
+            focus_obs.append(FocusObservation.model_validate(fo))
+        except Exception:
+            pass
+
+    verified, team_a_stats, team_b_stats = coordinate_and_calculate_opponent_stats(
+        raw_events,
+        team_a_name=scout.team_a_name,
+        team_b_name=scout.team_b_name,
+        team_a_color=scout.team_a_color or "",
+        team_b_color=scout.team_b_color or "",
+        selected_focus_keys=selected_keys,
+        focus_target_team=focus_target_team,  # type: ignore[arg-type]
+        defense_observations=defense_obs,
+        team_a_roster=team_a_roster,
+        team_b_roster=team_b_roster,
+    )
+
+    existing_report = scout.report_json if isinstance(scout.report_json, dict) else {}
+    if not defense_obs and "defenses_run" in selected_keys:
+        prev_def_a = (existing_report.get("team_a") or {}).get("defenses_run") or []
+        prev_def_b = (existing_report.get("team_b") or {}).get("defenses_run") or []
+        if prev_def_a:
+            team_a_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_a]
+        if prev_def_b:
+            team_b_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_b]
+
+    quarter_scores = compute_quarter_scores(verified)
+    pipeline = OpponentScoutPipeline()
+    brief = await pipeline.resynthesize_brief(
+        title=scout.title,
+        team_a=team_a_stats,
+        team_b=team_b_stats,
+        events=verified,
+        focus_specs=focus_specs,
+        focus_target_team=focus_target_team,  # type: ignore[arg-type]
+        custom_focus_notes=scout.custom_focus_notes or "",
+        focus_observations=focus_obs,
+        report_style=report_style,
+        quarter_scores=quarter_scores,
+    )
+
+    rebuilt_sb = _rebuild_scoreboard_verification(
+        scout,
+        existing_report,
+        team_a_stats.points,
+        team_b_stats.points,
+    )
+    rebuilt = OpponentScoutReportOutput(
+        team_a=team_a_stats,
+        team_b=team_b_stats,
+        quarter_scores=quarter_scores,
+        scouting_brief=brief,
+        scoreboard_verification=rebuilt_sb,
+        focus_target_team=focus_target_team,  # type: ignore[arg-type]
+        selected_focus_keys=selected_keys,
+        selected_focus_labels=selected_labels,
+        custom_focus_notes=scout.custom_focus_notes or "",
+        total_events_logged=len(verified),
+        windows_analyzed=int(cp.get("windows_analyzed") or existing_report.get("windows_analyzed", 1) or 1),
+    )
+
+    scout.events_json = [e.model_dump() for e in verified]
+    scout.report_json = rebuilt.model_dump()
+    scout.status = "ready"
+    scout.progress_pct = 100
+    scout.status_message = "Scouting Brief refreshed from current play-by-play stats."
+    db.commit()
+    db.refresh(scout)
+    return _to_scout_detail(scout)
+
+
+@router.get("/{scout_id}/video-stream")
+def stream_opponent_scout_video(scout_id: str, request: Request, db: Session = Depends(get_db)):
+    """Stream local scout MP4 with HTTP Range (206 Partial Content) support, or redirect to short-lived GCS signed URL."""
+    scout = db.get(OpponentScout, scout_id)
+    if not scout:
+        raise HTTPException(status_code=404, detail="Opponent Scout not found.")
+
+    local_path = Path(scout.video_path) if scout.video_path else None
+    if local_path and local_path.exists() and local_path.is_file():
+        file_size = local_path.stat().st_size
+        range_header = request.headers.get("range")
+        if range_header:
+            m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+            if not m:
+                raise HTTPException(status_code=416, detail="Invalid Range header.")
+            start_str, end_str = m.group(1), m.group(2)
+            start = int(start_str) if start_str else 0
+            end = int(end_str) if end_str else min(start + 4 * 1024 * 1024 - 1, file_size - 1)
+            if start >= file_size or end < start:
+                raise HTTPException(status_code=416, detail="Requested Range Not Satisfiable.")
+            end = min(end, file_size - 1)
+            content_length = end - start + 1
+
+            def _iter_range():
+                with local_path.open("rb") as fh:
+                    fh.seek(start)
+                    remaining = content_length
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            return StreamingResponse(
+                _iter_range(),
+                status_code=206,
+                media_type="video/mp4",
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(content_length),
+                },
+            )
+
+        def _iter_full():
+            with local_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            _iter_full(),
+            media_type="video/mp4",
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(file_size),
+            },
+        )
+
+    if scout.gcs_uri and scout.gcs_uri.startswith("gs://"):
+        try:
+            signed_url = generate_signed_read_url(scout.gcs_uri, expires_sec=3600)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not sign GCS video URL: {exc}") from exc
+        return RedirectResponse(url=signed_url, status_code=307)
+
+    raise HTTPException(status_code=404, detail="No playable film file is stored for this scout.")
 
 
 @router.get("/{scout_id}", response_model=OpponentScoutDetailOut)
@@ -766,7 +1064,7 @@ def get_opponent_scout(scout_id: str, db: Session = Depends(get_db)):
     scout = db.get(OpponentScout, scout_id)
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
-    return scout
+    return _to_scout_detail(scout)
 
 
 @router.put("/{scout_id}/events", response_model=OpponentScoutDetailOut)
@@ -775,7 +1073,7 @@ def update_opponent_scout_events(
     payload: OpponentScoutEventsUpdate,
     db: Session = Depends(get_db),
 ):
-    """Allow coaches to edit/correct charted play-by-play events and deterministically recalculate General Stats, 3PT Shooters, Top 2 Scorers & Top Rebounders."""
+    """Allow coaches to edit/correct charted play-by-play events and deterministically recalculate General Stats, Four Factors, Player Box Score & focus breakdowns."""
     scout = db.get(OpponentScout, scout_id)
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
@@ -784,6 +1082,16 @@ def update_opponent_scout_events(
     selected_keys = [f.slug for f in focus_specs]
     selected_labels = [f.name for f in focus_specs]
     focus_target_team = scout.focus_target_team if scout.focus_target_team in ("both", "team_a", "team_b") else "both"
+    team_a_roster = parse_opponent_roster_text(scout.team_a_roster_text or "")
+    team_b_roster = parse_opponent_roster_text(scout.team_b_roster_text or "")
+
+    cp = scout.checkpoint_json if isinstance(scout.checkpoint_json, dict) else {}
+    defense_obs: list[DefenseSchemeObservation] = []
+    for d in cp.get("defense_observations") or []:
+        try:
+            defense_obs.append(DefenseSchemeObservation.model_validate(d))
+        except Exception:
+            pass
 
     verified, team_a_stats, team_b_stats = coordinate_and_calculate_opponent_stats(
         payload.events,
@@ -793,16 +1101,20 @@ def update_opponent_scout_events(
         team_b_color=scout.team_b_color or "",
         selected_focus_keys=selected_keys,
         focus_target_team=focus_target_team,  # type: ignore[arg-type]
+        defense_observations=defense_obs,
+        team_a_roster=team_a_roster,
+        team_b_roster=team_b_roster,
     )
 
     existing_report = scout.report_json if isinstance(scout.report_json, dict) else {}
-    # Preserve previously charted defenses_run summaries when only play-by-play events were edited
-    prev_def_a = (existing_report.get("team_a") or {}).get("defenses_run") or []
-    prev_def_b = (existing_report.get("team_b") or {}).get("defenses_run") or []
-    if prev_def_a and "defenses_run" in selected_keys:
-        team_a_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_a]
-    if prev_def_b and "defenses_run" in selected_keys:
-        team_b_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_b]
+    # Fallback: preserve previously charted defenses_run summaries from legacy reports without checkpoint_json
+    if not defense_obs and "defenses_run" in selected_keys:
+        prev_def_a = (existing_report.get("team_a") or {}).get("defenses_run") or []
+        prev_def_b = (existing_report.get("team_b") or {}).get("defenses_run") or []
+        if prev_def_a:
+            team_a_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_a]
+        if prev_def_b:
+            team_b_stats.defenses_run = [DefenseSchemeSummary.model_validate(d) for d in prev_def_b]
 
     existing_brief = existing_report.get("scouting_brief")
     if isinstance(existing_brief, dict):
@@ -818,10 +1130,12 @@ def update_opponent_scout_events(
         team_a_stats.points,
         team_b_stats.points,
     )
+    quarter_scores = compute_quarter_scores(verified)
 
     rebuilt = OpponentScoutReportOutput(
         team_a=team_a_stats,
         team_b=team_b_stats,
+        quarter_scores=quarter_scores,
         scouting_brief=brief,
         scoreboard_verification=rebuilt_sb,
         focus_target_team=focus_target_team,  # type: ignore[arg-type]
@@ -836,7 +1150,7 @@ def update_opponent_scout_events(
     scout.report_json = rebuilt.model_dump()
     db.commit()
     db.refresh(scout)
-    return scout
+    return _to_scout_detail(scout)
 
 
 @router.get("/{scout_id}/export-csv")
@@ -869,6 +1183,8 @@ def export_opponent_scout_play_by_play_csv(scout_id: str, db: Session = Depends(
         team_a_name=scout.team_a_name,
         team_b_name=scout.team_b_name,
         events=events,
+        team_a_roster_text=scout.team_a_roster_text or "",
+        team_b_roster_text=scout.team_b_roster_text or "",
     )
     safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in scout.title)[:60] or "opponent_scout"
     return Response(
@@ -932,7 +1248,7 @@ def delete_opponent_scout_video(scout_id: str, db: Session = Depends(get_db)):
     scout.gemini_file_expires_at = None
     db.commit()
     db.refresh(scout)
-    return scout
+    return _to_scout_detail(scout)
 
 
 @router.delete("/{scout_id}", status_code=204)

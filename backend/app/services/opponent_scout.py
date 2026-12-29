@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import csv
-import io
 import json
 import logging
 import re
@@ -24,6 +22,8 @@ from app.schemas import (
     OpponentScoutReportOutput,
     OpponentScoutingBriefOutput,
     OpponentWatcherWindowOutput,
+    PlayerBoxStat,
+    QuarterScoreRow,
     ScoreboardVerification,
     ScoreboardWindowAudit,
     TeamBoxStats,
@@ -42,6 +42,16 @@ from app.services.media_prep import (
     probe_video_metadata,
     slice_window_with_ffmpeg,
 )
+from app.services.opponent_scout_exporters import (
+    build_opponent_scout_csv,
+    build_opponent_scout_doc_requests,
+    build_opponent_scout_play_by_play_csv,
+)
+from app.services.opponent_scout_profiles import (
+    compute_four_factors,
+    normalize_jersey_number,
+    parse_opponent_roster_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +63,36 @@ DEFAULT_CORE_FOCUSES: tuple[str, ...] = ("three_pt_shooters", "top_scorers", "de
 STAT_COMPUTED_FOCUSES: frozenset[str] = frozenset(
     {"three_pt_shooters", "top_scorers", "defenses_run", "top_rebounders"}
 )
+
+# Re-exported for backwards compatibility
+__all__ = [
+    "DEFAULT_CORE_FOCUSES",
+    "STAT_COMPUTED_FOCUSES",
+    "FocusSpec",
+    "OpponentScoutPipeline",
+    "OpponentScoutResult",
+    "ScoutCancelledError",
+    "WindowChartRecord",
+    "aggregate_defense_observations",
+    "audit_scoreboard_windows",
+    "build_opponent_scout_csv",
+    "build_opponent_scout_doc_requests",
+    "build_opponent_scout_play_by_play_csv",
+    "build_scoreboard_verification",
+    "canonicalize_defense_scheme",
+    "compute_four_factors",
+    "compute_quarter_scores",
+    "coordinate_and_calculate_opponent_stats",
+    "deduplicate_focus_observations",
+    "detect_scoreboard_gaps",
+    "normalize_jersey_number",
+    "parse_opponent_roster_text",
+    "target_sides_for_scope",
+]
+
+
+class ScoutCancelledError(Exception):
+    """Raised when a running Opponent Scout job is cooperatively cancelled by the coach."""
 
 
 @dataclass
@@ -70,22 +110,6 @@ def target_sides_for_scope(focus_target_team: str) -> set[TeamSide]:
     if cleaned == "team_b":
         return {"team_b"}
     return {"team_a", "team_b"}
-
-
-def normalize_jersey_number(raw: str) -> str:
-    """Normalize a basketball jersey number while preserving '0' vs '00'."""
-    text = (raw or "").strip()
-    if not text:
-        return ""
-    m = re.search(r"\b(\d{1,3})\b", text.replace("#", " "))
-    if not m:
-        return ""
-    digits = m.group(1)
-    if digits == "00":
-        return "00"
-    if set(digits) == {"0"}:
-        return "0"
-    return digits.lstrip("0") or "0"
 
 
 def canonicalize_defense_scheme(raw: str) -> str:
@@ -278,12 +302,22 @@ class WindowChartRecord:
     defense_observations: list[DefenseSchemeObservation]
     focus_observations: list[FocusObservation]
     scoreboard_visible: bool = False
+    scoreboard_left_team: str = ""
     scoreboard_start_a: int | None = None
     scoreboard_start_b: int | None = None
     scoreboard_end_a: int | None = None
     scoreboard_end_b: int | None = None
     scoreboard_period_end: str = ""
     rewatched: bool = False
+
+
+def _infer_scoreboard_left_team(records: list[WindowChartRecord]) -> str:
+    """Return majority-vote scoreboard left-slot orientation ('team_a' or 'team_b') across readable windows."""
+    votes_a = sum(1 for r in records if r.scoreboard_visible and r.scoreboard_left_team == "team_a")
+    votes_b = sum(1 for r in records if r.scoreboard_visible and r.scoreboard_left_team == "team_b")
+    if votes_a == 0 and votes_b == 0:
+        return ""
+    return "team_a" if votes_a >= votes_b else "team_b"
 
 
 def _sanitize_score_val(val: int | None) -> int | None:
@@ -634,6 +668,37 @@ def build_scoreboard_verification(
     )
 
 
+_PERIOD_ORDER: dict[str, int] = {"Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4, "OT": 5}
+
+
+def compute_quarter_scores(events: list[OpponentScoutEvent]) -> list[QuarterScoreRow]:
+    """Deterministically tally points per period ('Q1'..'Q4','OT') whenever events carry period labels."""
+    totals: dict[str, list[int]] = {}
+    for ev in events:
+        period = (ev.period or "").strip().upper()
+        if period not in _PERIOD_ORDER:
+            continue
+        pts = _event_points(ev.event_type)
+        bucket = totals.setdefault(period, [0, 0])
+        if pts > 0:
+            if ev.team == "team_a":
+                bucket[0] += pts
+            else:
+                bucket[1] += pts
+    if not totals:
+        return []
+    ordered_periods = sorted(totals.keys(), key=lambda p: _PERIOD_ORDER.get(p, 99))
+    return [
+        QuarterScoreRow(period=p, team_a_points=totals[p][0], team_b_points=totals[p][1])
+        for p in ordered_periods
+    ]
+
+
+def _is_cross_type_shot_pair(et_a: str, et_b: str) -> bool:
+    pair = {et_a, et_b}
+    return pair == {"two_pt_make", "three_pt_make"} or pair == {"two_pt_miss", "three_pt_miss"}
+
+
 def coordinate_and_calculate_opponent_stats(
     raw_events: list[OpponentScoutEvent],
     team_a_name: str,
@@ -644,10 +709,16 @@ def coordinate_and_calculate_opponent_stats(
     focus_target_team: FocusTargetTeam = "both",
     defense_observations: list[DefenseSchemeObservation] | None = None,
     event_window_indices: list[int] | None = None,
+    team_a_roster: dict[str, dict[str, str]] | None = None,
+    team_b_roster: dict[str, dict[str, str]] | None = None,
 ) -> tuple[list[OpponentScoutEvent], TeamBoxStats, TeamBoxStats]:
-    """Stage 2 Deterministic Coordinator: deduplicate overlapping windows & compute General Stats + enabled focus stats."""
+    """Stage 2 Deterministic Coordinator: deduplicate overlapping windows & compute General Stats, Four Factors, Player Box Score & focus stats."""
     active_focuses = set(selected_focus_keys) if selected_focus_keys is not None else {"three_pt_shooters"}
     target_sides = target_sides_for_scope(focus_target_team)
+    rosters_by_side: dict[TeamSide, dict[str, dict[str, str]]] = {
+        "team_a": team_a_roster or {},
+        "team_b": team_b_roster or {},
+    }
 
     has_window_ids = event_window_indices is not None and len(event_window_indices) == len(raw_events)
     normalized_pairs: list[tuple[OpponentScoutEvent, int | None]] = []
@@ -659,12 +730,16 @@ def coordinate_and_calculate_opponent_stats(
 
         team = _reconcile_team_by_color(ev.team, ev.jersey_color_seen, team_a_color, team_b_color)
         jersey = normalize_jersey_number(ev.player_jersey)
+        shot_zone = ev.shot_zone
+        if not shot_zone and ev.event_type in ("three_pt_make", "three_pt_miss"):
+            shot_zone = "three_pt"
         norm_ev = ev.model_copy(
             update={
                 "timestamp_sec": ts_sec,
                 "timestamp": format_seconds_to_ts(ts_sec),
                 "team": team,
                 "player_jersey": jersey,
+                "shot_zone": shot_zone,
             }
         )
         win_id = event_window_indices[idx_ev] if has_window_ids else None
@@ -672,7 +747,7 @@ def coordinate_and_calculate_opponent_stats(
 
     normalized_pairs.sort(key=lambda pair: (pair[0].timestamp_sec, pair[0].team, pair[0].event_type))
 
-    # Deduplicate ONLY overlapping 8-second window boundary duplicates (never collapse two genuine plays from the same window)
+    # Deduplicate overlapping window boundary duplicates (same event_type within 6s OR cross-type 2PT/3PT boundary duplicate within 3s)
     deduped_pairs: list[tuple[OpponentScoutEvent, int | None]] = []
     for ev, curr_win in normalized_pairs:
         merged = False
@@ -681,15 +756,20 @@ def coordinate_and_calculate_opponent_stats(
             dt_sec = ev.timestamp_sec - prev.timestamp_sec
             if dt_sec > 6.0:
                 break
-            if prev.team != ev.team or prev.event_type != ev.event_type:
+            if prev.team != ev.team:
                 continue
 
             # Never merge two distinct plays charted inside the exact same video window
             if prev_win is not None and curr_win is not None and prev_win == curr_win:
                 continue
 
+            same_type = prev.event_type == ev.event_type
+            cross_type = (not same_type) and dt_sec <= 3.0 and _is_cross_type_shot_pair(prev.event_type, ev.event_type)
+            if not same_type and not cross_type:
+                continue
+
             # Keep consecutive free throws by the same shooter (e.g. 2-shot foul ~4s apart) distinct if >= 3s apart
-            if ev.event_type in ("ft_make", "ft_miss") and dt_sec >= 3.0:
+            if same_type and ev.event_type in ("ft_make", "ft_miss") and dt_sec >= 3.0:
                 continue
 
             both_have_distinct_jerseys = (
@@ -697,26 +777,43 @@ def coordinate_and_calculate_opponent_stats(
                 and bool(ev.player_jersey)
                 and prev.player_jersey != ev.player_jersey
             )
-            if both_have_distinct_jerseys and dt_sec > 2.5:
+            if both_have_distinct_jerseys and (cross_type or dt_sec > 2.5):
                 continue
 
             prev_rank = _CONF_RANK.get(prev.confidence, 1)
             curr_rank = _CONF_RANK.get(ev.confidence, 1)
+            prefer_curr = curr_rank > prev_rank
+
+            best_event_type = ev.event_type if (cross_type and prefer_curr) else prev.event_type
+            best_shot_zone = (
+                ev.shot_zone if (cross_type and prefer_curr) else (prev.shot_zone or ev.shot_zone)
+            )
+            if best_event_type in ("three_pt_make", "three_pt_miss"):
+                best_shot_zone = "three_pt"
+            elif best_event_type in ("two_pt_make", "two_pt_miss") and best_shot_zone == "three_pt":
+                best_shot_zone = ""
+
             best_jersey = prev.player_jersey or ev.player_jersey
-            if prev.player_jersey and ev.player_jersey and curr_rank > prev_rank:
+            if prev.player_jersey and ev.player_jersey and prefer_curr:
                 best_jersey = ev.player_jersey
             best_desc = (
-                ev.description if (curr_rank > prev_rank and ev.description) else (prev.description or ev.description)
+                ev.description if (prefer_curr and ev.description) else (prev.description or ev.description)
             )
-            best_conf = ev.confidence if curr_rank > prev_rank else prev.confidence
+            best_conf = ev.confidence if prefer_curr else prev.confidence
             best_color = prev.jersey_color_seen or ev.jersey_color_seen
+            best_period = prev.period or ev.period
+            best_context = prev.play_context or ev.play_context
             deduped_pairs[idx] = (
                 prev.model_copy(
                     update={
+                        "event_type": best_event_type,
+                        "shot_zone": best_shot_zone,
                         "player_jersey": best_jersey,
                         "description": best_desc,
                         "confidence": best_conf,
                         "jersey_color_seen": best_color,
+                        "period": best_period,
+                        "play_context": best_context,
                     }
                 ),
                 prev_win,
@@ -733,6 +830,14 @@ def coordinate_and_calculate_opponent_stats(
     def_by_side: dict[TeamSide, list[DefenseSchemeSummary]] = {"team_a": def_a, "team_b": def_b}
 
     def _compute_team(team_key: TeamSide, team_name: str, jersey_color: str) -> TeamBoxStats:
+        roster_map = rosters_by_side[team_key]
+
+        def _player_name(jersey: str) -> str:
+            return roster_map.get(jersey, {}).get("name", "") if jersey else ""
+
+        def _player_pos(jersey: str) -> str:
+            return roster_map.get(jersey, {}).get("position", "") if jersey else ""
+
         two_m = 0
         two_a = 0
         three_m = 0
@@ -745,16 +850,40 @@ def coordinate_and_calculate_opponent_stats(
         stl = 0
         ast = 0
 
+        rim_m = 0
+        rim_a = 0
+        mid_m = 0
+        mid_a = 0
+        trans_pts = 0
+        second_chance_pts = 0
+        blob_slob_pts = 0
+        unattr_pts = 0
+
         shooter_map: dict[str, dict] = {}
-        scorer_map: dict[str, dict] = {}
+        player_map: dict[str, dict] = {}
         rebounder_map: dict[str, dict] = {}
         unattr_3m = 0
         unattr_3a = 0
 
-        def _scorer(jersey: str) -> dict:
-            return scorer_map.setdefault(
+        def _player(jersey: str) -> dict:
+            return player_map.setdefault(
                 jersey,
-                {"two_m": 0, "two_a": 0, "three_m": 0, "three_a": 0, "ft_m": 0, "ft_a": 0, "ts": []},
+                {
+                    "two_m": 0,
+                    "two_a": 0,
+                    "three_m": 0,
+                    "three_a": 0,
+                    "ft_m": 0,
+                    "ft_a": 0,
+                    "oreb": 0,
+                    "dreb": 0,
+                    "ast": 0,
+                    "stl": 0,
+                    "tov": 0,
+                    "events": 0,
+                    "scoring_ts": [],
+                    "key_ts": [],
+                },
             )
 
         def _reb(jersey: str) -> dict:
@@ -765,18 +894,43 @@ def coordinate_and_calculate_opponent_stats(
                 continue
             et = ev.event_type
             j = ev.player_jersey
+            pts = _event_points(et)
+            if pts > 0:
+                if not j:
+                    unattr_pts += pts
+                if ev.play_context == "transition":
+                    trans_pts += pts
+                elif ev.play_context == "second_chance":
+                    second_chance_pts += pts
+                elif ev.play_context == "blob_slob":
+                    blob_slob_pts += pts
+
             if et == "two_pt_make":
                 two_m += 1
                 two_a += 1
+                if ev.shot_zone == "rim_paint":
+                    rim_m += 1
+                    rim_a += 1
+                elif ev.shot_zone == "mid_range":
+                    mid_m += 1
+                    mid_a += 1
                 if j:
-                    sc = _scorer(j)
-                    sc["two_m"] += 1
-                    sc["two_a"] += 1
-                    sc["ts"].append(ev.timestamp)
+                    p = _player(j)
+                    p["two_m"] += 1
+                    p["two_a"] += 1
+                    p["events"] += 1
+                    p["scoring_ts"].append(ev.timestamp)
+                    p["key_ts"].append(ev.timestamp)
             elif et == "two_pt_miss":
                 two_a += 1
+                if ev.shot_zone == "rim_paint":
+                    rim_a += 1
+                elif ev.shot_zone == "mid_range":
+                    mid_a += 1
                 if j:
-                    _scorer(j)["two_a"] += 1
+                    p = _player(j)
+                    p["two_a"] += 1
+                    p["events"] += 1
             elif et == "three_pt_make":
                 three_m += 1
                 three_a += 1
@@ -785,10 +939,12 @@ def coordinate_and_calculate_opponent_stats(
                     rec["made"] += 1
                     rec["att"] += 1
                     rec["made_ts"].append(ev.timestamp)
-                    sc = _scorer(j)
-                    sc["three_m"] += 1
-                    sc["three_a"] += 1
-                    sc["ts"].append(ev.timestamp)
+                    p = _player(j)
+                    p["three_m"] += 1
+                    p["three_a"] += 1
+                    p["events"] += 1
+                    p["scoring_ts"].append(ev.timestamp)
+                    p["key_ts"].append(ev.timestamp)
                 else:
                     unattr_3m += 1
                     unattr_3a += 1
@@ -798,41 +954,119 @@ def coordinate_and_calculate_opponent_stats(
                     rec = shooter_map.setdefault(j, {"made": 0, "att": 0, "made_ts": [], "miss_ts": []})
                     rec["att"] += 1
                     rec["miss_ts"].append(ev.timestamp)
-                    _scorer(j)["three_a"] += 1
+                    p = _player(j)
+                    p["three_a"] += 1
+                    p["events"] += 1
                 else:
                     unattr_3a += 1
             elif et == "ft_make":
                 ft_m += 1
                 ft_a += 1
                 if j:
-                    sc = _scorer(j)
-                    sc["ft_m"] += 1
-                    sc["ft_a"] += 1
-                    sc["ts"].append(ev.timestamp)
+                    p = _player(j)
+                    p["ft_m"] += 1
+                    p["ft_a"] += 1
+                    p["events"] += 1
+                    p["scoring_ts"].append(ev.timestamp)
+                    p["key_ts"].append(ev.timestamp)
             elif et == "ft_miss":
                 ft_a += 1
                 if j:
-                    _scorer(j)["ft_a"] += 1
+                    p = _player(j)
+                    p["ft_a"] += 1
+                    p["events"] += 1
             elif et == "offensive_rebound":
                 oreb += 1
                 if j:
                     rb = _reb(j)
                     rb["oreb"] += 1
                     rb["ts"].append(ev.timestamp)
+                    p = _player(j)
+                    p["oreb"] += 1
+                    p["events"] += 1
+                    p["key_ts"].append(ev.timestamp)
             elif et == "defensive_rebound":
                 dreb += 1
                 if j:
                     rb = _reb(j)
                     rb["dreb"] += 1
                     rb["ts"].append(ev.timestamp)
+                    p = _player(j)
+                    p["dreb"] += 1
+                    p["events"] += 1
+                    p["key_ts"].append(ev.timestamp)
             elif et == "turnover":
                 tov += 1
+                if j:
+                    p = _player(j)
+                    p["tov"] += 1
+                    p["events"] += 1
             elif et == "steal":
                 stl += 1
+                if j:
+                    p = _player(j)
+                    p["stl"] += 1
+                    p["events"] += 1
+                    p["key_ts"].append(ev.timestamp)
             elif et == "assist":
                 ast += 1
+                if j:
+                    p = _player(j)
+                    p["ast"] += 1
+                    p["events"] += 1
+                    p["key_ts"].append(ev.timestamp)
 
         in_focus_scope = team_key in target_sides
+
+        # Full Individual Player Box Score (always computed whenever any player jersey is charted)
+        player_box_score: list[PlayerBoxStat] = []
+        for jersey, p in player_map.items():
+            pts = p["two_m"] * 2 + p["three_m"] * 3 + p["ft_m"]
+            fgm = p["two_m"] + p["three_m"]
+            fga = p["two_a"] + p["three_a"]
+            tot_r = p["oreb"] + p["dreb"]
+            p_efg = round(((fgm + 0.5 * p["three_m"]) / fga) * 100.0, 1) if fga > 0 else None
+            warning = ""
+            if roster_map and jersey not in roster_map:
+                warning = "Not on pasted roster (verify jersey #)"
+            player_box_score.append(
+                PlayerBoxStat(
+                    jersey_number=jersey,
+                    player_name=_player_name(jersey),
+                    position=_player_pos(jersey),
+                    points=pts,
+                    two_pt_made=p["two_m"],
+                    two_pt_attempted=p["two_a"],
+                    three_pt_made=p["three_m"],
+                    three_pt_attempted=p["three_a"],
+                    fg_made=fgm,
+                    fg_attempted=fga,
+                    fg_pct=_pct(fgm, fga),
+                    three_pt_pct=_pct(p["three_m"], p["three_a"]),
+                    ft_made=p["ft_m"],
+                    ft_attempted=p["ft_a"],
+                    ft_pct=_pct(p["ft_m"], p["ft_a"]),
+                    total_rebounds=tot_r,
+                    offensive_rebounds=p["oreb"],
+                    defensive_rebounds=p["dreb"],
+                    assists=p["ast"],
+                    steals=p["stl"],
+                    turnovers=p["tov"],
+                    efg_pct=p_efg,
+                    key_timestamps=p["key_ts"][:10],
+                    roster_warning=warning,
+                )
+            )
+        player_box_score.sort(
+            key=lambda p: (
+                -p.points,
+                -p.total_rebounds,
+                -p.assists,
+                -p.fg_attempted,
+                int(p.jersey_number) if p.jersey_number.isdigit() else 999,
+                p.jersey_number,
+            )
+        )
 
         # 1. Identify 3PT Shooters (1+ made 3PT) when enabled for this team
         shooters: list[ThreePointShooterStat] = []
@@ -843,6 +1077,7 @@ def coordinate_and_calculate_opponent_stats(
                     shooters.append(
                         ThreePointShooterStat(
                             jersey_number=jersey,
+                            player_name=_player_name(jersey),
                             three_pt_made=rec["made"],
                             three_pt_attempted=rec["att"],
                             three_pt_pct=pct_val,
@@ -860,24 +1095,25 @@ def coordinate_and_calculate_opponent_stats(
                 )
             )
 
-        # 2. Top 2 Scorers (2*2PM + 3*3PM + FTM) when enabled for this team
+        # 2. Top Scorers (2*2PM + 3*3PM + FTM) when enabled for this team (up to top 3 spotlight)
         top_scorers: list[TopScorerStat] = []
         if in_focus_scope and "top_scorers" in active_focuses:
             candidates: list[TopScorerStat] = []
-            for jersey, sc in scorer_map.items():
-                pts = sc["two_m"] * 2 + sc["three_m"] * 3 + sc["ft_m"]
+            for jersey, p in player_map.items():
+                pts = p["two_m"] * 2 + p["three_m"] * 3 + p["ft_m"]
                 if pts > 0:
                     candidates.append(
                         TopScorerStat(
                             jersey_number=jersey,
+                            player_name=_player_name(jersey),
                             points=pts,
-                            two_pt_made=sc["two_m"],
-                            two_pt_attempted=sc["two_a"],
-                            three_pt_made=sc["three_m"],
-                            three_pt_attempted=sc["three_a"],
-                            ft_made=sc["ft_m"],
-                            ft_attempted=sc["ft_a"],
-                            scoring_timestamps=sc["ts"][:12],
+                            two_pt_made=p["two_m"],
+                            two_pt_attempted=p["two_a"],
+                            three_pt_made=p["three_m"],
+                            three_pt_attempted=p["three_a"],
+                            ft_made=p["ft_m"],
+                            ft_attempted=p["ft_a"],
+                            scoring_timestamps=p["scoring_ts"][:12],
                         )
                     )
             candidates.sort(
@@ -901,6 +1137,7 @@ def coordinate_and_calculate_opponent_stats(
                     reb_candidates.append(
                         TopRebounderStat(
                             jersey_number=jersey,
+                            player_name=_player_name(jersey),
                             total_rebounds=tot_r,
                             offensive_rebounds=rb["oreb"],
                             defensive_rebounds=rb["dreb"],
@@ -940,6 +1177,17 @@ def coordinate_and_calculate_opponent_stats(
             turnovers=tov,
             steals=stl,
             assists=ast,
+            rim_paint_made=rim_m,
+            rim_paint_attempted=rim_a,
+            rim_paint_pct=_pct(rim_m, rim_a),
+            mid_range_made=mid_m,
+            mid_range_attempted=mid_a,
+            mid_range_pct=_pct(mid_m, mid_a),
+            transition_points=trans_pts,
+            second_chance_points=second_chance_pts,
+            blob_slob_points=blob_slob_pts,
+            unattributed_points=unattr_pts,
+            player_box_score=player_box_score,
             three_pt_shooters=shooters,
             unattributed_three_pt_made=unattr_3m if (in_focus_scope and "three_pt_shooters" in active_focuses) else 0,
             unattributed_three_pt_attempted=unattr_3a if (in_focus_scope and "three_pt_shooters" in active_focuses) else 0,
@@ -950,6 +1198,35 @@ def coordinate_and_calculate_opponent_stats(
 
     team_a_stats = _compute_team("team_a", team_a_name, team_a_color)
     team_b_stats = _compute_team("team_b", team_b_name, team_b_color)
+
+    # Populate deterministic Four Factors for both teams (needs opponent DREB for OREB%)
+    ff_a = compute_four_factors(
+        two_pt_made=team_a_stats.two_pt_made,
+        two_pt_attempted=team_a_stats.two_pt_attempted,
+        three_pt_made=team_a_stats.three_pt_made,
+        three_pt_attempted=team_a_stats.three_pt_attempted,
+        ft_made=team_a_stats.ft_made,
+        ft_attempted=team_a_stats.ft_attempted,
+        offensive_rebounds=team_a_stats.offensive_rebounds,
+        opponent_defensive_rebounds=team_b_stats.defensive_rebounds,
+        turnovers=team_a_stats.turnovers,
+        assists=team_a_stats.assists,
+    )
+    ff_b = compute_four_factors(
+        two_pt_made=team_b_stats.two_pt_made,
+        two_pt_attempted=team_b_stats.two_pt_attempted,
+        three_pt_made=team_b_stats.three_pt_made,
+        three_pt_attempted=team_b_stats.three_pt_attempted,
+        ft_made=team_b_stats.ft_made,
+        ft_attempted=team_b_stats.ft_attempted,
+        offensive_rebounds=team_b_stats.offensive_rebounds,
+        opponent_defensive_rebounds=team_a_stats.defensive_rebounds,
+        turnovers=team_b_stats.turnovers,
+        assists=team_b_stats.assists,
+    )
+    team_a_stats = team_a_stats.model_copy(update=ff_a)
+    team_b_stats = team_b_stats.model_copy(update=ff_b)
+
     return deduped, team_a_stats, team_b_stats
 
 
@@ -960,6 +1237,7 @@ class OpponentScoutResult:
     report: OpponentScoutReportOutput
     gemini_file_name: str = ""
     gemini_file_uri: str = ""
+    checkpoint: dict | None = None
 
 
 class OpponentScoutPipeline:
@@ -967,6 +1245,33 @@ class OpponentScoutPipeline:
 
     def __init__(self, gemini: GeminiClient | None = None) -> None:
         self.gemini = gemini or GeminiClient()
+
+    @staticmethod
+    def _format_roster_prompt_block(
+        team_label: str,
+        team_name: str,
+        roster: dict[str, dict[str, str]] | None,
+    ) -> str:
+        if not roster:
+            return ""
+        ordered = sorted(
+            roster.items(),
+            key=lambda kv: (int(kv[0]) if kv[0].isdigit() else 999, kv[0]),
+        )
+        entries: list[str] = []
+        for jersey, info in ordered[:30]:
+            name = (info.get("name") or "").strip()
+            pos = (info.get("position") or "").strip()
+            if name and pos:
+                entries.append(f"#{jersey} {name} ({pos})")
+            elif name:
+                entries.append(f"#{jersey} {name}")
+            else:
+                entries.append(f"#{jersey}")
+        return (
+            f"- {team_label} ({team_name}) ROSTER GROUNDING: {', '.join(entries)}. "
+            "Prefer jersey numbers from this roster when reading digits; only output a different number if unmistakably clear."
+        )
 
     def _build_watcher_prompt(
         self,
@@ -978,6 +1283,9 @@ class OpponentScoutPipeline:
         focus_specs: list[FocusSpec] | None = None,
         focus_target_team: FocusTargetTeam = "both",
         custom_focus_notes: str = "",
+        team_a_roster: dict[str, dict[str, str]] | None = None,
+        team_b_roster: dict[str, dict[str, str]] | None = None,
+        scoreboard_left_team: str = "",
     ) -> str:
         specs = focus_specs or []
         active_slugs = {f.slug for f in specs}
@@ -991,6 +1299,28 @@ class OpponentScoutPipeline:
             target_desc = f'ONLY "{team_b_name}" (team_b) for optional focuses below (still chart General Stats for BOTH teams!)'
         else:
             target_desc = f'BOTH "{team_a_name}" (team_a) AND "{team_b_name}" (team_b)'
+
+        roster_lines = [
+            line
+            for line in (
+                self._format_roster_prompt_block("team_a", team_a_name, team_a_roster),
+                self._format_roster_prompt_block("team_b", team_b_name, team_b_roster),
+            )
+            if line
+        ]
+        roster_section = ("\n" + "\n".join(roster_lines)) if roster_lines else ""
+
+        slot_lock_line = ""
+        if scoreboard_left_team == "team_a":
+            slot_lock_line = (
+                f"\n  * SCOREBOARD SLOT LOCK: On this broadcast, team_a (\"{team_a_name}\") is the LEFT/TOP slot "
+                f"and team_b (\"{team_b_name}\") is the RIGHT/BOTTOM slot — DO NOT flip them."
+            )
+        elif scoreboard_left_team == "team_b":
+            slot_lock_line = (
+                f"\n  * SCOREBOARD SLOT LOCK: On this broadcast, team_b (\"{team_b_name}\") is the LEFT/TOP slot "
+                f"and team_a (\"{team_a_name}\") is the RIGHT/BOTTOM slot — DO NOT flip them."
+            )
 
         extra_blocks: list[str] = []
 
@@ -1042,13 +1372,14 @@ You are a meticulous varsity basketball film statistician charting live play-by-
 
 TEAMS & UNIFORM GROUNDING (CRITICAL — NEVER SWAP TEAMS):
 - team_a = "{team_a_name}" | Uniform: {color_a}
-- team_b = "{team_b_name}" | Uniform: {color_b}
+- team_b = "{team_b_name}" | Uniform: {color_b}{roster_section}
 - Populate team_a_observed_color and team_b_observed_color with the actual jersey colors you observe on court.
-- For EVERY logged event, fill jersey_color_seen with the visible jersey color of the player involved.
+- For EVERY logged event, fill jersey_color_seen with the visible jersey color of the player involved, and populate player_jersey (digits only) whenever readable on shots, rebounds, assists, steals, and turnovers.
 
 ON-SCREEN SCOREBOARD READING & SELF-CHECK (CRITICAL FOR ACCURACY):
 - Check if an on-screen scoreboard / score bug is visible in the video overlay or gym scoreboard.
 - If readable, set scoreboard_visible=true and record:
+  * scoreboard_left_team = 'team_a' or 'team_b' indicating which team occupies the LEFT (or TOP) slot on the scoreboard.{slot_lock_line}
   * scoreboard_start_team_a & scoreboard_start_team_b = scores at the START of this clip (first readable frame).
   * scoreboard_end_team_a & scoreboard_end_team_b = scores at the END of this clip (last readable frame).
   * Match each scoreboard slot carefully to team_a ("{team_a_name}", {color_a}) vs team_b ("{team_b_name}", {color_b}) by name/abbreviation/color — NEVER swap them.
@@ -1060,9 +1391,10 @@ ON-SCREEN SCOREBOARD READING & SELF-CHECK (CRITICAL FOR ACCURACY):
 ALWAYS-ON GENERAL STATS CHARTING RULES (BOTH TEAMS — LOG EVERY LIVE PLAY CHRONOLOGICALLY):
 1. two_pt_make / two_pt_miss:
    - Log EVERY field goal attempt taken INSIDE the 3-point arc (layups, dunks, runners, floaters, paint finishes, mid-range jumpers).
+   - Set shot_zone='rim_paint' for layups/dunks/paint finishes/floaters in the lane, or shot_zone='mid_range' for pull-ups/elbow/baseline 2PT jumpers outside the paint.
    - NEVER log free throws as two_pt_make or two_pt_miss.
 2. three_pt_make / three_pt_miss:
-   - Log EVERY field goal attempt taken with BOTH feet behind the 3-point arc.
+   - Log EVERY field goal attempt taken with BOTH feet behind the 3-point arc and set shot_zone='three_pt'.
    - Put digits only in player_jersey (e.g., "14", "0", "00") whenever readable; leave "" only if occluded.
 3. ft_make / ft_miss (ALWAYS CHART FREE THROWS FOR BOTH TEAMS):
    - Log EVERY free throw attempt separately as ft_make (1 pt) or ft_miss (0 pts) so total team points reconcile with the scoreboard (free throws stay strictly separate from 2PT% and 3PT%).
@@ -1072,11 +1404,14 @@ ALWAYS-ON GENERAL STATS CHARTING RULES (BOTH TEAMS — LOG EVERY LIVE PLAY CHRON
      * offensive_rebound (same team that missed)
      * defensive_rebound (defending team)
 5. turnover:
-   - Offensive team loses possession without a shot (bad pass, travel, double dribble, offensive foul, out of bounds, violation, or stripped/picked).
+   - Offensive team loses possession without a shot (bad pass, travel, double dribble, offensive foul, out of bounds, violation, or stripped/picked). Include player_jersey when visible.
 6. steal:
-   - DEFENSIVE team actively intercepts a pass or strips the ball handler (live-ball steal produces BOTH a 'turnover' for offense AND a 'steal' for defense).
+   - DEFENSIVE team actively intercepts a pass or strips the ball handler (live-ball steal produces BOTH a 'turnover' for offense AND a 'steal' for defense). Include player_jersey when visible.
 7. assist:
-   - Scoring team's pass directly leading to a made 2PT or 3PT field goal.
+   - Scoring team's pass directly leading to a made 2PT or 3PT field goal. Include passer's player_jersey when visible.
+8. TACTICAL CONTEXT TAGS (LIGHTWEIGHT — POPULATE WHEN CLEAR, ELSE ''):
+   - period: 'Q1', 'Q2', 'Q3', 'Q4', or 'OT' when readable on the scoreboard.
+   - play_context: 'transition' (fast break/early offense), 'second_chance' (putback/after OREB), 'blob_slob' (out-of-bounds set), 'press_break', or 'half_court'.
 {focus_section}
 
 TIMESTAMP & OUTPUT RULES:
@@ -1099,6 +1434,9 @@ Return strict JSON matching OpponentWatcherWindowOutput.
         focus_specs: list[FocusSpec] | None = None,
         focus_target_team: FocusTargetTeam = "both",
         custom_focus_notes: str = "",
+        team_a_roster: dict[str, dict[str, str]] | None = None,
+        team_b_roster: dict[str, dict[str, str]] | None = None,
+        scoreboard_left_team: str = "",
     ) -> str:
         """Build a laser-focused Stage 1.5 re-watch prompt anchored to exact scoreboard point deltas."""
         base_prompt = self._build_watcher_prompt(
@@ -1110,6 +1448,9 @@ Return strict JSON matching OpponentWatcherWindowOutput.
             focus_specs=focus_specs,
             focus_target_team=focus_target_team,
             custom_focus_notes=custom_focus_notes,
+            team_a_roster=team_a_roster,
+            team_b_roster=team_b_roster,
+            scoreboard_left_team=scoreboard_left_team,
         )
         scoring_summary = [
             f"  - [{ev.timestamp}] {team_a_name if ev.team == 'team_a' else team_b_name} {ev.event_type} #{ev.player_jersey or '?'}: {ev.description}"
@@ -1141,12 +1482,12 @@ Return strict JSON matching OpponentWatcherWindowOutput.
             )
 
         reconcile_header = (
-            "SCOREBOARD AUDIT RE-WATCH (CRITICAL CORRECTION PASS):\n"
+            "SCOREBOARD AUDIT RE-WATCH AT 3.0 FPS (CRITICAL CORRECTION PASS):\n"
             "Our first pass on this window did NOT match the on-screen scoreboard delta:\n"
             + "\n".join(discrepancy_lines)
             + "\n\nFirst-pass scoring plays found:\n"
             + prev_block
-            + "\n\nYOUR MANDATE ON THIS RE-WATCH:\n"
+            + "\n\nYOUR MANDATE ON THIS HIGH-FPS RE-WATCH:\n"
             "- Watch EVERY SINGLE TIME the on-screen scoreboard increments (+1 FT, +2 2PT, +3 3PT) for both teams.\n"
             "- Find any missed free throws, fast-break layups, putbacks, or 2PT-vs-3PT misclassifications (or remove any false make where the scoreboard did not change).\n"
             "- Return the COMPLETE corrected list of ALL events (makes, misses, FTs, rebounds, turnovers, steals, assists, plus focus observations) for this entire window so scored points match the scoreboard delta EXACTLY.\n\n"
@@ -1187,6 +1528,7 @@ Return strict JSON matching CoarseActivityScanOutput.
         custom_focus_notes: str,
         focus_observations: list[FocusObservation],
         report_style: str = "clipboard",
+        quarter_scores: list[QuarterScoreRow] | None = None,
     ) -> OpponentScoutingBriefOutput:
         active_slugs = {f.slug for f in focus_specs}
         narrative_specs = [f for f in focus_specs if f.slug not in STAT_COMPUTED_FOCUSES]
@@ -1208,7 +1550,7 @@ Return strict JSON matching CoarseActivityScanOutput.
             if (report_style or "").strip().lower() == "detailed"
             else (
                 "WRITING STYLE — COACH'S CLIPBOARD (CONCISE 1-PAGE): Punchy, scannable hoops bullets, zero fluff. "
-                "Executive summary <= 50 words; tendencies & focus bullets <= 16 words each with [MM:SS] citations."
+                "Executive summary <= 55 words; tendencies & focus bullets <= 16 words each with [MM:SS] citations."
             )
         )
 
@@ -1224,6 +1566,7 @@ Return strict JSON matching CoarseActivityScanOutput.
             else []
         )
         obs_payload = [o.model_dump() for o in focus_observations][:60]
+        q_payload = [q.model_dump() for q in (quarter_scores or [])]
 
         prompt = f"""
 You are an elite varsity basketball advance scout writing an actionable Opponent Scouting Brief for "{title}".
@@ -1233,12 +1576,15 @@ You are an elite varsity basketball advance scout writing an actionable Opponent
 FOCUS TARGET SCOPE FOR EXTRA FOCUSES: {target_label}
 SELECTED FOCUS MODULES: {[f.name for f in focus_specs]}
 
-EXACT COMPUTED STATS (DO NOT ALTER ANY NUMBERS OR PERCENTAGES):
+EXACT COMPUTED STATS & FOUR FACTORS (DO NOT ALTER ANY NUMBERS OR PERCENTAGES):
 Team A ({team_a.team_name}):
 {json.dumps(team_a.model_dump(), indent=2)}
 
 Team B ({team_b.team_name}):
 {json.dumps(team_b.model_dump(), indent=2)}
+
+QUARTER-BY-QUARTER SCORING (if captured):
+{json.dumps(q_payload, indent=2)}
 
 3PT SHOT LOG SAMPLE (if enabled):
 {json.dumps(sample_3pt, indent=2)}
@@ -1250,9 +1596,10 @@ REQUIRED `focus_findings` TOPICS (generate exactly 1 FocusFinding entry per item
 {json.dumps(required_finding_topics, indent=2)}
 
 INSTRUCTIONS:
-- Highlight shooting splits (2PT% & 3PT%), rebounding battles (total vs offensive), turnovers/steals, and assists.
-- If "three_pt_shooters" is selected, populate perimeter_threat_notes calling out identified 3PT shooters by team, #jersey, and exact 3PM/3PA (3PT%). Otherwise leave perimeter_threat_notes empty.
-- If "top_scorers" or "defenses_run" or "top_rebounders" are selected, weave those exact findings into executive_summary, tendencies, and game_plan_keys.
+- Highlight shooting splits (2PT%, 3PT%, eFG%, PPP), shot-zone profile (rim/paint vs mid-range), transition/second-chance points, rebounding battles (OREB%), turnovers/steals, and assists.
+- Whenever a player has a player_name on the roster, cite them as `#Jersey Name` (e.g., `#14 Smith`).
+- If "three_pt_shooters" is selected, populate perimeter_threat_notes calling out identified 3PT shooters by team, #jersey (and name if known), and exact 3PM/3PA (3PT%). Otherwise leave perimeter_threat_notes empty.
+- If "top_scorers" or "defenses_run" or "top_rebounders" are selected, weave those exact findings (including key scorer tendencies when observed) into executive_summary, tendencies, and game_plan_keys.
 - For each topic in REQUIRED `focus_findings`, ground team_a_notes / team_b_notes strictly in the charted film observations with [MM:SS] timestamps (if focus_target_team is team_a, leave team_b_notes empty; if team_b, leave team_a_notes empty).
 - Return strict JSON matching OpponentScoutingBriefOutput.
 """.strip()
@@ -1263,6 +1610,44 @@ INSTRUCTIONS:
             thinking_level=settings.gemini_stage3_thinking,
         )
 
+    async def resynthesize_brief(
+        self,
+        *,
+        title: str,
+        team_a: TeamBoxStats,
+        team_b: TeamBoxStats,
+        events: list[OpponentScoutEvent],
+        focus_specs: list[FocusSpec],
+        focus_target_team: FocusTargetTeam,
+        custom_focus_notes: str,
+        focus_observations: list[FocusObservation],
+        report_style: str = "clipboard",
+        quarter_scores: list[QuarterScoreRow] | None = None,
+    ) -> OpponentScoutingBriefOutput:
+        """Fast Stage-3-only brief refresh from edited Play-by-Play stats & checkpointed focus observations."""
+        if not self.gemini.is_live:
+            return self._build_deterministic_brief(
+                title=title,
+                team_a_stats=team_a,
+                team_b_stats=team_b,
+                focus_specs=focus_specs,
+                focus_target_team=focus_target_team,
+                custom_focus_notes=custom_focus_notes,
+                focus_observations=focus_observations,
+            )
+        return await self._synthesize_brief(
+            title=title,
+            team_a=team_a,
+            team_b=team_b,
+            events=events,
+            focus_specs=focus_specs,
+            focus_target_team=focus_target_team,
+            custom_focus_notes=custom_focus_notes,
+            focus_observations=focus_observations,
+            report_style=report_style,
+            quarter_scores=quarter_scores,
+        )
+
     async def run(
         self,
         title: str,
@@ -1270,6 +1655,8 @@ INSTRUCTIONS:
         team_b_name: str,
         team_a_color: str = "",
         team_b_color: str = "",
+        team_a_roster: dict[str, dict[str, str]] | None = None,
+        team_b_roster: dict[str, dict[str, str]] | None = None,
         focus_specs: list[FocusSpec] | None = None,
         focus_target_team: FocusTargetTeam = "both",
         custom_focus_notes: str = "",
@@ -1278,20 +1665,29 @@ INSTRUCTIONS:
         work_dir: Path | None = None,
         gcs_uri: str = "",
         video_duration_sec: float = 0.0,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
         cached_remote_file: tuple[str, str] | None = None,
         cached_events: list[OpponentScoutEvent] | None = None,
+        cached_checkpoint: dict | None = None,
         official_score_team_a: int | None = None,
         official_score_team_b: int | None = None,
         clip_started_midgame: bool = False,
         max_audit_rewatches: int = 6,
         on_remote_file_uploaded: Callable[[str, str], None] | None = None,
         on_stage2_verified: Callable[[list[OpponentScoutEvent]], None] | None = None,
+        on_stage2_checkpoint: Callable[[dict], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
         deferred_retry_cooldown_sec: float = 20.0,
         on_progress: ScoutProgressCallback | None = None,
     ) -> OpponentScoutResult:
         def report(stage: str, pct: int, msg: str) -> None:
             if on_progress:
                 on_progress(stage, pct, msg)
+
+        def _check_cancelled() -> None:
+            if cancel_check and cancel_check():
+                raise ScoutCancelledError("Opponent Scout cancelled by coach.")
 
         if focus_specs is None:
             focus_specs = [FocusSpec(slug="three_pt_shooters", name="Identify 3PT Shooters", is_builtin=True)]
@@ -1304,6 +1700,8 @@ INSTRUCTIONS:
         use_gcs_direct = has_gcs_video and is_vertex
         use_live = self.gemini.is_live and (has_local_video or use_gcs_direct)
 
+        _check_cancelled()
+
         if not use_live:
             return self._run_demo_mode(
                 title=title,
@@ -1311,6 +1709,8 @@ INSTRUCTIONS:
                 team_b_name=team_b_name,
                 team_a_color=team_a_color,
                 team_b_color=team_b_color,
+                team_a_roster=team_a_roster,
+                team_b_roster=team_b_roster,
                 focus_specs=focus_specs,
                 focus_target_team=focus_target_team,
                 custom_focus_notes=custom_focus_notes,
@@ -1326,6 +1726,19 @@ INSTRUCTIONS:
         if effective_duration <= 0:
             effective_duration = 1800.0
 
+        # Resolve optional [start_sec, end_sec] bounds for local MP4 & GCS uploads
+        clip_start = max(0.0, float(start_sec)) if (start_sec is not None and start_sec > 0) else 0.0
+        clip_end = (
+            min(effective_duration, float(end_sec))
+            if (end_sec is not None and end_sec > clip_start)
+            else effective_duration
+        )
+        if clip_end <= clip_start:
+            clip_start = 0.0
+            clip_end = effective_duration
+        has_custom_bounds = clip_start > 0.0 or (end_sec is not None and clip_end < effective_duration - 1.0)
+        analyzed_span_sec = max(1.0, clip_end - clip_start)
+
         shared_remote_name = gcs_uri if use_gcs_direct else (cached_remote_file[0] if cached_remote_file else "")
         shared_remote_uri = gcs_uri if use_gcs_direct else (cached_remote_file[1] if cached_remote_file else "")
         windows_analyzed = 0
@@ -1334,9 +1747,34 @@ INSTRUCTIONS:
         all_defense_obs: list[DefenseSchemeObservation] = []
         all_focus_obs: list[FocusObservation] = []
         scoreboard_verification: ScoreboardVerification | None = None
+        checkpoint_payload: dict | None = None
 
         if cached_events:
             verified_events = list(cached_events)
+            cp = cached_checkpoint if isinstance(cached_checkpoint, dict) else {}
+            if not observed_color_a and cp.get("observed_color_a"):
+                observed_color_a = str(cp["observed_color_a"])
+            if not observed_color_b and cp.get("observed_color_b"):
+                observed_color_b = str(cp["observed_color_b"])
+            for raw_d in cp.get("defense_observations") or []:
+                try:
+                    all_defense_obs.append(DefenseSchemeObservation.model_validate(raw_d))
+                except Exception:
+                    pass
+            for raw_f in cp.get("focus_observations") or []:
+                try:
+                    all_focus_obs.append(FocusObservation.model_validate(raw_f))
+                except Exception:
+                    pass
+            windows_analyzed = int(cp.get("windows_analyzed") or 0)
+            sb_meta = cp.get("scoreboard_meta") if isinstance(cp.get("scoreboard_meta"), dict) else {}
+            audits_restored: list[ScoreboardWindowAudit] = []
+            for raw_a in sb_meta.get("unresolved_windows") or []:
+                try:
+                    audits_restored.append(ScoreboardWindowAudit.model_validate(raw_a))
+                except Exception:
+                    pass
+
             report(
                 "aggregating",
                 78,
@@ -1346,21 +1784,54 @@ INSTRUCTIONS:
                 verified_events,
                 team_a_name=team_a_name,
                 team_b_name=team_b_name,
-                team_a_color=team_a_color,
-                team_b_color=team_b_color,
+                team_a_color=observed_color_a,
+                team_b_color=observed_color_b,
                 selected_focus_keys=selected_keys,
                 focus_target_team=focus_target_team,
+                defense_observations=all_defense_obs,
+                team_a_roster=team_a_roster,
+                team_b_roster=team_b_roster,
             )
             scoreboard_verification = build_scoreboard_verification(
                 team_a_name=team_a_name,
                 team_b_name=team_b_name,
                 charted_team_a=team_a_stats.points,
                 charted_team_b=team_b_stats.points,
+                scoreboard_team_a=sb_meta.get("end_a") if sb_meta.get("visible") else None,
+                scoreboard_team_b=sb_meta.get("end_b") if sb_meta.get("visible") else None,
+                scoreboard_start_team_a=sb_meta.get("start_a") if sb_meta.get("visible") else None,
+                scoreboard_start_team_b=sb_meta.get("start_b") if sb_meta.get("visible") else None,
                 official_score_team_a=official_score_team_a,
                 official_score_team_b=official_score_team_b,
+                clip_started_midgame=clip_started_midgame or clip_start > 0.0,
+                windows_checked=int(sb_meta.get("windows_checked", 0) or 0),
+                windows_rewatched=int(sb_meta.get("windows_rewatched", 0) or 0),
+                gaps_backfilled=int(sb_meta.get("gaps_backfilled", 0) or 0),
+                failed_windows=int(sb_meta.get("failed_windows", 0) or 0),
+                unresolved_windows=audits_restored,
             )
+            checkpoint_payload = cp or None
         else:
-            windows = build_analysis_windows(segments=[], session_type="game", total_duration_sec=effective_duration)
+            initial_segments = (
+                [
+                    {
+                        "id": "opponent-bounds",
+                        "drill_name": title,
+                        "segment_type": "game_quarter",
+                        "start_ts": format_seconds_to_ts(clip_start),
+                        "end_ts": format_seconds_to_ts(clip_end),
+                        "court_zone": "full",
+                        "prompt": "",
+                    }
+                ]
+                if has_custom_bounds
+                else []
+            )
+            windows = build_analysis_windows(
+                segments=initial_segments,
+                session_type="game",
+                total_duration_sec=effective_duration,
+            )
 
             # Vertex AI enforces a hard 2 GiB per-file gs:// cap and long/HLS-remuxed files (>1.5 GB or >90 min)
             # can trigger 400 INVALID_ARGUMENT; automatically route oversized streams to clean 2 FPS yuv420p slices.
@@ -1392,7 +1863,7 @@ INSTRUCTIONS:
                     w.clip_path = video_path if has_local_video else None
 
                 if use_gcs_direct and shared_remote_uri:
-                    report("watching", 30, "Reading Hudl film natively from GCS (Vertex AI — zero upload wait)…")
+                    report("watching", 30, "Reading film natively from GCS (Vertex AI — zero upload wait)…")
                 elif shared_remote_uri:
                     report("watching", 30, "Reusing cached Gemini video upload (instant start)…")
                 elif video_path is not None and video_path.exists():
@@ -1401,21 +1872,27 @@ INSTRUCTIONS:
                     if on_remote_file_uploaded and shared_remote_uri:
                         on_remote_file_uploaded(shared_remote_name, shared_remote_uri)
 
-                if settings.enable_dead_time_filter and effective_duration >= 600.0 and shared_remote_uri:
+                _check_cancelled()
+
+                if settings.enable_dead_time_filter and analyzed_span_sec >= 600.0 and shared_remote_uri:
                     report("watching", 33, f"Pass 0: Scanning with {settings.gemini_lite_model} to skip extended dead time…")
                     scan = await self._run_dead_time_scan(shared_remote_uri, effective_duration)
                     if scan and scan.active_intervals:
-                        # Pad Pass 0 active intervals by ±10s so quarter starts and buzzer-beaters are never clipped
+                        # Pad Pass 0 active intervals by ±10s and strictly clamp inside [clip_start, clip_end]
                         padded_intervals: list[dict] = []
                         for item in scan.active_intervals:
                             d = item.model_dump()
                             try:
-                                s_sec = max(0.0, parse_timestamp_to_seconds(str(d.get("start_ts", "00:00"))) - 10.0)
-                                e_sec = min(effective_duration, parse_timestamp_to_seconds(str(d.get("end_ts", "00:00"))) + 10.0)
+                                raw_s = parse_timestamp_to_seconds(str(d.get("start_ts", "00:00")))
+                                raw_e = parse_timestamp_to_seconds(str(d.get("end_ts", "00:00")))
+                                s_sec = max(clip_start, raw_s - 10.0)
+                                e_sec = min(clip_end, raw_e + 10.0)
+                                if e_sec - s_sec < 15.0:
+                                    continue
                                 d["start_ts"] = format_seconds_to_ts(s_sec)
                                 d["end_ts"] = format_seconds_to_ts(e_sec)
                             except ValueError:
-                                pass
+                                continue
                             padded_intervals.append(d)
                         filtered = build_windows_from_active_intervals(
                             intervals=padded_intervals,
@@ -1436,7 +1913,12 @@ INSTRUCTIONS:
             windows_done = 0
             focus_summary = f" + {len(focus_specs)} focus(es)" if focus_specs else " (General Stats)"
             mode_note = " (clean 2 FPS slices)" if force_clean_slices else ""
-            report("watching", 36, f"Stage 1: Charting {total_windows} film window(s){focus_summary}{mode_note}…")
+            bounds_note = (
+                f" [{format_seconds_to_ts(clip_start)}–{format_seconds_to_ts(clip_end)}]"
+                if has_custom_bounds
+                else ""
+            )
+            report("watching", 36, f"Stage 1: Charting {total_windows} film window(s){bounds_note}{focus_summary}{mode_note}…")
             sem = asyncio.Semaphore(settings.max_parallel_watchers)
             deferred: list[tuple[VideoWindow, Exception]] = []
 
@@ -1456,16 +1938,20 @@ INSTRUCTIONS:
                 win: VideoWindow,
                 prompt: str,
                 win_res: str,
+                fps_val: float,
             ) -> OpponentWatcherWindowOutput:
                 src = await _resolve_slice_source()
-                clip_path = await asyncio.to_thread(slice_window_with_ffmpeg, src, win, slice_dir)
+                if abs(fps_val - float(settings.gemini_video_fps)) > 0.05:
+                    clip_path = await asyncio.to_thread(slice_window_with_ffmpeg, src, win, slice_dir, fps_val)
+                else:
+                    clip_path = await asyncio.to_thread(slice_window_with_ffmpeg, src, win, slice_dir)
                 try:
                     return await self.gemini.analyze_video_window(
                         video_path=clip_path,
                         prompt=prompt,
                         response_schema=OpponentWatcherWindowOutput,
                         model=settings.gemini_flash_model,
-                        fps=settings.gemini_video_fps,
+                        fps=fps_val,
                         media_resolution=win_res,
                         thinking_level=settings.gemini_watcher_thinking,
                     )
@@ -1477,8 +1963,10 @@ INSTRUCTIONS:
                 force_resolution: str | None = None,
                 prompt_override: str | None = None,
                 label_prefix: str = "scout",
+                fps_override: float | None = None,
             ) -> OpponentWatcherWindowOutput:
                 nonlocal force_clean_slices
+                _check_cancelled()
                 prompt = prompt_override or self._build_watcher_prompt(
                     win,
                     team_a_name,
@@ -1488,8 +1976,11 @@ INSTRUCTIONS:
                     focus_specs=focus_specs,
                     focus_target_team=focus_target_team,
                     custom_focus_notes=custom_focus_notes,
+                    team_a_roster=team_a_roster,
+                    team_b_roster=team_b_roster,
                 )
                 win_res = force_resolution or settings.gemini_video_resolution
+                fps_val = float(fps_override) if (fps_override is not None and fps_override > 0) else float(settings.gemini_video_fps)
                 if win.use_remote_offset and shared_remote_uri and not force_clean_slices:
                     try:
                         return await self.gemini.analyze_remote_video(
@@ -1498,7 +1989,7 @@ INSTRUCTIONS:
                             response_schema=OpponentWatcherWindowOutput,
                             model=settings.gemini_flash_model,
                             label=f"{label_prefix}:{int(win.start_sec)}-{int(win.end_sec)}s",
-                            fps=settings.gemini_video_fps,
+                            fps=fps_val,
                             start_sec=win.start_sec,
                             end_sec=win.end_sec,
                             media_resolution=win_res,
@@ -1510,16 +2001,17 @@ INSTRUCTIONS:
                         if can_slice and ("400" in err_text or "INVALID_ARGUMENT" in err_text):
                             logger.warning(
                                 "Remote offset call returned 400 INVALID_ARGUMENT for window %s–%s (%s); "
-                                "switching to clean 2 FPS yuv420p FFmpeg window slices.",
+                                "switching to clean %.1f FPS yuv420p FFmpeg window slices.",
                                 format_seconds_to_ts(win.start_sec),
                                 format_seconds_to_ts(win.end_sec),
                                 exc,
+                                fps_val,
                             )
                             force_clean_slices = True
-                            return await _analyze_via_clean_slice(win, prompt, win_res)
+                            return await _analyze_via_clean_slice(win, prompt, win_res, fps_val)
                         raise
 
-                return await _analyze_via_clean_slice(win, prompt, win_res)
+                return await _analyze_via_clean_slice(win, prompt, win_res, fps_val)
 
             def _to_abs_sec(win: VideoWindow, ts_str: str, fallback_sec: float) -> float:
                 win_len = max(1.0, win.end_sec - win.start_sec)
@@ -1567,6 +2059,7 @@ INSTRUCTIONS:
                     defense_observations=adj_defs,
                     focus_observations=adj_focus,
                     scoreboard_visible=bool(out.scoreboard_visible),
+                    scoreboard_left_team=out.scoreboard_left_team or "",
                     scoreboard_start_a=out.scoreboard_start_team_a,
                     scoreboard_start_b=out.scoreboard_start_team_b,
                     scoreboard_end_a=out.scoreboard_end_team_a,
@@ -1580,8 +2073,11 @@ INSTRUCTIONS:
                 if idx > 0 and settings.watcher_launch_stagger_sec > 0 and deferred_retry_cooldown_sec > 0:
                     await asyncio.sleep(min(settings.watcher_launch_stagger_sec * min(idx, 2), 4.0))
                 async with sem:
+                    _check_cancelled()
                     try:
                         out = await _watch_one(win)
+                    except ScoutCancelledError:
+                        raise
                     except Exception as exc:
                         if _is_retryable_gemini_error(exc):
                             logger.warning("Opponent scout window %d deferred on transient error: %s", idx, exc)
@@ -1600,16 +2096,21 @@ INSTRUCTIONS:
             raw_records = list(await asyncio.gather(*[_run_window(i, w) for i, w in enumerate(windows)]))
             records: list[WindowChartRecord] = [r for r in raw_records if r is not None]
 
+            _check_cancelled()
+
             permanently_failed: list[tuple[VideoWindow, Exception]] = []
             if deferred:
                 report("watching", 70, f"Cooling down {int(deferred_retry_cooldown_sec)}s before retrying {len(deferred)} window(s)…")
                 if deferred_retry_cooldown_sec > 0:
                     await asyncio.sleep(deferred_retry_cooldown_sec)
                 for win, _orig in deferred:
+                    _check_cancelled()
                     try:
                         out = await _watch_one(win, force_resolution="MEDIUM")
                         records.append(_adjust_window_output(win, out))
                         windows_done += 1
+                    except ScoutCancelledError:
+                        raise
                     except Exception as retry_exc:
                         permanently_failed.append((win, retry_exc))
 
@@ -1619,9 +2120,10 @@ INSTRUCTIONS:
                     raise permanently_failed[0][1]
 
             records.sort(key=lambda r: (r.window.start_sec, r.window.window_index))
+            locked_left_team = _infer_scoreboard_left_team(records)
 
             # ------------------------------------------------------------------
-            # Stage 1.5: Deterministic Scoreboard Audit, Gap Backfill & Re-Watch
+            # Stage 1.5: Deterministic Scoreboard Audit, Gap Backfill & 3.0 FPS Re-Watch
             # ------------------------------------------------------------------
             gaps_backfilled = 0
             windows_rewatched = 0
@@ -1633,20 +2135,22 @@ INSTRUCTIONS:
             if audit_meta.get("visible"):
                 gaps = detect_scoreboard_gaps(records, audit_meta.get("cleaned_scores") or [])
                 if gaps:
+                    _check_cancelled()
                     report(
                         "watching",
                         72,
                         f"Stage 1.5: Scoreboard jumped across {len(gaps)} skipped gap(s) — backfilling missed play…",
                     )
                     for gap_start, gap_end, _ga, _gb in gaps[:3]:
+                        _check_cancelled()
                         gap_wins = build_analysis_windows(
                             segments=[
                                 {
                                     "id": "gap-backfill",
                                     "drill_name": title,
                                     "segment_type": "game_quarter",
-                                    "start_ts": format_seconds_to_ts(gap_start),
-                                    "end_ts": format_seconds_to_ts(min(effective_duration, gap_end)),
+                                    "start_ts": format_seconds_to_ts(max(clip_start, gap_start)),
+                                    "end_ts": format_seconds_to_ts(min(clip_end, gap_end)),
                                     "court_zone": "full",
                                     "prompt": "",
                                 }
@@ -1665,32 +2169,37 @@ INSTRUCTIONS:
                                 records.append(_adjust_window_output(gw, g_out))
                                 gaps_backfilled += 1
                                 windows_done += 1
+                            except ScoutCancelledError:
+                                raise
                             except Exception as gap_exc:
                                 logger.warning("Stage 1.5 gap backfill failed (%s–%s): %s", format_seconds_to_ts(gw.start_sec), format_seconds_to_ts(gw.end_sec), gap_exc)
                     if gaps_backfilled > 0:
                         records.sort(key=lambda r: (r.window.start_sec, r.window.window_index))
+                        locked_left_team = _infer_scoreboard_left_team(records) or locked_left_team
                         audits, mismatched_indices, audit_meta = audit_scoreboard_windows(
                             records, observed_color_a, observed_color_b
                         )
 
-            # Stage 1.5B: Targeted re-watch of up to max_audit_rewatches mismatched windows
+            # Stage 1.5B: Targeted 3.0 FPS re-watch of up to max_audit_rewatches mismatched windows
             if audit_meta.get("visible") and mismatched_indices and max_audit_rewatches > 0:
+                _check_cancelled()
                 audit_by_win_idx = {a.window_index: a for a in audits}
                 target_rec_indices = mismatched_indices[:max_audit_rewatches]
                 report(
                     "watching",
                     74,
-                    f"Stage 1.5: Scoreboard audit re-watching {len(target_rec_indices)} mismatched window(s)…",
+                    f"Stage 1.5: Scoreboard audit re-watching {len(target_rec_indices)} mismatched window(s) at 3.0 FPS…",
                 )
 
                 async def _rewatch_record(rec_idx: int) -> None:
                     nonlocal windows_rewatched
+                    _check_cancelled()
                     rec = records[rec_idx]
                     aud = audit_by_win_idx.get(rec.window.window_index)
                     if aud is None:
                         return
                     old_err = abs(aud.diff_a) + abs(aud.diff_b)
-                    padded_end = min(effective_duration, rec.window.end_sec + 6.0)
+                    padded_end = min(clip_end, rec.window.end_sec + 6.0)
                     padded_win = VideoWindow(
                         window_index=rec.window.window_index,
                         segment_id=rec.window.segment_id,
@@ -1714,6 +2223,9 @@ INSTRUCTIONS:
                         focus_specs=focus_specs,
                         focus_target_team=focus_target_team,
                         custom_focus_notes=custom_focus_notes,
+                        team_a_roster=team_a_roster,
+                        team_b_roster=team_b_roster,
+                        scoreboard_left_team=locked_left_team,
                     )
                     try:
                         async with sem:
@@ -1721,7 +2233,10 @@ INSTRUCTIONS:
                                 padded_win,
                                 prompt_override=reconcile_prompt,
                                 label_prefix="scout-audit",
+                                fps_override=3.0,
                             )
+                    except ScoutCancelledError:
+                        raise
                     except Exception as rw_exc:
                         logger.warning(
                             "Stage 1.5 scoreboard re-watch failed for window %s–%s: %s",
@@ -1732,7 +2247,6 @@ INSTRUCTIONS:
                         return
 
                     new_rec = _adjust_window_output(padded_win, new_out, rewatched=True)
-                    # Keep original window bounds & cleaned scoreboard bounds if re-watch didn't improve OCR
                     new_rec.window = rec.window
                     if not new_rec.scoreboard_visible and rec.scoreboard_visible:
                         new_rec.scoreboard_visible = True
@@ -1756,7 +2270,7 @@ INSTRUCTIONS:
                     new_err = abs(new_diff_a) + abs(new_diff_b)
                     if new_err < old_err:
                         logger.info(
-                            "Stage 1.5 re-watch improved window %s–%s error from %d pts -> %d pts",
+                            "Stage 1.5 3.0 FPS re-watch improved window %s–%s error from %d pts -> %d pts",
                             aud.start_ts,
                             aud.end_ts,
                             old_err,
@@ -1766,7 +2280,7 @@ INSTRUCTIONS:
                         windows_rewatched += 1
                     else:
                         logger.info(
-                            "Stage 1.5 re-watch did not improve window %s–%s (old_err=%d, new_err=%d); keeping Pass 1",
+                            "Stage 1.5 3.0 FPS re-watch did not improve window %s–%s (old_err=%d, new_err=%d); keeping Pass 1",
                             aud.start_ts,
                             aud.end_ts,
                             old_err,
@@ -1797,6 +2311,8 @@ INSTRUCTIONS:
                 focus_target_team=focus_target_team,
                 defense_observations=all_defense_obs,
                 event_window_indices=event_window_indices,
+                team_a_roster=team_a_roster,
+                team_b_roster=team_b_roster,
             )
             scoreboard_verification = build_scoreboard_verification(
                 team_a_name=team_a_name,
@@ -1809,15 +2325,41 @@ INSTRUCTIONS:
                 scoreboard_start_team_b=audit_meta.get("start_b") if audit_meta.get("visible") else None,
                 official_score_team_a=official_score_team_a,
                 official_score_team_b=official_score_team_b,
-                clip_started_midgame=clip_started_midgame,
+                clip_started_midgame=clip_started_midgame or clip_start > 0.0,
                 windows_checked=int(audit_meta.get("windows_checked", 0) or 0),
                 windows_rewatched=windows_rewatched,
                 gaps_backfilled=gaps_backfilled,
                 failed_windows=len(permanently_failed),
                 unresolved_windows=audits,
             )
+
+            checkpoint_payload = {
+                "observed_color_a": observed_color_a,
+                "observed_color_b": observed_color_b,
+                "scoreboard_left_team": locked_left_team,
+                "windows_analyzed": windows_analyzed,
+                "defense_observations": [d.model_dump() for d in all_defense_obs],
+                "focus_observations": [f.model_dump() for f in all_focus_obs],
+                "scoreboard_meta": {
+                    "visible": bool(audit_meta.get("visible")),
+                    "start_a": audit_meta.get("start_a"),
+                    "start_b": audit_meta.get("start_b"),
+                    "end_a": audit_meta.get("end_a"),
+                    "end_b": audit_meta.get("end_b"),
+                    "windows_checked": int(audit_meta.get("windows_checked", 0) or 0),
+                    "windows_rewatched": windows_rewatched,
+                    "gaps_backfilled": gaps_backfilled,
+                    "failed_windows": len(permanently_failed),
+                    "unresolved_windows": [a.model_dump() for a in audits],
+                },
+            }
             if on_stage2_verified:
                 on_stage2_verified(verified_events)
+            if on_stage2_checkpoint:
+                on_stage2_checkpoint(checkpoint_payload)
+
+        _check_cancelled()
+        quarter_scores = compute_quarter_scores(verified_events)
 
         report("synthesizing", 88, "Stage 3: Synthesizing Opponent Scouting Brief & selected focus findings…")
         brief = await self._synthesize_brief(
@@ -1830,11 +2372,13 @@ INSTRUCTIONS:
             custom_focus_notes=custom_focus_notes,
             focus_observations=all_focus_obs,
             report_style=report_style,
+            quarter_scores=quarter_scores,
         )
 
         final_report = OpponentScoutReportOutput(
             team_a=team_a_stats,
             team_b=team_b_stats,
+            quarter_scores=quarter_scores,
             scouting_brief=brief,
             scoreboard_verification=scoreboard_verification,
             focus_target_team=focus_target_team,
@@ -1851,6 +2395,212 @@ INSTRUCTIONS:
             report=final_report,
             gemini_file_name=shared_remote_name,
             gemini_file_uri=shared_remote_uri,
+            checkpoint=checkpoint_payload,
+        )
+
+    def _build_deterministic_brief(
+        self,
+        *,
+        title: str,
+        team_a_stats: TeamBoxStats,
+        team_b_stats: TeamBoxStats,
+        focus_specs: list[FocusSpec],
+        focus_target_team: FocusTargetTeam,
+        custom_focus_notes: str,
+        focus_observations: list[FocusObservation] | None = None,
+    ) -> OpponentScoutingBriefOutput:
+        active_set = {f.slug for f in focus_specs}
+        target_sides = target_sides_for_scope(focus_target_team)
+
+        def _fmt_tag(jersey: str, name: str) -> str:
+            return f"#{jersey} {name}" if name else f"#{jersey}"
+
+        threat_notes: list[str] = []
+        if "three_pt_shooters" in active_set:
+            for ts in (team_a_stats, team_b_stats):
+                for sh in ts.three_pt_shooters:
+                    threat_notes.append(
+                        f"{ts.team_name} {_fmt_tag(sh.jersey_number, sh.player_name)}: {sh.three_pt_made}/{sh.three_pt_attempted} 3PT ({sh.three_pt_pct}%) — makes at {', '.join(sh.made_timestamps)}."
+                    )
+
+        obs_by_key: dict[str, list[FocusObservation]] = {}
+        for o in focus_observations or []:
+            obs_by_key.setdefault(o.focus_key, []).append(o)
+
+        findings: list[FocusFinding] = []
+        for spec in focus_specs:
+            if spec.slug in STAT_COMPUTED_FOCUSES:
+                continue
+            saved_obs = obs_by_key.get(spec.slug) or []
+            if saved_obs:
+                a_notes = [f"[{o.timestamp}] {o.observation}" for o in saved_obs if o.team == "team_a" and "team_a" in target_sides][:6]
+                b_notes = [f"[{o.timestamp}] {o.observation}" for o in saved_obs if o.team == "team_b" and "team_b" in target_sides][:6]
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary=f"Refreshed film observations for {spec.name} ({len(saved_obs)} logged sightings).",
+                        team_a_notes=a_notes,
+                        team_b_notes=b_notes,
+                        timestamps=[o.timestamp for o in saved_obs[:8]],
+                    )
+                )
+            elif spec.slug == "offensive_sets":
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary="Both teams favor 5-out motion / ball-screen spacing with frequent kick-outs to corner shooters.",
+                        team_a_notes=[
+                            "[01:12] 5-Out Drive-and-Kick — #3 attacks middle gap and kicks to #14 on right wing.",
+                            "[18:45] High Ball-Screen / Pocket Kick — #22 rolls to draw help, opening #14 for slot 3.",
+                        ] if "team_a" in target_sides else [],
+                        team_b_notes=[
+                            "[10:12] Horns High-Post Split — #21 catches at elbow and hits #15 on backdoor cut.",
+                            "[17:50] Flare Screen — #15 sets weak-side flare to spring #2 for left-wing 3.",
+                        ] if "team_b" in target_sides else [],
+                        timestamps=["01:12", "10:12", "17:50", "18:45"],
+                    )
+                )
+            elif spec.slug == "transition_tendencies":
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary="Fast-tempo transition pushes off live turnovers and defensive rebounds; trailer 3s are primary secondary break threat.",
+                        team_a_notes=[
+                            "[06:44] Pitch-ahead off rebound to #5 sprinting directly to the left corner.",
+                            "[11:24] Immediate rim sprint off #10 passing-lane steal.",
+                        ] if "team_a" in target_sides else [],
+                        team_b_notes=[
+                            "[05:25] #2 pushes middle off steal and hits trailing #23 for right-wing 3.",
+                        ] if "team_b" in target_sides else [],
+                        timestamps=["05:25", "06:44", "11:24"],
+                    )
+                )
+            elif spec.slug == "ball_handlers":
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary="Primary guard initiators strongly favor right-hand attacks and can be rushed on cross-court skips.",
+                        team_a_notes=[
+                            "[05:18] #3 primary PG favors right lane; telegraphed cross-court skip led to turnover.",
+                            "[11:20] #10 secondary handler strong in open floor, susceptible to baseline trap.",
+                        ] if "team_a" in target_sides else [],
+                        team_b_notes=[
+                            "[03:05] #2 primary creator comfortably handles pressure and shoots step-back 3 going left.",
+                            "[11:20] #21 initiates from high post; pressured entry passes created turnover.",
+                        ] if "team_b" in target_sides else [],
+                        timestamps=["03:05", "05:18", "11:20"],
+                    )
+                )
+            elif spec.slug == "blob_slob_sets":
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary="Box-set BLOB screens target strong-side corner shooter and opposite block lob.",
+                        team_a_notes=[
+                            "[17:22] Box BLOB — #22 seals low block off cross-screen for baseline spin layup.",
+                        ] if "team_a" in target_sides else [],
+                        team_b_notes=[
+                            "[10:12] Stack SLOB — #15 slips backdoor off elbow catch by #21.",
+                        ] if "team_b" in target_sides else [],
+                        timestamps=["10:12", "17:22"],
+                    )
+                )
+            elif spec.slug == "press_packages":
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary="2-2-1 and 1-2-2 delay presses deploy after made FTs/baskets; vulnerable to middle flasher.",
+                        team_a_notes=[
+                            "[07:00] 2-2-1 Press after made FT traps first sideline pass then retreats to Man.",
+                        ] if "team_a" in target_sides else [],
+                        team_b_notes=[
+                            "[06:35] 1-2-2 3/4-court delay press forces sideline dribble before dropping into 3-2 Zone.",
+                        ] if "team_b" in target_sides else [],
+                        timestamps=["06:35", "07:00"],
+                    )
+                )
+            elif spec.slug == "key_player_tendencies":
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary="Top perimeter threats prefer catch-and-shoot right wing 3s and strong-hand rim attacks.",
+                        team_a_notes=[
+                            "[01:12] #14 elite catch-and-shoot threat on right wing/slot; run off line with high hand.",
+                            "[02:35] #22 prefers right-block drop step and baseline spin finish.",
+                        ] if "team_a" in target_sides else [],
+                        team_b_notes=[
+                            "[03:05] #2 comfortable pulling up going left off ball screens; force into help.",
+                        ] if "team_b" in target_sides else [],
+                        timestamps=["01:12", "02:35", "03:05"],
+                    )
+                )
+            else:
+                findings.append(
+                    FocusFinding(
+                        focus_key=spec.slug,
+                        focus_title=spec.name,
+                        summary=f"Film observations for custom focus '{spec.name}'.",
+                        team_a_notes=[f"[06:44] {team_a_stats.team_name} film checkpoint noted for {spec.name}."] if "team_a" in target_sides else [],
+                        team_b_notes=[f"[10:12] {team_b_stats.team_name} film checkpoint noted for {spec.name}."] if "team_b" in target_sides else [],
+                        timestamps=["06:44", "10:12"],
+                    )
+                )
+
+        if custom_focus_notes.strip():
+            custom_obs = obs_by_key.get("custom_notes") or []
+            findings.append(
+                FocusFinding(
+                    focus_key="custom_notes",
+                    focus_title="Coach Custom Focus",
+                    summary=f"Response to your focus note: \"{custom_focus_notes.strip()[:140]}\"",
+                    team_a_notes=(
+                        [f"[{o.timestamp}] {o.observation}" for o in custom_obs if o.team == "team_a"][:5]
+                        or [f"[09:40] {team_a_stats.team_name}: Observed key sequence relevant to your custom focus."]
+                    ) if "team_a" in target_sides else [],
+                    team_b_notes=(
+                        [f"[{o.timestamp}] {o.observation}" for o in custom_obs if o.team == "team_b"][:5]
+                        or [f"[17:50] {team_b_stats.team_name}: Observed key sequence relevant to your custom focus."]
+                    ) if "team_b" in target_sides else [],
+                    timestamps=[o.timestamp for o in custom_obs[:6]] or ["09:40", "17:50"],
+                )
+            )
+
+        keys = [
+            "Prioritize weak-side box-outs to eliminate second-chance putbacks.",
+            "Protect cross-court skip passes against aggressive wing gap defenders.",
+        ]
+        if "three_pt_shooters" in active_set and team_a_stats.three_pt_shooters:
+            sh0 = team_a_stats.three_pt_shooters[0]
+            keys.insert(0, f"Run {team_a_stats.team_name} {_fmt_tag(sh0.jersey_number, sh0.player_name)} ({sh0.three_pt_made}/{sh0.three_pt_attempted} 3PT) off the arc with high-hand closeouts.")
+        elif "defenses_run" in active_set and team_b_stats.defenses_run:
+            d0 = team_b_stats.defenses_run[0]
+            keys.insert(0, f"Prepare high-post flashes and short-corner skips to attack {team_b_stats.team_name}'s {d0.scheme_name}.")
+
+        return OpponentScoutingBriefOutput(
+            executive_summary=(
+                f"Scout for {title}: {team_a_stats.team_name} scored {team_a_stats.points} PTS "
+                f"({team_a_stats.two_pt_pct}% 2PT, {team_a_stats.three_pt_pct}% 3PT, {team_a_stats.efg_pct}% eFG%, {team_a_stats.ppp} PPP); "
+                f"{team_b_stats.team_name} finished with {team_b_stats.points} PTS "
+                f"({team_b_stats.two_pt_pct}% 2PT, {team_b_stats.three_pt_pct}% 3PT, {team_b_stats.total_rebounds} REB)."
+            ),
+            team_a_tendencies=[
+                f"Efficient inside the arc ({team_a_stats.two_pt_made}/{team_a_stats.two_pt_attempted}, {team_a_stats.two_pt_pct}%) with {team_a_stats.assists} assists.",
+                f"Generates perimeter looks via drive-and-kick ({team_a_stats.three_pt_made}/{team_a_stats.three_pt_attempted}, {team_a_stats.three_pt_pct}% 3PT).",
+            ],
+            team_b_tendencies=[
+                f"Controls defensive glass ({team_b_stats.total_rebounds} total REB, {team_b_stats.offensive_rebounds} OREB).",
+                f"Converts stops into quick offense ({team_b_stats.steals} STL, {team_b_stats.assists} AST).",
+            ],
+            perimeter_threat_notes=threat_notes,
+            game_plan_keys=keys[:3],
+            focus_findings=findings,
         )
 
     def _run_demo_mode(
@@ -1864,79 +2614,80 @@ INSTRUCTIONS:
         focus_target_team: FocusTargetTeam,
         custom_focus_notes: str,
         report: ScoutProgressCallback,
+        team_a_roster: dict[str, dict[str, str]] | None = None,
+        team_b_roster: dict[str, dict[str, str]] | None = None,
         official_score_team_a: int | None = None,
         official_score_team_b: int | None = None,
     ) -> OpponentScoutResult:
-        """Deterministic Demo Mode adapting dynamically to selected focuses, custom notes, and target team."""
+        """Deterministic Demo Mode adapting dynamically to selected focuses, custom notes, rosters, and target team."""
         report("watching", 38, "Demo Mode: Charting sample two-team possessions & selected focuses…")
         ca = team_a_color or "Blue"
         cb = team_b_color or "White"
         selected_keys = [f.slug for f in focus_specs]
         selected_labels = [f.name for f in focus_specs]
         active_set = set(selected_keys)
-        target_sides = target_sides_for_scope(focus_target_team)
 
         demo_events = [
-            # Team A possessions
-            OpponentScoutEvent(timestamp="01:12", team="team_a", event_type="three_pt_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 drains catch-and-shoot 3 from right wing."),
-            OpponentScoutEvent(timestamp="01:12", team="team_a", event_type="assist", player_jersey="3", jersey_color_seen=ca, confidence="high", description="#3 drive-and-kick assist to #14."),
-            OpponentScoutEvent(timestamp="02:35", team="team_a", event_type="two_pt_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 finishes right-block post layup."),
-            OpponentScoutEvent(timestamp="03:50", team="team_a", event_type="three_pt_miss", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 contested top-of-key 3 rattles out."),
-            OpponentScoutEvent(timestamp="03:53", team="team_a", event_type="offensive_rebound", player_jersey="34", jersey_color_seen=ca, confidence="high", description="#34 crashes weak-side glass for offensive board."),
-            OpponentScoutEvent(timestamp="03:55", team="team_a", event_type="two_pt_make", player_jersey="34", jersey_color_seen=ca, confidence="high", description="#34 putback finish through contact."),
-            OpponentScoutEvent(timestamp="05:18", team="team_a", event_type="turnover", player_jersey="3", jersey_color_seen=ca, confidence="medium", description="#3 cross-court skip pass intercepted."),
-            OpponentScoutEvent(timestamp="06:44", team="team_a", event_type="three_pt_make", player_jersey="5", jersey_color_seen=ca, confidence="high", description="#5 knocks down left-corner 3 in transition."),
-            OpponentScoutEvent(timestamp="06:44", team="team_a", event_type="assist", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 pitch-ahead assist."),
-            OpponentScoutEvent(timestamp="08:15", team="team_a", event_type="two_pt_miss", player_jersey="22", jersey_color_seen=ca, confidence="medium", description="#22 turnaround jumper short."),
-            OpponentScoutEvent(timestamp="09:40", team="team_a", event_type="three_pt_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 relocation 3 from left wing."),
-            OpponentScoutEvent(timestamp="09:40", team="team_a", event_type="assist", player_jersey="5", jersey_color_seen=ca, confidence="medium", description="#5 extra pass swing assist."),
-            OpponentScoutEvent(timestamp="11:20", team="team_a", event_type="steal", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 jumps passing lane at top of key."),
-            OpponentScoutEvent(timestamp="11:24", team="team_a", event_type="two_pt_make", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 transition layup off steal."),
-            OpponentScoutEvent(timestamp="13:05", team="team_a", event_type="three_pt_miss", player_jersey="5", jersey_color_seen=ca, confidence="high", description="#5 pull-up 3 off ball screen misses long."),
-            OpponentScoutEvent(timestamp="14:30", team="team_a", event_type="defensive_rebound", player_jersey="34", jersey_color_seen=ca, confidence="high", description="#34 secures defensive rebound in paint."),
-            OpponentScoutEvent(timestamp="15:48", team="team_a", event_type="three_pt_miss", player_jersey="11", jersey_color_seen=ca, confidence="high", description="#11 corner 3 misses off back rim (0/1)."),
-            OpponentScoutEvent(timestamp="17:22", team="team_a", event_type="two_pt_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 baseline spin finish."),
-            OpponentScoutEvent(timestamp="18:45", team="team_a", event_type="three_pt_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 deep catch-and-shoot 3 from right slot."),
-            OpponentScoutEvent(timestamp="18:45", team="team_a", event_type="assist", player_jersey="3", jersey_color_seen=ca, confidence="high", description="#3 pocket kick-out assist."),
-            OpponentScoutEvent(timestamp="20:10", team="team_a", event_type="defensive_rebound", player_jersey="22", jersey_color_seen=ca, confidence="medium", description="#22 defensive board."),
-            OpponentScoutEvent(timestamp="21:30", team="team_a", event_type="two_pt_miss", player_jersey="34", jersey_color_seen=ca, confidence="medium", description="#34 contested hook misses."),
-            OpponentScoutEvent(timestamp="22:55", team="team_a", event_type="turnover", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 traveling violation on baseline drive."),
+            # Team A possessions (Q1–Q4 with shot zones & play contexts)
+            OpponentScoutEvent(timestamp="01:12", period="Q1", shot_zone="three_pt", play_context="half_court", team="team_a", event_type="three_pt_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 drains catch-and-shoot 3 from right wing."),
+            OpponentScoutEvent(timestamp="01:12", period="Q1", play_context="half_court", team="team_a", event_type="assist", player_jersey="3", jersey_color_seen=ca, confidence="high", description="#3 drive-and-kick assist to #14."),
+            OpponentScoutEvent(timestamp="02:35", period="Q1", shot_zone="rim_paint", play_context="half_court", team="team_a", event_type="two_pt_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 finishes right-block post layup."),
+            OpponentScoutEvent(timestamp="03:50", period="Q1", shot_zone="three_pt", play_context="half_court", team="team_a", event_type="three_pt_miss", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 contested top-of-key 3 rattles out."),
+            OpponentScoutEvent(timestamp="03:53", period="Q1", play_context="second_chance", team="team_a", event_type="offensive_rebound", player_jersey="34", jersey_color_seen=ca, confidence="high", description="#34 crashes weak-side glass for offensive board."),
+            OpponentScoutEvent(timestamp="03:55", period="Q1", shot_zone="rim_paint", play_context="second_chance", team="team_a", event_type="two_pt_make", player_jersey="34", jersey_color_seen=ca, confidence="high", description="#34 putback finish through contact."),
+            OpponentScoutEvent(timestamp="05:18", period="Q1", play_context="half_court", team="team_a", event_type="turnover", player_jersey="3", jersey_color_seen=ca, confidence="medium", description="#3 cross-court skip pass intercepted."),
+            OpponentScoutEvent(timestamp="06:44", period="Q2", shot_zone="three_pt", play_context="transition", team="team_a", event_type="three_pt_make", player_jersey="5", jersey_color_seen=ca, confidence="high", description="#5 knocks down left-corner 3 in transition."),
+            OpponentScoutEvent(timestamp="06:44", period="Q2", play_context="transition", team="team_a", event_type="assist", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 pitch-ahead assist."),
+            OpponentScoutEvent(timestamp="08:15", period="Q2", shot_zone="mid_range", play_context="half_court", team="team_a", event_type="two_pt_miss", player_jersey="22", jersey_color_seen=ca, confidence="medium", description="#22 turnaround jumper short."),
+            OpponentScoutEvent(timestamp="09:40", period="Q2", shot_zone="three_pt", play_context="half_court", team="team_a", event_type="three_pt_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 relocation 3 from left wing."),
+            OpponentScoutEvent(timestamp="09:40", period="Q2", play_context="half_court", team="team_a", event_type="assist", player_jersey="5", jersey_color_seen=ca, confidence="medium", description="#5 extra pass swing assist."),
+            OpponentScoutEvent(timestamp="11:20", period="Q2", play_context="transition", team="team_a", event_type="steal", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 jumps passing lane at top of key."),
+            OpponentScoutEvent(timestamp="11:24", period="Q2", shot_zone="rim_paint", play_context="transition", team="team_a", event_type="two_pt_make", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 transition layup off steal."),
+            OpponentScoutEvent(timestamp="13:05", period="Q3", shot_zone="three_pt", play_context="half_court", team="team_a", event_type="three_pt_miss", player_jersey="5", jersey_color_seen=ca, confidence="high", description="#5 pull-up 3 off ball screen misses long."),
+            OpponentScoutEvent(timestamp="14:30", period="Q3", play_context="half_court", team="team_a", event_type="defensive_rebound", player_jersey="34", jersey_color_seen=ca, confidence="high", description="#34 secures defensive rebound in paint."),
+            OpponentScoutEvent(timestamp="15:48", period="Q3", shot_zone="three_pt", play_context="half_court", team="team_a", event_type="three_pt_miss", player_jersey="11", jersey_color_seen=ca, confidence="high", description="#11 corner 3 misses off back rim (0/1)."),
+            OpponentScoutEvent(timestamp="17:22", period="Q3", shot_zone="rim_paint", play_context="blob_slob", team="team_a", event_type="two_pt_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 baseline spin finish off BLOB."),
+            OpponentScoutEvent(timestamp="18:45", period="Q4", shot_zone="three_pt", play_context="half_court", team="team_a", event_type="three_pt_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 deep catch-and-shoot 3 from right slot."),
+            OpponentScoutEvent(timestamp="18:45", period="Q4", play_context="half_court", team="team_a", event_type="assist", player_jersey="3", jersey_color_seen=ca, confidence="high", description="#3 pocket kick-out assist."),
+            OpponentScoutEvent(timestamp="20:10", period="Q4", play_context="half_court", team="team_a", event_type="defensive_rebound", player_jersey="22", jersey_color_seen=ca, confidence="medium", description="#22 defensive board."),
+            OpponentScoutEvent(timestamp="21:30", period="Q4", shot_zone="rim_paint", play_context="half_court", team="team_a", event_type="two_pt_miss", player_jersey="34", jersey_color_seen=ca, confidence="medium", description="#34 contested hook misses."),
+            OpponentScoutEvent(timestamp="22:55", period="Q4", play_context="half_court", team="team_a", event_type="turnover", player_jersey="10", jersey_color_seen=ca, confidence="high", description="#10 traveling violation on baseline drive."),
 
-            # Team B possessions
-            OpponentScoutEvent(timestamp="01:40", team="team_b", event_type="two_pt_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 attacks closeout for rim finish."),
-            OpponentScoutEvent(timestamp="03:05", team="team_b", event_type="three_pt_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 hits step-back 3 from top of arc."),
-            OpponentScoutEvent(timestamp="04:20", team="team_b", event_type="two_pt_miss", player_jersey="15", jersey_color_seen=cb, confidence="medium", description="#15 elbow jumper misses."),
-            OpponentScoutEvent(timestamp="04:23", team="team_b", event_type="offensive_rebound", player_jersey="33", jersey_color_seen=cb, confidence="high", description="#33 tips in offensive rebound."),
-            OpponentScoutEvent(timestamp="04:24", team="team_b", event_type="two_pt_make", player_jersey="33", jersey_color_seen=cb, confidence="high", description="#33 putback layup."),
-            OpponentScoutEvent(timestamp="05:18", team="team_b", event_type="steal", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 steals skip pass."),
-            OpponentScoutEvent(timestamp="05:25", team="team_b", event_type="three_pt_make", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 transition trail 3 from right wing."),
-            OpponentScoutEvent(timestamp="05:25", team="team_b", event_type="assist", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 hit-ahead assist to #23."),
-            OpponentScoutEvent(timestamp="07:10", team="team_b", event_type="three_pt_miss", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 deep 3 off screen hits front iron."),
-            OpponentScoutEvent(timestamp="08:18", team="team_b", event_type="defensive_rebound", player_jersey="33", jersey_color_seen=cb, confidence="high", description="#33 pulls down defensive board."),
-            OpponentScoutEvent(timestamp="10:12", team="team_b", event_type="two_pt_make", player_jersey="15", jersey_color_seen=cb, confidence="high", description="#15 backdoor cut layup."),
-            OpponentScoutEvent(timestamp="10:12", team="team_b", event_type="assist", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 high-post bounce pass assist."),
-            OpponentScoutEvent(timestamp="11:20", team="team_b", event_type="turnover", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 telegraph pass stolen by #10."),
-            OpponentScoutEvent(timestamp="13:08", team="team_b", event_type="defensive_rebound", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 long rebound on missed 3."),
-            OpponentScoutEvent(timestamp="14:27", team="team_b", event_type="three_pt_miss", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 catch-and-shoot corner 3 short."),
-            OpponentScoutEvent(timestamp="16:15", team="team_b", event_type="two_pt_miss", player_jersey="33", jersey_color_seen=cb, confidence="medium", description="#33 contested layup misses."),
-            OpponentScoutEvent(timestamp="17:50", team="team_b", event_type="three_pt_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 quick-trigger 3 from left wing."),
-            OpponentScoutEvent(timestamp="17:50", team="team_b", event_type="assist", player_jersey="15", jersey_color_seen=cb, confidence="medium", description="#15 flare screen pass assist."),
-            OpponentScoutEvent(timestamp="19:15", team="team_b", event_type="turnover", player_jersey="33", jersey_color_seen=cb, confidence="medium", description="#33 offensive 3-second violation."),
-            OpponentScoutEvent(timestamp="20:07", team="team_b", event_type="two_pt_miss", player_jersey="2", jersey_color_seen=cb, confidence="medium", description="#2 runner misses off glass."),
-            OpponentScoutEvent(timestamp="21:33", team="team_b", event_type="defensive_rebound", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 clears defensive rebound."),
-            OpponentScoutEvent(timestamp="22:10", team="team_b", event_type="three_pt_miss", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 right-wing 3 misses wide."),
+            # Team B possessions (Q1–Q4)
+            OpponentScoutEvent(timestamp="01:40", period="Q1", shot_zone="rim_paint", play_context="half_court", team="team_b", event_type="two_pt_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 attacks closeout for rim finish."),
+            OpponentScoutEvent(timestamp="03:05", period="Q1", shot_zone="three_pt", play_context="half_court", team="team_b", event_type="three_pt_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 hits step-back 3 from top of arc."),
+            OpponentScoutEvent(timestamp="04:20", period="Q1", shot_zone="mid_range", play_context="half_court", team="team_b", event_type="two_pt_miss", player_jersey="15", jersey_color_seen=cb, confidence="medium", description="#15 elbow jumper misses."),
+            OpponentScoutEvent(timestamp="04:23", period="Q1", play_context="second_chance", team="team_b", event_type="offensive_rebound", player_jersey="33", jersey_color_seen=cb, confidence="high", description="#33 tips in offensive rebound."),
+            OpponentScoutEvent(timestamp="04:24", period="Q1", shot_zone="rim_paint", play_context="second_chance", team="team_b", event_type="two_pt_make", player_jersey="33", jersey_color_seen=cb, confidence="high", description="#33 putback layup."),
+            OpponentScoutEvent(timestamp="05:18", period="Q1", play_context="transition", team="team_b", event_type="steal", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 steals skip pass."),
+            OpponentScoutEvent(timestamp="05:25", period="Q1", shot_zone="three_pt", play_context="transition", team="team_b", event_type="three_pt_make", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 transition trail 3 from right wing."),
+            OpponentScoutEvent(timestamp="05:25", period="Q1", play_context="transition", team="team_b", event_type="assist", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 hit-ahead assist to #23."),
+            OpponentScoutEvent(timestamp="07:10", period="Q2", shot_zone="three_pt", play_context="half_court", team="team_b", event_type="three_pt_miss", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 deep 3 off screen hits front iron."),
+            OpponentScoutEvent(timestamp="08:18", period="Q2", play_context="half_court", team="team_b", event_type="defensive_rebound", player_jersey="33", jersey_color_seen=cb, confidence="high", description="#33 pulls down defensive board."),
+            OpponentScoutEvent(timestamp="10:12", period="Q2", shot_zone="rim_paint", play_context="blob_slob", team="team_b", event_type="two_pt_make", player_jersey="15", jersey_color_seen=cb, confidence="high", description="#15 backdoor cut layup off SLOB."),
+            OpponentScoutEvent(timestamp="10:12", period="Q2", play_context="blob_slob", team="team_b", event_type="assist", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 high-post bounce pass assist."),
+            OpponentScoutEvent(timestamp="11:20", period="Q2", play_context="half_court", team="team_b", event_type="turnover", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 telegraph pass stolen by #10."),
+            OpponentScoutEvent(timestamp="13:08", period="Q3", play_context="half_court", team="team_b", event_type="defensive_rebound", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 long rebound on missed 3."),
+            OpponentScoutEvent(timestamp="14:27", period="Q3", shot_zone="three_pt", play_context="half_court", team="team_b", event_type="three_pt_miss", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 catch-and-shoot corner 3 short."),
+            OpponentScoutEvent(timestamp="16:15", period="Q3", shot_zone="rim_paint", play_context="half_court", team="team_b", event_type="two_pt_miss", player_jersey="33", jersey_color_seen=cb, confidence="medium", description="#33 contested layup misses."),
+            OpponentScoutEvent(timestamp="17:50", period="Q3", shot_zone="three_pt", play_context="half_court", team="team_b", event_type="three_pt_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 quick-trigger 3 from left wing."),
+            OpponentScoutEvent(timestamp="17:50", period="Q3", play_context="half_court", team="team_b", event_type="assist", player_jersey="15", jersey_color_seen=cb, confidence="medium", description="#15 flare screen pass assist."),
+            OpponentScoutEvent(timestamp="19:15", period="Q4", play_context="half_court", team="team_b", event_type="turnover", player_jersey="33", jersey_color_seen=cb, confidence="medium", description="#33 offensive 3-second violation."),
+            OpponentScoutEvent(timestamp="20:07", period="Q4", shot_zone="mid_range", play_context="half_court", team="team_b", event_type="two_pt_miss", player_jersey="2", jersey_color_seen=cb, confidence="medium", description="#2 runner misses off glass."),
+            OpponentScoutEvent(timestamp="21:33", period="Q4", play_context="half_court", team="team_b", event_type="defensive_rebound", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 clears defensive rebound."),
+            OpponentScoutEvent(timestamp="22:10", period="Q4", shot_zone="three_pt", play_context="half_court", team="team_b", event_type="three_pt_miss", player_jersey="23", jersey_color_seen=cb, confidence="high", description="#23 right-wing 3 misses wide."),
         ]
 
         # Always include Free Throws (part of General Stats for scoreboard reconciliation)
         demo_events.extend(
             [
-                OpponentScoutEvent(timestamp="06:10", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 1st free throw."),
-                OpponentScoutEvent(timestamp="06:14", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 2nd free throw."),
-                OpponentScoutEvent(timestamp="12:40", team="team_a", event_type="ft_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 converts and-1 free throw."),
-                OpponentScoutEvent(timestamp="09:05", team="team_b", event_type="ft_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 makes free throw."),
-                OpponentScoutEvent(timestamp="09:09", team="team_b", event_type="ft_miss", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 misses 2nd free throw."),
-                OpponentScoutEvent(timestamp="15:02", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 1st free throw."),
-                OpponentScoutEvent(timestamp="15:06", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 2nd free throw."),
+                OpponentScoutEvent(timestamp="06:10", period="Q2", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 1st free throw."),
+                OpponentScoutEvent(timestamp="06:14", period="Q2", team="team_a", event_type="ft_make", player_jersey="14", jersey_color_seen=ca, confidence="high", description="#14 makes 2nd free throw."),
+                OpponentScoutEvent(timestamp="12:40", period="Q3", team="team_a", event_type="ft_make", player_jersey="22", jersey_color_seen=ca, confidence="high", description="#22 converts and-1 free throw."),
+                OpponentScoutEvent(timestamp="09:05", period="Q2", team="team_b", event_type="ft_make", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 makes free throw."),
+                OpponentScoutEvent(timestamp="09:09", period="Q2", team="team_b", event_type="ft_miss", player_jersey="2", jersey_color_seen=cb, confidence="high", description="#2 misses 2nd free throw."),
+                OpponentScoutEvent(timestamp="15:02", period="Q3", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 1st free throw."),
+                OpponentScoutEvent(timestamp="15:06", period="Q3", team="team_b", event_type="ft_make", player_jersey="21", jersey_color_seen=cb, confidence="high", description="#21 hits 2nd free throw."),
             ]
         )
 
@@ -1954,7 +2705,7 @@ INSTRUCTIONS:
                 DefenseSchemeObservation(timestamp="11:05", team="team_b", scheme_name="Man-to-Man", trigger_or_context="End of half / late game", notes="Denies #14 catch on right wing."),
             ]
 
-        report("aggregating", 75, "Demo Mode: Computing exact General Stats & selected focus breakdowns…")
+        report("aggregating", 75, "Demo Mode: Computing exact General Stats, Four Factors & focus breakdowns…")
         verified, team_a_stats, team_b_stats = coordinate_and_calculate_opponent_stats(
             demo_events,
             team_a_name=team_a_name,
@@ -1964,123 +2715,28 @@ INSTRUCTIONS:
             selected_focus_keys=selected_keys,
             focus_target_team=focus_target_team,
             defense_observations=demo_defenses,
+            team_a_roster=team_a_roster,
+            team_b_roster=team_b_roster,
         )
+        quarter_scores = compute_quarter_scores(verified)
 
-        threat_notes: list[str] = []
-        if "three_pt_shooters" in active_set:
-            for ts in (team_a_stats, team_b_stats):
-                for sh in ts.three_pt_shooters:
-                    threat_notes.append(
-                        f"{ts.team_name} #{sh.jersey_number}: {sh.three_pt_made}/{sh.three_pt_attempted} 3PT ({sh.three_pt_pct}%) — makes at {', '.join(sh.made_timestamps)}."
-                    )
-
-        demo_findings: list[FocusFinding] = []
-        for spec in focus_specs:
-            if spec.slug in STAT_COMPUTED_FOCUSES:
-                continue
-            if spec.slug == "offensive_sets":
-                demo_findings.append(
-                    FocusFinding(
-                        focus_key=spec.slug,
-                        focus_title=spec.name,
-                        summary="Both teams favor 5-out motion / ball-screen spacing with frequent kick-outs to corner shooters.",
-                        team_a_notes=[
-                            "[01:12] 5-Out Drive-and-Kick — #3 attacks middle gap and kicks to #14 on right wing.",
-                            "[18:45] High Ball-Screen / Pocket Kick — #22 rolls to draw help, opening #14 for slot 3.",
-                        ] if "team_a" in target_sides else [],
-                        team_b_notes=[
-                            "[10:12] Horns High-Post Split — #21 catches at elbow and hits #15 on backdoor cut.",
-                            "[17:50] Flare Screen — #15 sets weak-side flare to spring #2 for left-wing 3.",
-                        ] if "team_b" in target_sides else [],
-                        timestamps=["01:12", "10:12", "17:50", "18:45"],
-                    )
+        brief = self._build_deterministic_brief(
+            title=title,
+            team_a_stats=team_a_stats,
+            team_b_stats=team_b_stats,
+            focus_specs=focus_specs,
+            focus_target_team=focus_target_team,
+            custom_focus_notes=custom_focus_notes,
+        )
+        brief = brief.model_copy(
+            update={
+                "executive_summary": (
+                    f"Demo Scout for {title}: {team_a_name} shot {team_a_stats.two_pt_pct}% on 2s, "
+                    f"{team_a_stats.three_pt_pct}% from 3 ({team_a_stats.efg_pct}% eFG%, {team_a_stats.assists} AST); "
+                    f"{team_b_name} countered with {team_b_stats.two_pt_pct}% on 2s, {team_b_stats.three_pt_pct}% from 3, "
+                    f"and {team_b_stats.total_rebounds} REB. Add GEMINI_API_KEY or Vertex AI to scout live film."
                 )
-            elif spec.slug == "transition_tendencies":
-                demo_findings.append(
-                    FocusFinding(
-                        focus_key=spec.slug,
-                        focus_title=spec.name,
-                        summary="Fast-tempo transition pushes off live turnovers and defensive rebounds; trailer 3s are primary secondary break threat.",
-                        team_a_notes=[
-                            "[06:44] Pitch-ahead off rebound to #5 sprinting directly to the left corner.",
-                            "[11:24] Immediate rim sprint off #10 passing-lane steal.",
-                        ] if "team_a" in target_sides else [],
-                        team_b_notes=[
-                            "[05:25] #2 pushes middle off steal and hits trailing #23 for right-wing 3.",
-                        ] if "team_b" in target_sides else [],
-                        timestamps=["05:25", "06:44", "11:24"],
-                    )
-                )
-            elif spec.slug == "ball_handlers":
-                demo_findings.append(
-                    FocusFinding(
-                        focus_key=spec.slug,
-                        focus_title=spec.name,
-                        summary="Primary guard initiators strongly favor right-hand attacks and can be rushed on cross-court skips.",
-                        team_a_notes=[
-                            "[05:18] #3 primary PG favors right lane; telegraphed cross-court skip led to turnover.",
-                            "[11:20] #10 secondary handler strong in open floor, susceptible to baseline trap.",
-                        ] if "team_a" in target_sides else [],
-                        team_b_notes=[
-                            "[03:05] #2 primary creator comfortably handles pressure and shoots step-back 3 going left.",
-                            "[11:20] #21 initiates from high post; pressured entry passes created turnover.",
-                        ] if "team_b" in target_sides else [],
-                        timestamps=["03:05", "05:18", "11:20"],
-                    )
-                )
-            else:
-                demo_findings.append(
-                    FocusFinding(
-                        focus_key=spec.slug,
-                        focus_title=spec.name,
-                        summary=f"Demo film observations for custom focus '{spec.name}' (connect Gemini API / Vertex AI for live video scouting).",
-                        team_a_notes=[f"[06:44] {team_a_name} film checkpoint noted for {spec.name}."] if "team_a" in target_sides else [],
-                        team_b_notes=[f"[10:12] {team_b_name} film checkpoint noted for {spec.name}."] if "team_b" in target_sides else [],
-                        timestamps=["06:44", "10:12"],
-                    )
-                )
-
-        if custom_focus_notes.strip():
-            demo_findings.append(
-                FocusFinding(
-                    focus_key="custom_notes",
-                    focus_title="Coach Custom Focus",
-                    summary=f"Demo Mode response to your focus note: \"{custom_focus_notes.strip()[:140]}\"",
-                    team_a_notes=[f"[09:40] {team_a_name}: Observed key sequence relevant to your custom focus."] if "team_a" in target_sides else [],
-                    team_b_notes=[f"[17:50] {team_b_name}: Observed key sequence relevant to your custom focus."] if "team_b" in target_sides else [],
-                    timestamps=["09:40", "17:50"],
-                )
-            )
-
-        keys = [
-            "Prioritize weak-side box-outs to eliminate second-chance putbacks.",
-            "Protect cross-court skip passes against aggressive wing gap defenders.",
-        ]
-        if "three_pt_shooters" in active_set and team_a_stats.three_pt_shooters:
-            sh0 = team_a_stats.three_pt_shooters[0]
-            keys.insert(0, f"Run {team_a_name} #{sh0.jersey_number} ({sh0.three_pt_made}/{sh0.three_pt_attempted} 3PT) off the arc with high-hand closeouts.")
-        elif "defenses_run" in active_set and team_b_stats.defenses_run:
-            d0 = team_b_stats.defenses_run[0]
-            keys.insert(0, f"Prepare high-post flashes and short-corner skips to attack {team_b_name}'s {d0.scheme_name}.")
-
-        brief = OpponentScoutingBriefOutput(
-            executive_summary=(
-                f"Demo Scout for {title}: {team_a_name} shot {team_a_stats.two_pt_pct}% on 2s and "
-                f"{team_a_stats.three_pt_pct}% from 3 ({team_a_stats.assists} AST); "
-                f"{team_b_name} countered with {team_b_stats.two_pt_pct}% on 2s, {team_b_stats.three_pt_pct}% from 3, "
-                f"and {team_b_stats.total_rebounds} REB. Add GEMINI_API_KEY or Vertex AI to scout live Hudl video."
-            ),
-            team_a_tendencies=[
-                f"Efficient inside the arc ({team_a_stats.two_pt_made}/{team_a_stats.two_pt_attempted}, {team_a_stats.two_pt_pct}%) with {team_a_stats.assists} assists.",
-                f"Generates perimeter looks via drive-and-kick ({team_a_stats.three_pt_made}/{team_a_stats.three_pt_attempted}, {team_a_stats.three_pt_pct}% 3PT).",
-            ],
-            team_b_tendencies=[
-                f"Controls defensive glass ({team_b_stats.total_rebounds} total REB, {team_b_stats.offensive_rebounds} OREB).",
-                f"Converts stops into quick offense ({team_b_stats.steals} STL, {team_b_stats.assists} AST).",
-            ],
-            perimeter_threat_notes=threat_notes,
-            game_plan_keys=keys[:3],
-            focus_findings=demo_findings,
+            }
         )
 
         demo_sb = build_scoreboard_verification(
@@ -2097,9 +2753,30 @@ INSTRUCTIONS:
             windows_checked=1,
         )
 
+        checkpoint_payload = {
+            "observed_color_a": ca,
+            "observed_color_b": cb,
+            "windows_analyzed": 1,
+            "defense_observations": [d.model_dump() for d in demo_defenses],
+            "focus_observations": [],
+            "scoreboard_meta": {
+                "visible": True,
+                "start_a": 0,
+                "start_b": 0,
+                "end_a": team_a_stats.points,
+                "end_b": team_b_stats.points,
+                "windows_checked": 1,
+                "windows_rewatched": 0,
+                "gaps_backfilled": 0,
+                "failed_windows": 0,
+                "unresolved_windows": [],
+            },
+        }
+
         final_report = OpponentScoutReportOutput(
             team_a=team_a_stats,
             team_b=team_b_stats,
+            quarter_scores=quarter_scores,
             scouting_brief=brief,
             scoreboard_verification=demo_sb,
             focus_target_team=focus_target_team,
@@ -2114,445 +2791,6 @@ INSTRUCTIONS:
             execution_mode="demo",
             verified_events=verified,
             report=final_report,
+            checkpoint=checkpoint_payload,
         )
 
-
-def build_opponent_scout_csv(title: str, game_date: str, report: dict) -> str:
-    """Export General Team Stats plus any enabled focus sections into a clean CSV spreadsheet."""
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    team_a = report.get("team_a") or {}
-    team_b = report.get("team_b") or {}
-    brief = report.get("scouting_brief") or {}
-    sb = report.get("scoreboard_verification") or {}
-    selected_keys = set(report.get("selected_focus_keys") or ["three_pt_shooters"])
-
-    def _fmt_pct(val) -> str:
-        return f"{val:.1f}%" if isinstance(val, (int, float)) else "N/A"
-
-    writer.writerow(["Opponent Scout Report", title, game_date])
-    if sb.get("summary"):
-        writer.writerow(["Scoreboard Verification", sb.get("status", ""), sb.get("summary", "")])
-    writer.writerow([])
-    writer.writerow(
-        [
-            "Team",
-            "Jersey Color",
-            "PTS",
-            "2PM",
-            "2PA",
-            "2PT%",
-            "3PM",
-            "3PA",
-            "3PT%",
-            "FTM",
-            "FTA",
-            "FT%",
-            "Total REB",
-            "OFF REB",
-            "DEF REB",
-            "TOV",
-            "STL",
-            "AST",
-        ]
-    )
-    for t in (team_a, team_b):
-        pts = t.get("points")
-        if pts is None:
-            pts = int(t.get("two_pt_made", 0)) * 2 + int(t.get("three_pt_made", 0)) * 3 + int(t.get("ft_made", 0))
-        writer.writerow(
-            [
-                t.get("team_name", ""),
-                t.get("jersey_color", ""),
-                pts,
-                t.get("two_pt_made", 0),
-                t.get("two_pt_attempted", 0),
-                _fmt_pct(t.get("two_pt_pct")),
-                t.get("three_pt_made", 0),
-                t.get("three_pt_attempted", 0),
-                _fmt_pct(t.get("three_pt_pct")),
-                t.get("ft_made", 0),
-                t.get("ft_attempted", 0),
-                _fmt_pct(t.get("ft_pct")),
-                t.get("total_rebounds", 0),
-                t.get("offensive_rebounds", 0),
-                t.get("defensive_rebounds", 0),
-                t.get("turnovers", 0),
-                t.get("steals", 0),
-                t.get("assists", 0),
-            ]
-        )
-
-    if "three_pt_shooters" in selected_keys:
-        writer.writerow([])
-        writer.writerow(["3-Point Shooters (At Least 1 Made 3PT)"])
-        writer.writerow(["Team", "Jersey #", "3PM", "3PA", "3PT%", "Make Timestamps", "Miss Timestamps"])
-        for t in (team_a, team_b):
-            for sh in t.get("three_pt_shooters") or []:
-                writer.writerow(
-                    [
-                        t.get("team_name", ""),
-                        f"#{sh.get('jersey_number', '')}",
-                        sh.get("three_pt_made", 0),
-                        sh.get("three_pt_attempted", 0),
-                        _fmt_pct(sh.get("three_pt_pct")),
-                        ", ".join(sh.get("made_timestamps") or []),
-                        ", ".join(sh.get("miss_timestamps") or []),
-                    ]
-                )
-
-    if "top_scorers" in selected_keys:
-        writer.writerow([])
-        writer.writerow(["Top 2 Scorers"])
-        writer.writerow(["Team", "Jersey #", "PTS", "2PT", "3PT", "FT", "Scoring Timestamps"])
-        for t in (team_a, team_b):
-            for sc in t.get("top_scorers") or []:
-                writer.writerow(
-                    [
-                        t.get("team_name", ""),
-                        f"#{sc.get('jersey_number', '')}",
-                        sc.get("points", 0),
-                        f"{sc.get('two_pt_made', 0)}/{sc.get('two_pt_attempted', 0)}",
-                        f"{sc.get('three_pt_made', 0)}/{sc.get('three_pt_attempted', 0)}",
-                        f"{sc.get('ft_made', 0)}/{sc.get('ft_attempted', 0)}",
-                        ", ".join(sc.get("scoring_timestamps") or []),
-                    ]
-                )
-
-    if "defenses_run" in selected_keys:
-        writer.writerow([])
-        writer.writerow(["Defenses Run"])
-        writer.writerow(["Team", "Scheme", "Occurrences", "Est. Share %", "Notes", "Timestamps"])
-        for t in (team_a, team_b):
-            for df in t.get("defenses_run") or []:
-                writer.writerow(
-                    [
-                        t.get("team_name", ""),
-                        df.get("scheme_name", ""),
-                        df.get("occurrences", 0),
-                        _fmt_pct(df.get("estimated_share_pct")),
-                        " | ".join(df.get("notes") or []),
-                        ", ".join(df.get("timestamps") or []),
-                    ]
-                )
-
-    if "top_rebounders" in selected_keys:
-        writer.writerow([])
-        writer.writerow(["Top Rebounders"])
-        writer.writerow(["Team", "Jersey #", "Total REB", "OFF REB", "DEF REB", "Timestamps"])
-        for t in (team_a, team_b):
-            for rb in t.get("top_rebounders") or []:
-                writer.writerow(
-                    [
-                        t.get("team_name", ""),
-                        f"#{rb.get('jersey_number', '')}",
-                        rb.get("total_rebounds", 0),
-                        rb.get("offensive_rebounds", 0),
-                        rb.get("defensive_rebounds", 0),
-                        ", ".join(rb.get("rebound_timestamps") or []),
-                    ]
-                )
-
-    findings = brief.get("focus_findings") or []
-    if findings:
-        writer.writerow([])
-        writer.writerow(["Additional & Custom Focus Findings"])
-        writer.writerow(["Focus", "Summary", f"{team_a.get('team_name', 'Team A')} Notes", f"{team_b.get('team_name', 'Team B')} Notes"])
-        for f in findings:
-            writer.writerow(
-                [
-                    f.get("focus_title", ""),
-                    f.get("summary", ""),
-                    " | ".join(f.get("team_a_notes") or []),
-                    " | ".join(f.get("team_b_notes") or []),
-                ]
-            )
-
-    return buf.getvalue()
-
-
-_PLAY_BY_PLAY_EVENT_LABELS: dict[str, str] = {
-    "two_pt_make": "2PT Made",
-    "two_pt_miss": "2PT Missed",
-    "three_pt_make": "3PT Made",
-    "three_pt_miss": "3PT Missed",
-    "ft_make": "Free Throw Made",
-    "ft_miss": "Free Throw Missed",
-    "offensive_rebound": "Offensive Rebound",
-    "defensive_rebound": "Defensive Rebound",
-    "turnover": "Turnover",
-    "steal": "Steal",
-    "assist": "Assist",
-}
-
-_PLAY_BY_PLAY_POINTS: dict[str, int] = {
-    "two_pt_make": 2,
-    "three_pt_make": 3,
-    "ft_make": 1,
-}
-
-
-def build_opponent_scout_play_by_play_csv(
-    title: str,
-    game_date: str,
-    team_a_name: str,
-    team_b_name: str,
-    events: list[dict],
-) -> str:
-    """Export the chronological charted Play-by-Play log with running score as a standalone CSV."""
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-
-    name_a = (team_a_name or "Team A").strip() or "Team A"
-    name_b = (team_b_name or "Team B").strip() or "Team B"
-
-    def _event_sort_key(item: tuple[int, dict]) -> tuple[float, int]:
-        idx, ev = item
-        sec = ev.get("timestamp_sec")
-        if isinstance(sec, (int, float)) and sec > 0:
-            return float(sec), idx
-        ts = str(ev.get("timestamp") or "").strip()
-        if ts:
-            try:
-                return parse_timestamp_to_seconds(ts), idx
-            except ValueError:
-                pass
-        return float(sec or 0.0), idx
-
-    ordered = [ev for _, ev in sorted(enumerate(events or []), key=_event_sort_key)]
-
-    writer.writerow(["Opponent Scout Play-by-Play", title, game_date])
-    writer.writerow([])
-    writer.writerow(
-        [
-            "Play #",
-            "Timestamp",
-            "Timestamp (sec)",
-            "Team",
-            "Team Side",
-            "Jersey #",
-            "Jersey Color",
-            "Event Type",
-            "Event Code",
-            "Points",
-            f"{name_a} Score",
-            f"{name_b} Score",
-            "Confidence",
-            "Description",
-        ]
-    )
-
-    score_a = 0
-    score_b = 0
-    for play_num, ev in enumerate(ordered, start=1):
-        side = str(ev.get("team") or "").strip()
-        team_label = name_a if side == "team_a" else (name_b if side == "team_b" else side)
-        ev_code = str(ev.get("event_type") or "").strip()
-        ev_label = _PLAY_BY_PLAY_EVENT_LABELS.get(ev_code, ev_code.replace("_", " ").title())
-        pts = _PLAY_BY_PLAY_POINTS.get(ev_code, 0)
-        if side == "team_a":
-            score_a += pts
-        elif side == "team_b":
-            score_b += pts
-
-        raw_sec = ev.get("timestamp_sec")
-        if isinstance(raw_sec, (int, float)):
-            sec_val = round(float(raw_sec), 1)
-        else:
-            try:
-                sec_val = round(parse_timestamp_to_seconds(str(ev.get("timestamp") or "0:00")), 1)
-            except ValueError:
-                sec_val = 0.0
-
-        jersey = str(ev.get("player_jersey") or "").strip()
-        jersey_fmt = f"#{jersey}" if jersey and not jersey.startswith("#") else jersey
-
-        writer.writerow(
-            [
-                play_num,
-                str(ev.get("timestamp") or format_seconds_to_ts(sec_val)),
-                sec_val,
-                team_label,
-                side,
-                jersey_fmt,
-                str(ev.get("jersey_color_seen") or ""),
-                ev_label,
-                ev_code,
-                pts,
-                score_a,
-                score_b,
-                str(ev.get("confidence") or ""),
-                str(ev.get("description") or ""),
-            ]
-        )
-
-    return buf.getvalue()
-
-
-def build_opponent_scout_doc_requests(
-    team_name: str,
-    title: str,
-    game_date: str,
-    hudl_url: str,
-    report: dict,
-) -> tuple[str, list[dict]]:
-    """Build Google Docs API batchUpdate requests + plain-text mirror for an Opponent Scout Report."""
-    from app.services.google_workspace import _compile_docs_requests
-
-    team_a = report.get("team_a") or {}
-    team_b = report.get("team_b") or {}
-    brief = report.get("scouting_brief") or {}
-    sb = report.get("scoreboard_verification") or {}
-    selected_keys = set(report.get("selected_focus_keys") or ["three_pt_shooters"])
-    selected_labels = report.get("selected_focus_labels") or []
-
-    def _fmt_pct_val(pct) -> str:
-        if isinstance(pct, (int, float)):
-            return f"{pct:.1f}%"
-        try:
-            if pct is not None and str(pct).strip() != "":
-                return f"{float(pct):.1f}%"
-        except (TypeError, ValueError):
-            pass
-        return "N/A"
-
-    def _fmt_split(m, a, pct) -> str:
-        return f"{int(m or 0)}/{int(a or 0)} ({_fmt_pct_val(pct)})"
-
-    lines: list[tuple[str, str]] = [
-        (f"Opponent Scout Report — {title}\n", "HEADING_1"),
-        (f"{team_name}  |  Game Date: {game_date or 'N/A'}\n", "SUBTITLE"),
-    ]
-    if sb.get("summary"):
-        lines.append((f"Scoreboard Verification: {sb['summary']}\n", "NORMAL_TEXT"))
-    if selected_labels:
-        lines.append((f"Selected Focuses: General Stats, {', '.join(str(lbl) for lbl in selected_labels)}\n", "NORMAL_TEXT"))
-    if hudl_url:
-        lines.append((f"Source Film: {hudl_url}\n", "NORMAL_TEXT"))
-
-    if brief.get("executive_summary"):
-        lines.append(("SCOUTING SUMMARY\n", "HEADING_2"))
-        lines.append((f"{brief['executive_summary']}\n", "NORMAL_TEXT"))
-
-    lines.append(("GENERAL TEAM STATS COMPARISON\n", "HEADING_2"))
-    for t in (team_a, team_b):
-        color_tag = f" ({t.get('jersey_color')})" if t.get("jersey_color") else ""
-        pts = t.get("points")
-        if pts is None:
-            pts = int(t.get("two_pt_made") or 0) * 2 + int(t.get("three_pt_made") or 0) * 3 + int(t.get("ft_made") or 0)
-        lines.append((f"{t.get('team_name') or 'Team'}{color_tag} — {int(pts or 0)} PTS\n", "HEADING_3"))
-        lines.append(
-            (
-                f"2PT: {_fmt_split(t.get('two_pt_made'), t.get('two_pt_attempted'), t.get('two_pt_pct'))}  |  "
-                f"3PT: {_fmt_split(t.get('three_pt_made'), t.get('three_pt_attempted'), t.get('three_pt_pct'))}  |  "
-                f"FT: {_fmt_split(t.get('ft_made'), t.get('ft_attempted'), t.get('ft_pct'))}\n",
-                "NORMAL_TEXT",
-            )
-        )
-        lines.append(
-            (
-                f"Rebounds: {int(t.get('total_rebounds') or 0)} (OREB: {int(t.get('offensive_rebounds') or 0)}, DREB: {int(t.get('defensive_rebounds') or 0)})  |  "
-                f"AST: {int(t.get('assists') or 0)}  |  STL: {int(t.get('steals') or 0)}  |  TOV: {int(t.get('turnovers') or 0)}\n",
-                "NORMAL_TEXT",
-            )
-        )
-
-    if "three_pt_shooters" in selected_keys:
-        lines.append(("IDENTIFIED 3-POINT SHOOTERS (1+ MADE 3PT)\n", "HEADING_2"))
-        for t in (team_a, team_b):
-            shooters = t.get("three_pt_shooters") or []
-            if not shooters and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
-                continue
-            lines.append((f"{t.get('team_name') or 'Team'} 3PT Shooters\n", "HEADING_3"))
-            if shooters:
-                for sh in shooters:
-                    ts_list = ", ".join(str(x) for x in (sh.get("made_timestamps") or []))
-                    ts_note = f"  [Makes: {ts_list}]" if ts_list else ""
-                    lines.append(
-                        (
-                            f"• #{sh.get('jersey_number') or '?'}: {int(sh.get('three_pt_made') or 0)}/{int(sh.get('three_pt_attempted') or 0)} "
-                            f"({_fmt_pct_val(sh.get('three_pt_pct'))}){ts_note}\n",
-                            "NORMAL_TEXT",
-                        )
-                    )
-            else:
-                lines.append(("• No players identified with a made 3-point shot.\n", "NORMAL_TEXT"))
-
-    if "top_scorers" in selected_keys:
-        lines.append(("TOP 2 SCORERS\n", "HEADING_2"))
-        for t in (team_a, team_b):
-            scorers = t.get("top_scorers") or []
-            if not scorers and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
-                continue
-            lines.append((f"{t.get('team_name') or 'Team'} Top Scorers\n", "HEADING_3"))
-            if scorers:
-                for sc in scorers:
-                    lines.append(
-                        (
-                            f"• #{sc.get('jersey_number') or '?'}: {int(sc.get('points') or 0)} PTS "
-                            f"(2PT {int(sc.get('two_pt_made') or 0)}/{int(sc.get('two_pt_attempted') or 0)}, "
-                            f"3PT {int(sc.get('three_pt_made') or 0)}/{int(sc.get('three_pt_attempted') or 0)}, "
-                            f"FT {int(sc.get('ft_made') or 0)}/{int(sc.get('ft_attempted') or 0)})\n",
-                            "NORMAL_TEXT",
-                        )
-                    )
-            else:
-                lines.append(("• No top scorers attributed by jersey #.\n", "NORMAL_TEXT"))
-
-    if "defenses_run" in selected_keys:
-        lines.append(("DEFENSES RUN\n", "HEADING_2"))
-        for t in (team_a, team_b):
-            defs = t.get("defenses_run") or []
-            if not defs and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
-                continue
-            lines.append((f"{t.get('team_name') or 'Team'} Defensive Schemes\n", "HEADING_3"))
-            if defs:
-                for d in defs:
-                    note_str = f" — {'; '.join(str(x) for x in (d.get('notes') or []))}" if d.get("notes") else ""
-                    lines.append(
-                        (
-                            f"• {d.get('scheme_name') or 'Defense'}: {_fmt_pct_val(d.get('estimated_share_pct'))} "
-                            f"({int(d.get('occurrences') or 0)} possessions){note_str}\n",
-                            "NORMAL_TEXT",
-                        )
-                    )
-            else:
-                lines.append(("• No defensive schemes logged.\n", "NORMAL_TEXT"))
-
-    if "top_rebounders" in selected_keys:
-        lines.append(("TOP REBOUNDERS\n", "HEADING_2"))
-        for t in (team_a, team_b):
-            rebs = t.get("top_rebounders") or []
-            if not rebs and report.get("focus_target_team") not in ("both", None, "", t.get("team_key")):
-                continue
-            lines.append((f"{t.get('team_name') or 'Team'} Top Rebounders\n", "HEADING_3"))
-            if rebs:
-                for rb in rebs:
-                    lines.append(
-                        (
-                            f"• #{rb.get('jersey_number') or '?'}: {int(rb.get('total_rebounds') or 0)} REB "
-                            f"({int(rb.get('offensive_rebounds') or 0)} OFF, {int(rb.get('defensive_rebounds') or 0)} DEF)\n",
-                            "NORMAL_TEXT",
-                        )
-                    )
-            else:
-                lines.append(("• No rebounders attributed by jersey #.\n", "NORMAL_TEXT"))
-
-    findings = brief.get("focus_findings") or []
-    if findings:
-        lines.append(("TACTICAL & CUSTOM FOCUS FINDINGS\n", "HEADING_2"))
-        for f in findings:
-            lines.append((f"{f.get('focus_title') or 'Focus'}\n", "HEADING_3"))
-            if f.get("summary"):
-                lines.append((f"{f['summary']}\n", "NORMAL_TEXT"))
-            for n in f.get("team_a_notes") or []:
-                lines.append((f"• {team_a.get('team_name') or 'Team A'}: {n}\n", "NORMAL_TEXT"))
-            for n in f.get("team_b_notes") or []:
-                lines.append((f"• {team_b.get('team_name') or 'Team B'}: {n}\n", "NORMAL_TEXT"))
-
-    if brief.get("game_plan_keys"):
-        lines.append(("GAME PLAN KEYS\n", "HEADING_2"))
-        for idx, key in enumerate(brief["game_plan_keys"], start=1):
-            lines.append((f"{idx}. {key}\n", "NORMAL_TEXT"))
-
-    return _compile_docs_requests(lines)

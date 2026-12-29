@@ -1,21 +1,73 @@
 import { useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, Edit3, Shield, Sparkles, Trophy } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  Check,
+  CheckCircle2,
+  Edit3,
+  Play,
+  Shield,
+  Sparkles,
+  Square,
+  Trophy,
+  Users,
+} from 'lucide-react';
 import type {
   FocusFinding,
+  QuarterScoreRow,
   ScoreboardVerification,
   ScoreboardWindowAudit,
   TeamBoxStats,
 } from '../../types';
-import { fmtPct, shooterPctBadgeClass } from './scoutHelpers';
+import { fmtPct, formatPlayerLabel, shooterPctBadgeClass } from './scoutHelpers';
+
+function TimestampChip({
+  ts,
+  onSeekTimestamp,
+}: {
+  ts: string;
+  onSeekTimestamp?: (ts: string) => void;
+}) {
+  if (!onSeekTimestamp) {
+    return (
+      <span className="ts-chip" style={{ marginRight: 0 }}>
+        {ts}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="ts-chip"
+      style={{
+        marginRight: 0,
+        cursor: 'pointer',
+        border: 'none',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 3,
+      }}
+      title="Jump to this moment on film"
+      onClick={() => onSeekTimestamp(ts)}
+    >
+      <Play size={9} /> {ts}
+    </button>
+  );
+}
 
 export function ScoutProgressStepper({
   status,
   progressPct,
   statusMessage,
+  onCancel,
+  cancelling,
 }: {
   status: string;
   progressPct: number;
   statusMessage: string;
+  onCancel?: () => void;
+  cancelling?: boolean;
 }) {
   const steps = [
     { key: 'fetching_stream', label: '1. Film Prep' },
@@ -28,14 +80,26 @@ export function ScoutProgressStepper({
 
   return (
     <section className="panel" style={{ marginBottom: 18 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
         <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           <Sparkles size={16} color="var(--hipfog-secondary)" />
           {statusMessage || 'Watching film & charting stats…'}
         </strong>
-        <span className="mono" style={{ fontWeight: 700, color: 'var(--hipfog-primary)' }}>
-          {progressPct}%
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span className="mono" style={{ fontWeight: 700, color: 'var(--hipfog-primary)' }}>
+            {progressPct}%
+          </span>
+          {onCancel && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm no-print"
+              onClick={onCancel}
+              disabled={cancelling}
+            >
+              <Square size={12} /> {cancelling ? 'Cancelling…' : 'Cancel Scout'}
+            </button>
+          )}
+        </div>
       </div>
       <div className="progress-track">
         <div className="progress-fill" style={{ width: `${Math.max(5, progressPct)}%` }} />
@@ -57,7 +121,314 @@ export function ScoutProgressStepper({
   );
 }
 
-export function ShooterPanel({ stats }: { stats: TeamBoxStats }) {
+export function QuarterScoringPanel({
+  quarterScores,
+  teamAName,
+  teamBName,
+  ptsA,
+  ptsB,
+}: {
+  quarterScores: QuarterScoreRow[];
+  teamAName: string;
+  teamBName: string;
+  ptsA: number;
+  ptsB: number;
+}) {
+  if (!quarterScores.length) return null;
+  return (
+    <section className="panel" style={{ marginBottom: 18 }}>
+      <div className="panel-header" style={{ marginBottom: 10 }}>
+        <div>
+          <h2 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <Activity size={17} color="var(--hipfog-secondary)" /> Quarter-by-Quarter Scoring
+          </h2>
+          <p className="panel-subtitle">Period scoring splits tallied from charted play-by-play events.</p>
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Team</th>
+              {quarterScores.map((q) => (
+                <th key={q.period} className="mono">
+                  {q.period}
+                </th>
+              ))}
+              <th className="mono">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td style={{ fontWeight: 700 }}>{teamAName}</td>
+              {quarterScores.map((q) => (
+                <td key={`a-${q.period}`} className="mono">
+                  {q.team_a_points}
+                </td>
+              ))}
+              <td className="mono" style={{ fontWeight: 800, color: 'var(--hipfog-primary)' }}>
+                {ptsA}
+              </td>
+            </tr>
+            <tr>
+              <td style={{ fontWeight: 700 }}>{teamBName}</td>
+              {quarterScores.map((q) => (
+                <td key={`b-${q.period}`} className="mono">
+                  {q.team_b_points}
+                </td>
+              ))}
+              <td className="mono" style={{ fontWeight: 800, color: 'var(--hipfog-primary)' }}>
+                {ptsB}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+export function FourFactorsPanel({ teamA, teamB }: { teamA: TeamBoxStats; teamB: TeamBoxStats }) {
+  const hasShotZones =
+    (teamA.rim_paint_attempted || 0) +
+      (teamB.rim_paint_attempted || 0) +
+      (teamA.mid_range_attempted || 0) +
+      (teamB.mid_range_attempted || 0) >
+    0;
+  const hasContextPts =
+    (teamA.transition_points || 0) +
+      (teamB.transition_points || 0) +
+      (teamA.second_chance_points || 0) +
+      (teamB.second_chance_points || 0) +
+      (teamA.blob_slob_points || 0) +
+      (teamB.blob_slob_points || 0) >
+    0;
+
+  const factorRows = [
+    { label: 'Effective FG% (eFG%)', a: fmtPct(teamA.efg_pct), b: fmtPct(teamB.efg_pct), highlight: true },
+    { label: 'True Shooting % (TS%)', a: fmtPct(teamA.ts_pct), b: fmtPct(teamB.ts_pct), highlight: false },
+    {
+      label: 'Points Per Possession (PPP)',
+      a: teamA.ppp !== null && teamA.ppp !== undefined ? teamA.ppp.toFixed(2) : '—',
+      b: teamB.ppp !== null && teamB.ppp !== undefined ? teamB.ppp.toFixed(2) : '—',
+      highlight: true,
+    },
+    {
+      label: 'Est. Possessions',
+      a: teamA.est_possessions ? teamA.est_possessions.toFixed(1) : '—',
+      b: teamB.est_possessions ? teamB.est_possessions.toFixed(1) : '—',
+      highlight: false,
+    },
+    { label: 'Offensive Rebound % (OREB%)', a: fmtPct(teamA.oreb_pct), b: fmtPct(teamB.oreb_pct), highlight: false },
+    { label: 'Turnover % (TOV%)', a: fmtPct(teamA.tov_pct), b: fmtPct(teamB.tov_pct), highlight: false },
+    { label: '3PT Attempt Rate (3PAr)', a: fmtPct(teamA.three_pt_rate), b: fmtPct(teamB.three_pt_rate), highlight: false },
+    { label: 'Free Throw Rate (FTr)', a: fmtPct(teamA.ft_rate), b: fmtPct(teamB.ft_rate), highlight: false },
+    { label: 'Assist Rate (AST / FGM)', a: fmtPct(teamA.ast_pct), b: fmtPct(teamB.ast_pct), highlight: false },
+  ];
+
+  return (
+    <section className="panel" style={{ marginBottom: 18 }}>
+      <div className="panel-header" style={{ marginBottom: 12 }}>
+        <div>
+          <h2 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <BarChart3 size={17} color="var(--hipfog-primary)" /> Four Factors &amp; Shot Profile
+          </h2>
+          <p className="panel-subtitle">
+            Deterministic efficiency metrics, rim vs. mid-range shot zones, and transition / second-chance scoring.
+          </p>
+        </div>
+        <span className="tag">Dean Oliver Analytics</span>
+      </div>
+
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Efficiency Metric</th>
+              <th>{teamA.team_name}</th>
+              <th>{teamB.team_name}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {factorRows.map((row) => (
+              <tr key={row.label}>
+                <td style={{ fontWeight: row.highlight ? 700 : 500 }}>{row.label}</td>
+                <td className="mono" style={{ fontWeight: row.highlight ? 700 : 500 }}>
+                  {row.a}
+                </td>
+                <td className="mono" style={{ fontWeight: row.highlight ? 700 : 500 }}>
+                  {row.b}
+                </td>
+              </tr>
+            ))}
+            {hasShotZones && (
+              <>
+                <tr>
+                  <td style={{ fontWeight: 600 }}>Rim / Paint 2PT</td>
+                  <td className="mono">
+                    {teamA.rim_paint_made ?? 0}/{teamA.rim_paint_attempted ?? 0} ({fmtPct(teamA.rim_paint_pct)})
+                  </td>
+                  <td className="mono">
+                    {teamB.rim_paint_made ?? 0}/{teamB.rim_paint_attempted ?? 0} ({fmtPct(teamB.rim_paint_pct)})
+                  </td>
+                </tr>
+                <tr>
+                  <td style={{ fontWeight: 600 }}>Mid-Range 2PT</td>
+                  <td className="mono">
+                    {teamA.mid_range_made ?? 0}/{teamA.mid_range_attempted ?? 0} ({fmtPct(teamA.mid_range_pct)})
+                  </td>
+                  <td className="mono">
+                    {teamB.mid_range_made ?? 0}/{teamB.mid_range_attempted ?? 0} ({fmtPct(teamB.mid_range_pct)})
+                  </td>
+                </tr>
+              </>
+            )}
+            {hasContextPts && (
+              <>
+                <tr>
+                  <td>Transition / Fast-Break Points</td>
+                  <td className="mono">{teamA.transition_points ?? 0} PTS</td>
+                  <td className="mono">{teamB.transition_points ?? 0} PTS</td>
+                </tr>
+                <tr>
+                  <td>Second-Chance Points</td>
+                  <td className="mono">{teamA.second_chance_points ?? 0} PTS</td>
+                  <td className="mono">{teamB.second_chance_points ?? 0} PTS</td>
+                </tr>
+                <tr>
+                  <td>BLOB / SLOB Points</td>
+                  <td className="mono">{teamA.blob_slob_points ?? 0} PTS</td>
+                  <td className="mono">{teamB.blob_slob_points ?? 0} PTS</td>
+                </tr>
+              </>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+export function PlayerBoxScorePanel({
+  stats,
+  onSeekTimestamp,
+}: {
+  stats: TeamBoxStats;
+  onSeekTimestamp?: (ts: string) => void;
+}) {
+  const players = stats.player_box_score || [];
+  if (!players.length && !(stats.unattributed_points && stats.unattributed_points > 0)) return null;
+
+  return (
+    <section className="panel" style={{ marginTop: 0 }}>
+      <div className="panel-header" style={{ marginBottom: 12 }}>
+        <div>
+          <h3 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Users size={16} color="var(--hipfog-primary)" /> {stats.team_name} — Individual Box Score
+          </h3>
+          <p className="panel-subtitle">
+            All attributed players across scoring, rebounding, assists, steals, and turnovers.
+          </p>
+        </div>
+        {stats.jersey_color && <span className="tag">{stats.jersey_color}</span>}
+      </div>
+
+      {players.length === 0 ? (
+        <div className="callout" style={{ fontSize: 13 }}>
+          No individual jersey numbers attributed yet.
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table sticky-col">
+            <thead>
+              <tr>
+                <th>Player</th>
+                <th>PTS</th>
+                <th>FG</th>
+                <th>2PT</th>
+                <th>3PT</th>
+                <th>FT</th>
+                <th>eFG%</th>
+                <th>REB</th>
+                <th>AST</th>
+                <th>STL</th>
+                <th>TOV</th>
+                <th>Film</th>
+              </tr>
+            </thead>
+            <tbody>
+              {players.map((p) => (
+                <tr key={`${stats.team_key}-pbox-${p.jersey_number}`}>
+                  <td>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong className="mono">#{p.jersey_number}</strong>
+                      {p.player_name && <span>{p.player_name}</span>}
+                      {p.position && (
+                        <span className="tag" style={{ fontSize: 10.5 }}>
+                          {p.position}
+                        </span>
+                      )}
+                      {p.roster_warning && (
+                        <span
+                          className="tag"
+                          title={p.roster_warning}
+                          style={{ background: 'var(--warning-bg)', color: 'var(--warning-text)', fontSize: 10.5 }}
+                        >
+                          Check #
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="mono" style={{ fontWeight: 700, color: 'var(--hipfog-primary)' }}>
+                    {p.points}
+                  </td>
+                  <td className="mono">
+                    {p.fg_made}/{p.fg_attempted}
+                  </td>
+                  <td className="mono">
+                    {p.two_pt_made}/{p.two_pt_attempted}
+                  </td>
+                  <td className="mono">
+                    {p.three_pt_made}/{p.three_pt_attempted}
+                  </td>
+                  <td className="mono">
+                    {p.ft_made}/{p.ft_attempted}
+                  </td>
+                  <td className="mono">{fmtPct(p.efg_pct)}</td>
+                  <td className="mono">{p.total_rebounds}</td>
+                  <td className="mono">{p.assists}</td>
+                  <td className="mono">{p.steals}</td>
+                  <td className="mono">{p.turnovers}</td>
+                  <td>
+                    {p.key_timestamps.length > 0 ? (
+                      <TimestampChip ts={p.key_timestamps[0]} onSeekTimestamp={onSeekTimestamp} />
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {(stats.unattributed_points ?? 0) > 0 && (
+        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 10 }}>
+          Unattributed scoring: <strong className="mono">{stats.unattributed_points} PTS</strong> had an unreadable jersey # on film (edit jersey #s in Play-by-Play to assign them).
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function ShooterPanel({
+  stats,
+  onSeekTimestamp,
+}: {
+  stats: TeamBoxStats;
+  onSeekTimestamp?: (ts: string) => void;
+}) {
   return (
     <div className="panel" style={{ marginTop: 0 }}>
       <div className="panel-header" style={{ marginBottom: 12 }}>
@@ -82,7 +453,7 @@ export function ShooterPanel({ stats }: { stats: TeamBoxStats }) {
           <table className="data-table sticky-col">
             <thead>
               <tr>
-                <th>Player #</th>
+                <th>Player</th>
                 <th>3PM / 3PA</th>
                 <th>3PT %</th>
                 <th>Made Timestamps</th>
@@ -92,8 +463,8 @@ export function ShooterPanel({ stats }: { stats: TeamBoxStats }) {
               {stats.three_pt_shooters.map((sh) => (
                 <tr key={`${stats.team_key}-${sh.jersey_number}`}>
                   <td>
-                    <span className="grade-badge grade-na mono" style={{ fontSize: 14 }}>
-                      #{sh.jersey_number}
+                    <span className="grade-badge grade-na mono" style={{ fontSize: 13.5 }}>
+                      {formatPlayerLabel(sh.jersey_number, sh.player_name)}
                     </span>
                   </td>
                   <td className="mono" style={{ fontWeight: 700 }}>
@@ -107,9 +478,7 @@ export function ShooterPanel({ stats }: { stats: TeamBoxStats }) {
                   <td>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {sh.made_timestamps.map((ts, i) => (
-                        <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
-                          {ts}
-                        </span>
+                        <TimestampChip key={`${ts}-${i}`} ts={ts} onSeekTimestamp={onSeekTimestamp} />
                       ))}
                     </div>
                   </td>
@@ -130,7 +499,13 @@ export function ShooterPanel({ stats }: { stats: TeamBoxStats }) {
   );
 }
 
-export function TopScorersPanel({ stats }: { stats: TeamBoxStats }) {
+export function TopScorersPanel({
+  stats,
+  onSeekTimestamp,
+}: {
+  stats: TeamBoxStats;
+  onSeekTimestamp?: (ts: string) => void;
+}) {
   const scorers = stats.top_scorers || [];
   return (
     <div className="panel" style={{ marginTop: 0 }}>
@@ -153,7 +528,7 @@ export function TopScorersPanel({ stats }: { stats: TeamBoxStats }) {
           <table className="data-table sticky-col">
             <thead>
               <tr>
-                <th>Player #</th>
+                <th>Player</th>
                 <th>PTS</th>
                 <th>2PT</th>
                 <th>3PT</th>
@@ -165,8 +540,8 @@ export function TopScorersPanel({ stats }: { stats: TeamBoxStats }) {
               {scorers.map((sc) => (
                 <tr key={`${stats.team_key}-sc-${sc.jersey_number}`}>
                   <td>
-                    <span className="grade-badge grade-na mono" style={{ fontSize: 14 }}>
-                      #{sc.jersey_number}
+                    <span className="grade-badge grade-na mono" style={{ fontSize: 13.5 }}>
+                      {formatPlayerLabel(sc.jersey_number, sc.player_name)}
                     </span>
                   </td>
                   <td>
@@ -186,9 +561,7 @@ export function TopScorersPanel({ stats }: { stats: TeamBoxStats }) {
                   <td>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {sc.scoring_timestamps.slice(0, 5).map((ts, i) => (
-                        <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
-                          {ts}
-                        </span>
+                        <TimestampChip key={`${ts}-${i}`} ts={ts} onSeekTimestamp={onSeekTimestamp} />
                       ))}
                     </div>
                   </td>
@@ -202,7 +575,13 @@ export function TopScorersPanel({ stats }: { stats: TeamBoxStats }) {
   );
 }
 
-export function DefensesRunPanel({ stats }: { stats: TeamBoxStats }) {
+export function DefensesRunPanel({
+  stats,
+  onSeekTimestamp,
+}: {
+  stats: TeamBoxStats;
+  onSeekTimestamp?: (ts: string) => void;
+}) {
   const defenses = stats.defenses_run || [];
   return (
     <div className="panel" style={{ marginTop: 0 }}>
@@ -251,9 +630,7 @@ export function DefensesRunPanel({ stats }: { stats: TeamBoxStats }) {
               {d.timestamps.length > 0 && (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                   {d.timestamps.slice(0, 8).map((ts, i) => (
-                    <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
-                      {ts}
-                    </span>
+                    <TimestampChip key={`${ts}-${i}`} ts={ts} onSeekTimestamp={onSeekTimestamp} />
                   ))}
                 </div>
               )}
@@ -265,7 +642,13 @@ export function DefensesRunPanel({ stats }: { stats: TeamBoxStats }) {
   );
 }
 
-export function TopReboundersPanel({ stats }: { stats: TeamBoxStats }) {
+export function TopReboundersPanel({
+  stats,
+  onSeekTimestamp,
+}: {
+  stats: TeamBoxStats;
+  onSeekTimestamp?: (ts: string) => void;
+}) {
   const rebs = stats.top_rebounders || [];
   return (
     <div className="panel" style={{ marginTop: 0 }}>
@@ -291,7 +674,7 @@ export function TopReboundersPanel({ stats }: { stats: TeamBoxStats }) {
           <table className="data-table sticky-col">
             <thead>
               <tr>
-                <th>Player #</th>
+                <th>Player</th>
                 <th>Total REB</th>
                 <th>OFF</th>
                 <th>DEF</th>
@@ -302,8 +685,8 @@ export function TopReboundersPanel({ stats }: { stats: TeamBoxStats }) {
               {rebs.map((rb) => (
                 <tr key={`${stats.team_key}-rb-${rb.jersey_number}`}>
                   <td>
-                    <span className="grade-badge grade-na mono" style={{ fontSize: 14 }}>
-                      #{rb.jersey_number}
+                    <span className="grade-badge grade-na mono" style={{ fontSize: 13.5 }}>
+                      {formatPlayerLabel(rb.jersey_number, rb.player_name)}
                     </span>
                   </td>
                   <td className="mono" style={{ fontWeight: 700 }}>
@@ -314,9 +697,7 @@ export function TopReboundersPanel({ stats }: { stats: TeamBoxStats }) {
                   <td>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                       {rb.rebound_timestamps.slice(0, 5).map((ts, i) => (
-                        <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
-                          {ts}
-                        </span>
+                        <TimestampChip key={`${ts}-${i}`} ts={ts} onSeekTimestamp={onSeekTimestamp} />
                       ))}
                     </div>
                   </td>
@@ -334,10 +715,12 @@ export function FocusFindingsPanel({
   findings,
   teamAName,
   teamBName,
+  onSeekTimestamp,
 }: {
   findings: FocusFinding[];
   teamAName: string;
   teamBName: string;
+  onSeekTimestamp?: (ts: string) => void;
 }) {
   if (!findings.length) return null;
   return (
@@ -365,9 +748,7 @@ export function FocusFindingsPanel({
               {f.timestamps.length > 0 && (
                 <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                   {f.timestamps.slice(0, 6).map((ts, i) => (
-                    <span key={`${ts}-${i}`} className="ts-chip" style={{ marginRight: 0 }}>
-                      {ts}
-                    </span>
+                    <TimestampChip key={`${ts}-${i}`} ts={ts} onSeekTimestamp={onSeekTimestamp} />
                   ))}
                 </div>
               )}
@@ -511,7 +892,7 @@ export function ScoreboardVerificationBanner({
             </span>
             {verification.windows_rewatched > 0 && (
               <span className="tag">
-                {verification.windows_rewatched} window{verification.windows_rewatched === 1 ? '' : 's'} auto-reconciled
+                {verification.windows_rewatched} window{verification.windows_rewatched === 1 ? '' : 's'} auto-reconciled (3 FPS)
               </span>
             )}
             {verification.gaps_backfilled > 0 && (

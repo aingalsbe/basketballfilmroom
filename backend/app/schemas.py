@@ -642,6 +642,11 @@ class HudlStreamInspectResponse(BaseModel):
     variants: list[HudlStreamVariant] = Field(default_factory=list)
 
 
+ScoutEventPeriod = Literal["", "Q1", "Q2", "Q3", "Q4", "OT"]
+ScoutShotZone = Literal["", "rim_paint", "mid_range", "three_pt"]
+ScoutPlayContext = Literal["", "transition", "half_court", "second_chance", "blob_slob", "press_break"]
+
+
 class OpponentScoutEvent(BaseModel):
     timestamp: str = Field(..., description="Timestamp MM:SS or H:MM:SS within the analyzed video.")
     timestamp_sec: float = 0.0
@@ -649,11 +654,23 @@ class OpponentScoutEvent(BaseModel):
     event_type: ScoutEventType
     player_jersey: str = Field(
         default="",
-        description="Digits-only jersey number (e.g. '14', '0', '00'). Populate whenever readable, especially on 3PT shots, scoring plays, and rebounds.",
+        description="Digits-only jersey number (e.g. '14', '0', '00'). Populate whenever readable on shots, rebounds, assists, steals, and turnovers.",
     )
     jersey_color_seen: str = Field(
         default="",
         description="Uniform jersey color visibly worn by this player (e.g. 'White', 'Blue', 'Red').",
+    )
+    period: ScoutEventPeriod = Field(
+        default="",
+        description="Game period if readable on scoreboard ('Q1', 'Q2', 'Q3', 'Q4', 'OT'), otherwise ''.",
+    )
+    shot_zone: ScoutShotZone = Field(
+        default="",
+        description="For field goal attempts: 'rim_paint' (layup/dunk/paint), 'mid_range' (2PT outside paint), 'three_pt' (3PT attempt), or '' for non-shots.",
+    )
+    play_context: ScoutPlayContext = Field(
+        default="",
+        description="Possession context when clear: 'transition', 'half_court', 'second_chance', 'blob_slob', 'press_break', or ''.",
     )
     confidence: ConfidenceLevel = "medium"
     description: str = Field(default="", description="Concise play description (<= 12 words, no repetition).")
@@ -692,6 +709,10 @@ class OpponentWatcherWindowOutput(BaseModel):
         default=False,
         description="True if an on-screen scoreboard or score bug showing both teams' scores is readable in this clip.",
     )
+    scoreboard_left_team: Literal["", "team_a", "team_b"] = Field(
+        default="",
+        description="Which team occupies the LEFT (or TOP) slot on the on-screen scoreboard ('team_a' or 'team_b'), or '' if unreadable.",
+    )
     scoreboard_start_team_a: int | None = Field(
         default=None,
         description="Team A score on the scoreboard at the START of this clip (first readable frame), or null if unreadable.",
@@ -716,6 +737,7 @@ class OpponentWatcherWindowOutput(BaseModel):
 
 class ThreePointShooterStat(BaseModel):
     jersey_number: str
+    player_name: str = ""
     three_pt_made: int
     three_pt_attempted: int
     three_pt_pct: float
@@ -725,6 +747,7 @@ class ThreePointShooterStat(BaseModel):
 
 class TopScorerStat(BaseModel):
     jersey_number: str
+    player_name: str = ""
     points: int
     two_pt_made: int = 0
     two_pt_attempted: int = 0
@@ -737,10 +760,44 @@ class TopScorerStat(BaseModel):
 
 class TopRebounderStat(BaseModel):
     jersey_number: str
+    player_name: str = ""
     total_rebounds: int
     offensive_rebounds: int = 0
     defensive_rebounds: int = 0
     rebound_timestamps: list[str] = Field(default_factory=list)
+
+
+class PlayerBoxStat(BaseModel):
+    jersey_number: str
+    player_name: str = ""
+    position: str = ""
+    points: int = 0
+    two_pt_made: int = 0
+    two_pt_attempted: int = 0
+    three_pt_made: int = 0
+    three_pt_attempted: int = 0
+    fg_made: int = 0
+    fg_attempted: int = 0
+    fg_pct: float | None = None
+    three_pt_pct: float | None = None
+    ft_made: int = 0
+    ft_attempted: int = 0
+    ft_pct: float | None = None
+    total_rebounds: int = 0
+    offensive_rebounds: int = 0
+    defensive_rebounds: int = 0
+    assists: int = 0
+    steals: int = 0
+    turnovers: int = 0
+    efg_pct: float | None = None
+    key_timestamps: list[str] = Field(default_factory=list)
+    roster_warning: str = ""
+
+
+class QuarterScoreRow(BaseModel):
+    period: str
+    team_a_points: int = 0
+    team_b_points: int = 0
 
 
 class DefenseSchemeSummary(BaseModel):
@@ -780,6 +837,29 @@ class TeamBoxStats(BaseModel):
     turnovers: int = 0
     steals: int = 0
     assists: int = 0
+    # Deterministic Four Factors & Efficiency
+    efg_pct: float | None = None
+    ts_pct: float | None = None
+    three_pt_rate: float | None = None
+    ft_rate: float | None = None
+    oreb_pct: float | None = None
+    tov_pct: float | None = None
+    ast_pct: float | None = None
+    est_possessions: float = 0.0
+    ppp: float | None = None
+    # Shot zone & play context splits
+    rim_paint_made: int = 0
+    rim_paint_attempted: int = 0
+    rim_paint_pct: float | None = None
+    mid_range_made: int = 0
+    mid_range_attempted: int = 0
+    mid_range_pct: float | None = None
+    transition_points: int = 0
+    second_chance_points: int = 0
+    blob_slob_points: int = 0
+    # Individual player breakdowns
+    unattributed_points: int = 0
+    player_box_score: list[PlayerBoxStat] = Field(default_factory=list)
     three_pt_shooters: list[ThreePointShooterStat] = Field(default_factory=list)
     unattributed_three_pt_made: int = 0
     unattributed_three_pt_attempted: int = 0
@@ -845,6 +925,7 @@ class OpponentScoutingBriefOutput(BaseModel):
 class OpponentScoutReportOutput(BaseModel):
     team_a: TeamBoxStats
     team_b: TeamBoxStats
+    quarter_scores: list[QuarterScoreRow] = Field(default_factory=list)
     scouting_brief: OpponentScoutingBriefOutput
     scoreboard_verification: ScoreboardVerification | None = None
     focus_target_team: FocusTargetTeam = "both"
@@ -861,8 +942,10 @@ class OpponentScoutCreate(BaseModel):
     hudl_url: str = ""
     team_a_name: str = Field(..., min_length=1, max_length=140)
     team_a_color: str = ""
+    team_a_roster_text: str = ""
     team_b_name: str = Field(..., min_length=1, max_length=140)
     team_b_color: str = ""
+    team_b_roster_text: str = ""
     start_ts: str = ""
     end_ts: str = ""
     focus_target_team: FocusTargetTeam = "both"
@@ -876,6 +959,8 @@ class OpponentScoutFocusUpdate(BaseModel):
     focus_target_team: FocusTargetTeam = "both"
     selected_focuses: list[str] = Field(default_factory=list)
     custom_focus_notes: str = ""
+    team_a_roster_text: str | None = None
+    team_b_roster_text: str | None = None
 
 
 class OpponentScoutOfficialScoreUpdate(BaseModel):
@@ -917,8 +1002,10 @@ class OpponentScoutDetailOut(BaseModel):
     broadcast_id: str
     team_a_name: str
     team_a_color: str
+    team_a_roster_text: str = ""
     team_b_name: str
     team_b_color: str
+    team_b_roster_text: str = ""
     start_ts: str
     end_ts: str
     focus_target_team: str = "both"
@@ -928,6 +1015,7 @@ class OpponentScoutDetailOut(BaseModel):
     official_score_team_b: int | None = None
     video_filename: str
     gcs_uri: str
+    has_playable_video: bool = False
     duration_sec: float
     status: str
     progress_pct: int
@@ -942,4 +1030,97 @@ class OpponentScoutDetailOut(BaseModel):
     updated_at: dt.datetime
 
     model_config = {"from_attributes": True}
+
+
+class OpponentProfileListItem(BaseModel):
+    team_name: str
+    normalized_name: str
+    games_scouted: int
+    latest_game_date: str = ""
+    avg_points: float = 0.0
+    two_pt_pct: float | None = None
+    three_pt_pct: float | None = None
+    ft_pct: float | None = None
+    efg_pct: float | None = None
+    ppp: float | None = None
+    top_defense: str = ""
+
+
+class OpponentProfileGameRow(BaseModel):
+    scout_id: str
+    title: str
+    game_date: str = ""
+    opponent_name: str = ""
+    team_points: int = 0
+    opponent_points: int = 0
+    two_pt_pct: float | None = None
+    three_pt_pct: float | None = None
+    efg_pct: float | None = None
+    ppp: float | None = None
+
+
+class OpponentProfilePlayerStat(BaseModel):
+    jersey_number: str
+    player_name: str = ""
+    games_played: int = 0
+    total_points: int = 0
+    ppg: float = 0.0
+    two_pt_made: int = 0
+    two_pt_attempted: int = 0
+    three_pt_made: int = 0
+    three_pt_attempted: int = 0
+    three_pt_pct: float | None = None
+    ft_made: int = 0
+    ft_attempted: int = 0
+    total_rebounds: int = 0
+    rpg: float = 0.0
+    assists: int = 0
+    steals: int = 0
+    turnovers: int = 0
+
+
+class OpponentProfileDetailOut(BaseModel):
+    team_name: str
+    normalized_name: str
+    games_scouted: int
+    total_points: int = 0
+    avg_points: float = 0.0
+    two_pt_made: int = 0
+    two_pt_attempted: int = 0
+    two_pt_pct: float | None = None
+    three_pt_made: int = 0
+    three_pt_attempted: int = 0
+    three_pt_pct: float | None = None
+    ft_made: int = 0
+    ft_attempted: int = 0
+    ft_pct: float | None = None
+    total_rebounds: int = 0
+    offensive_rebounds: int = 0
+    defensive_rebounds: int = 0
+    assists: int = 0
+    steals: int = 0
+    turnovers: int = 0
+    efg_pct: float | None = None
+    ts_pct: float | None = None
+    three_pt_rate: float | None = None
+    ft_rate: float | None = None
+    oreb_pct: float | None = None
+    tov_pct: float | None = None
+    ast_pct: float | None = None
+    est_possessions: float = 0.0
+    ppp: float | None = None
+    rim_paint_made: int = 0
+    rim_paint_attempted: int = 0
+    rim_paint_pct: float | None = None
+    mid_range_made: int = 0
+    mid_range_attempted: int = 0
+    mid_range_pct: float | None = None
+    transition_points: int = 0
+    second_chance_points: int = 0
+    blob_slob_points: int = 0
+    defenses_run: list[DefenseSchemeSummary] = Field(default_factory=list)
+    three_pt_shooters: list[OpponentProfilePlayerStat] = Field(default_factory=list)
+    player_box_score: list[OpponentProfilePlayerStat] = Field(default_factory=list)
+    games: list[OpponentProfileGameRow] = Field(default_factory=list)
+
 

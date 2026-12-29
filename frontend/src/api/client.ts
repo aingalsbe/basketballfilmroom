@@ -464,6 +464,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ hudl_url }),
     }),
+  listOpponentProfiles: () => request<import('../types').OpponentProfileListItem[]>('/api/opponent-scouts/profiles'),
+  getOpponentProfile: (teamName: string) =>
+    request<import('../types').OpponentProfileDetail>(
+      `/api/opponent-scouts/profiles/${encodeURIComponent(teamName)}`,
+    ),
   listOpponentScouts: () => request<OpponentScoutListItem[]>('/api/opponent-scouts'),
   getOpponentScout: (scoutId: string) => request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}`),
   createOpponentScout: (body: {
@@ -472,8 +477,10 @@ export const api = {
     hudl_url: string;
     team_a_name: string;
     team_a_color: string;
+    team_a_roster_text?: string;
     team_b_name: string;
     team_b_color: string;
+    team_b_roster_text?: string;
     start_ts: string;
     end_ts: string;
     focus_target_team: FocusTargetTeam;
@@ -505,6 +512,8 @@ export const api = {
       focus_target_team: FocusTargetTeam;
       selected_focuses: string[];
       custom_focus_notes: string;
+      team_a_roster_text?: string;
+      team_b_roster_text?: string;
     },
   ) =>
     request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/focuses`, {
@@ -527,6 +536,10 @@ export const api = {
     ),
   runOpponentScout: (scoutId: string) =>
     request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/run`, { method: 'POST' }),
+  cancelOpponentScout: (scoutId: string) =>
+    request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/cancel`, { method: 'POST' }),
+  resynthesizeOpponentScout: (scoutId: string) =>
+    request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/resynthesize`, { method: 'POST' }),
   updateOpponentScoutEvents: (scoutId: string, events: OpponentScoutEvent[]) =>
     request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/events`, {
       method: 'PUT',

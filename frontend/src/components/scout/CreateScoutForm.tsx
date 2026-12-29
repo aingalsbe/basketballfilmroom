@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Crosshair, Link2, Search, Upload } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
@@ -8,7 +8,7 @@ import type {
   ScoutFocusTemplate,
 } from '../../types';
 import { FocusPicker } from './FocusPicker';
-import { fmtDuration } from './scoutHelpers';
+import { estimateScoutCostUsd, fmtDuration, parseTsToSec } from './scoutHelpers';
 
 const TODAY_ISO = new Date().toISOString().slice(0, 10);
 
@@ -49,6 +49,9 @@ export function CreateScoutForm({
   const [teamAColor, setTeamAColor] = useState('');
   const [teamBName, setTeamBName] = useState('');
   const [teamBColor, setTeamBColor] = useState('');
+  const [showRosters, setShowRosters] = useState(false);
+  const [teamARosterText, setTeamARosterText] = useState('');
+  const [teamBRosterText, setTeamBRosterText] = useState('');
   const [showClipRange, setShowClipRange] = useState(false);
   const [startTs, setStartTs] = useState('');
   const [endTs, setEndTs] = useState('');
@@ -57,6 +60,18 @@ export function CreateScoutForm({
   const [uploadStatus, setUploadStatus] = useState('');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [formError, setFormError] = useState('');
+
+  const costEstimate = useMemo(() => {
+    const startSec = startTs.trim() ? parseTsToSec(startTs) : 0;
+    const endSec = endTs.trim() ? parseTsToSec(endTs) : 0;
+    let spanSec = streamInfo?.duration_sec || 0;
+    if (endSec > startSec) {
+      spanSec = endSec - startSec;
+    } else if (startSec > 0 && spanSec > startSec) {
+      spanSec = spanSec - startSec;
+    }
+    return estimateScoutCostUsd(spanSec);
+  }, [streamInfo?.duration_sec, startTs, endTs]);
 
   async function handleInspectStream() {
     if (!hudlUrl.trim()) {
@@ -109,8 +124,10 @@ export function CreateScoutForm({
         hudl_url: effectiveUrl,
         team_a_name: effectiveTeamA,
         team_a_color: teamAColor.trim(),
+        team_a_roster_text: teamARosterText.trim(),
         team_b_name: effectiveTeamB,
         team_b_color: teamBColor.trim(),
+        team_b_roster_text: teamBRosterText.trim(),
         start_ts: startTs.trim(),
         end_ts: endTs.trim(),
         focus_target_team: focusTargetTeam,
@@ -147,6 +164,8 @@ export function CreateScoutForm({
       setUploadPct(null);
     }
   }
+
+  const hasRosters = Boolean(teamARosterText.trim() || teamBRosterText.trim());
 
   return (
     <form onSubmit={handleCreateAndLaunch}>
@@ -329,42 +348,83 @@ export function CreateScoutForm({
             </div>
           </div>
 
-          <div>
-            <button
-              type="button"
-              className="disclosure-btn"
-              aria-expanded={showClipRange}
-              onClick={() => setShowClipRange((prev) => !prev)}
-            >
-              {showClipRange ? '▾ Hide' : '▸ Optional:'} Clip Start / End Timestamps (for multi-game gym streams)
-              {(startTs || endTs) && <span className="tag tag-accent mono">{startTs || '00:00'}–{endTs || 'End'}</span>}
-            </button>
-          </div>
-
-          {showClipRange && (
-            <div className="form-grid" style={{ marginTop: 12 }}>
-              <div className="field">
-                <label htmlFor="scout-start-ts">Start Time</label>
-                <input
-                  id="scout-start-ts"
-                  className="input mono"
-                  value={startTs}
-                  onChange={(e) => setStartTs(e.target.value)}
-                  placeholder="e.g. 02:15:00"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="scout-end-ts">End Time</label>
-                <input
-                  id="scout-end-ts"
-                  className="input mono"
-                  value={endTs}
-                  onChange={(e) => setEndTs(e.target.value)}
-                  placeholder="e.g. 03:30:00"
-                />
-              </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div>
+              <button
+                type="button"
+                className="disclosure-btn"
+                aria-expanded={showRosters}
+                onClick={() => setShowRosters((prev) => !prev)}
+              >
+                {showRosters ? '▾ Hide' : '▸ Optional:'} Opponent Roster Quick-Paste (Improves Jersey # Accuracy &amp; Adds Names)
+                {hasRosters && <span className="tag tag-accent">Roster Added</span>}
+              </button>
             </div>
-          )}
+
+            {showRosters && (
+              <div className="form-grid" style={{ marginBottom: 6 }}>
+                <div className="field">
+                  <label htmlFor="scout-team-a-roster">{teamAName.trim() || 'Team A'} Roster</label>
+                  <textarea
+                    id="scout-team-a-roster"
+                    className="textarea"
+                    rows={3}
+                    value={teamARosterText}
+                    onChange={(e) => setTeamARosterText(e.target.value)}
+                    placeholder="#4 Smith (G), #12 Jones (F), #22 Davis (C) — or just jersey #s: 4, 10, 12, 14, 22"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="scout-team-b-roster">{teamBName.trim() || 'Team B'} Roster</label>
+                  <textarea
+                    id="scout-team-b-roster"
+                    className="textarea"
+                    rows={3}
+                    value={teamBRosterText}
+                    onChange={(e) => setTeamBRosterText(e.target.value)}
+                    placeholder="#2 Miller (PG), #23 Brooks (G), #33 Reed (C)"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div>
+              <button
+                type="button"
+                className="disclosure-btn"
+                aria-expanded={showClipRange}
+                onClick={() => setShowClipRange((prev) => !prev)}
+              >
+                {showClipRange ? '▾ Hide' : '▸ Optional:'} Clip Start / End Timestamps (for multi-game gym streams &amp; MP4s)
+                {(startTs || endTs) && <span className="tag tag-accent mono">{startTs || '00:00'}–{endTs || 'End'}</span>}
+              </button>
+            </div>
+
+            {showClipRange && (
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="scout-start-ts">Start Time</label>
+                  <input
+                    id="scout-start-ts"
+                    className="input mono"
+                    value={startTs}
+                    onChange={(e) => setStartTs(e.target.value)}
+                    placeholder="e.g. 02:15:00"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="scout-end-ts">End Time</label>
+                  <input
+                    id="scout-end-ts"
+                    className="input mono"
+                    value={endTs}
+                    onChange={(e) => setEndTs(e.target.value)}
+                    placeholder="e.g. 03:30:00"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
@@ -374,7 +434,7 @@ export function CreateScoutForm({
           <div>
             <h2 className="panel-title">2. What to Scout</h2>
             <p className="panel-subtitle">
-              General Stats are always included. Pick any extra focuses, save custom focuses, or add one-off coaching notes.
+              General Stats &amp; Four Factors are always included. Pick any extra focuses, save custom focuses, or add one-off coaching notes.
             </p>
           </div>
           <span className="tag mono">
@@ -411,16 +471,21 @@ export function CreateScoutForm({
         <div className="cost-bar" style={{ marginTop: 18 }}>
           <div>
             <div style={{ fontWeight: 700, fontSize: 14 }}>
-              General Stats (Both Teams) + {selectedFocuses.length} Selected Focus{selectedFocuses.length === 1 ? '' : 'es'}
+              General Stats + Four Factors + {selectedFocuses.length} Focus{selectedFocuses.length === 1 ? '' : 'es'}
               {customFocusNotes.trim() ? ' + Custom Note' : ''}
             </div>
-            <div style={{ fontSize: 12.5, opacity: 0.8 }}>
-              Focus Target:{' '}
-              {focusTargetTeam === 'both'
-                ? 'Both Teams'
-                : focusTargetTeam === 'team_a'
-                  ? teamAName.trim() || 'Team A'
-                  : teamBName.trim() || 'Team B'}
+            <div style={{ fontSize: 12.5, opacity: 0.85, display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 2 }}>
+              <span>
+                Target:{' '}
+                {focusTargetTeam === 'both'
+                  ? 'Both Teams'
+                  : focusTargetTeam === 'team_a'
+                    ? teamAName.trim() || 'Team A'
+                    : teamBName.trim() || 'Team B'}
+              </span>
+              <span className="mono">
+                • Est. AI Cost: {settings?.gemini_configured ? `~$${costEstimate.estUsd.toFixed(2)}` : '$0.00 (Demo)'} ({costEstimate.windows} windows, ~{costEstimate.activeMinutes}m active)
+              </span>
             </div>
           </div>
           <button
@@ -436,3 +501,4 @@ export function CreateScoutForm({
     </form>
   );
 }
+
