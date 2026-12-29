@@ -1,42 +1,41 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { CheckCircle2, ExternalLink, Folder, Save, Settings as SettingsIcon, Users } from 'lucide-react';
 import { api } from '../api/client';
 import type { AppSettings, Player } from '../types';
 import { RosterView } from './RosterView';
+import { useToast } from './ui/toastContext';
 
-type SettingsSubTab = 'general' | 'roster';
+export type SettingsSubTab = 'general' | 'roster';
 
 interface Props {
   settings: AppSettings | null;
   players: Player[];
+  activeTab?: SettingsSubTab;
+  onChangeTab?: (tab: SettingsSubTab) => void;
   onRefresh: () => void;
 }
 
-export function SettingsView({ settings, players, onRefresh }: Props) {
-  const [subTab, setSubTab] = useState<SettingsSubTab>('general');
-  const [teamName, setTeamName] = useState('');
-  const [coachEmail, setCoachEmail] = useState('');
-  const [driveRoot, setDriveRoot] = useState('Basketball');
-  const [driveGame, setDriveGame] = useState('Game Film Reports');
-  const [drivePractice, setDrivePractice] = useState('Practice Film Reports');
-  const [emailProvider, setEmailProvider] = useState('console');
-  const [autoDeleteVideo, setAutoDeleteVideo] = useState(false);
-  const [reportStyle, setReportStyle] = useState<'clipboard' | 'detailed'>('clipboard');
+function GeneralSettingsForm({
+  settings,
+  onRefresh,
+}: {
+  settings: AppSettings | null;
+  onRefresh: () => void;
+}) {
+  const { pushToast } = useToast();
+  const [teamName, setTeamName] = useState(settings?.team_name ?? '');
+  const [coachEmail, setCoachEmail] = useState(settings?.coach_email ?? '');
+  const [driveRoot, setDriveRoot] = useState(settings?.drive_root_folder ?? 'Basketball');
+  const [driveGame, setDriveGame] = useState(settings?.drive_game_folder ?? 'Game Film Reports');
+  const [drivePractice, setDrivePractice] = useState(settings?.drive_practice_folder ?? 'Practice Film Reports');
+  const [emailProvider, setEmailProvider] = useState(settings?.email_provider ?? 'console');
+  const [autoDeleteVideo, setAutoDeleteVideo] = useState(Boolean(settings?.auto_delete_video));
+  const [reportStyle, setReportStyle] = useState<'clipboard' | 'detailed'>(
+    settings?.report_style === 'detailed' ? 'detailed' : 'clipboard',
+  );
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [oauthError, setOauthError] = useState('');
-
-  useEffect(() => {
-    if (!settings) return;
-    setTeamName(settings.team_name);
-    setCoachEmail(settings.coach_email);
-    setDriveRoot(settings.drive_root_folder);
-    setDriveGame(settings.drive_game_folder);
-    setDrivePractice(settings.drive_practice_folder);
-    setEmailProvider(settings.email_provider);
-    setAutoDeleteVideo(Boolean(settings.auto_delete_video));
-    setReportStyle(settings.report_style === 'detailed' ? 'detailed' : 'clipboard');
-  }, [settings]);
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -54,7 +53,10 @@ export function SettingsView({ settings, players, onRefresh }: Props) {
         report_style: reportStyle,
       });
       setNotice('Settings saved.');
+      pushToast('Team & Google Drive settings saved.', 'success');
       onRefresh();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not save settings.', 'error');
     } finally {
       setSaving(false);
     }
@@ -71,51 +73,22 @@ export function SettingsView({ settings, players, onRefresh }: Props) {
   }
 
   return (
-    <div>
-      <div style={{ marginBottom: 18 }}>
-        <div className="segmented" role="tablist" aria-label="Settings Categories">
-          <button
-            id="settings-tab-general"
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'general'}
-            className={subTab === 'general' ? 'active' : ''}
-            onClick={() => setSubTab('general')}
-          >
-            <SettingsIcon size={15} /> Team &amp; Drive
-          </button>
-          <button
-            id="settings-tab-roster"
-            type="button"
-            role="tab"
-            aria-selected={subTab === 'roster'}
-            className={subTab === 'roster' ? 'active' : ''}
-            onClick={() => setSubTab('roster')}
-          >
-            <Users size={15} /> Roster ({players.length})
-          </button>
+    <>
+      <div className="page-header">
+        <div>
+          <h1>Team &amp; Google Drive Settings</h1>
+          <p>Configure Google Drive folder routing, disk cleanup, Gemini API status, and Coach email delivery.</p>
         </div>
       </div>
 
-      {subTab === 'roster' ? (
-        <RosterView players={players} onRefresh={onRefresh} />
-      ) : (
-        <>
-          <div className="page-header">
-            <div>
-              <h1>Team &amp; Google Drive Settings</h1>
-              <p>Configure Google Drive folder routing, disk cleanup, Gemini API status, and Coach email delivery.</p>
-            </div>
-          </div>
+      {notice && (
+        <div className="callout callout-success" style={{ marginBottom: 16 }}>
+          <CheckCircle2 size={17} />
+          <span>{notice}</span>
+        </div>
+      )}
 
-          {notice && (
-            <div className="callout callout-success" style={{ marginBottom: 16 }}>
-              <CheckCircle2 size={17} />
-              <span>{notice}</span>
-            </div>
-          )}
-
-          <form onSubmit={save}>
+      <form onSubmit={save}>
         <section className="panel">
           <div className="panel-header">
             <div>
@@ -127,16 +100,32 @@ export function SettingsView({ settings, players, onRefresh }: Props) {
 
           <div className="form-grid" style={{ marginBottom: 16 }}>
             <div className="field">
-              <label>Team Name</label>
-              <input className="input" value={teamName} onChange={(e) => setTeamName(e.target.value)} />
+              <label htmlFor="settings-team-name">Team Name</label>
+              <input
+                id="settings-team-name"
+                className="input"
+                value={teamName}
+                onChange={(e) => setTeamName(e.target.value)}
+              />
             </div>
             <div className="field">
-              <label>Head Coach Email</label>
-              <input className="input" type="email" value={coachEmail} onChange={(e) => setCoachEmail(e.target.value)} />
+              <label htmlFor="settings-coach-email">Head Coach Email</label>
+              <input
+                id="settings-coach-email"
+                className="input"
+                type="email"
+                value={coachEmail}
+                onChange={(e) => setCoachEmail(e.target.value)}
+              />
             </div>
             <div className="field">
-              <label>Email Dispatch Provider</label>
-              <select className="select" value={emailProvider} onChange={(e) => setEmailProvider(e.target.value)}>
+              <label htmlFor="settings-email-provider">Email Dispatch Provider</label>
+              <select
+                id="settings-email-provider"
+                className="select"
+                value={emailProvider}
+                onChange={(e) => setEmailProvider(e.target.value)}
+              >
                 <option value="console">Preview Only (Local)</option>
                 <option value="gmail">Gmail API (Google OAuth)</option>
                 <option value="resend">Resend API</option>
@@ -147,16 +136,31 @@ export function SettingsView({ settings, players, onRefresh }: Props) {
 
           <div className="form-grid" style={{ marginBottom: 18 }}>
             <div className="field">
-              <label>Root Drive Folder</label>
-              <input className="input mono" value={driveRoot} onChange={(e) => setDriveRoot(e.target.value)} />
+              <label htmlFor="settings-drive-root">Root Drive Folder</label>
+              <input
+                id="settings-drive-root"
+                className="input mono"
+                value={driveRoot}
+                onChange={(e) => setDriveRoot(e.target.value)}
+              />
             </div>
             <div className="field">
-              <label>Game Reports Subfolder</label>
-              <input className="input mono" value={driveGame} onChange={(e) => setDriveGame(e.target.value)} />
+              <label htmlFor="settings-drive-game">Game Reports Subfolder</label>
+              <input
+                id="settings-drive-game"
+                className="input mono"
+                value={driveGame}
+                onChange={(e) => setDriveGame(e.target.value)}
+              />
             </div>
             <div className="field">
-              <label>Practice Reports Subfolder</label>
-              <input className="input mono" value={drivePractice} onChange={(e) => setDrivePractice(e.target.value)} />
+              <label htmlFor="settings-drive-practice">Practice Reports Subfolder</label>
+              <input
+                id="settings-drive-practice"
+                className="input mono"
+                value={drivePractice}
+                onChange={(e) => setDrivePractice(e.target.value)}
+              />
             </div>
           </div>
 
@@ -168,7 +172,17 @@ export function SettingsView({ settings, players, onRefresh }: Props) {
           </div>
 
           <div style={{ marginBottom: 18 }}>
-            <label style={{ display: 'block', fontSize: 12.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--text-muted)', marginBottom: 6 }}>
+            <label
+              style={{
+                display: 'block',
+                fontSize: 12.5,
+                fontWeight: 700,
+                textTransform: 'uppercase',
+                letterSpacing: '0.04em',
+                color: 'var(--text-muted)',
+                marginBottom: 6,
+              }}
+            >
               Report Style (Team Summary &amp; Player Cards)
             </label>
             <div className="segmented" style={{ marginBottom: 6 }}>
@@ -269,7 +283,54 @@ export function SettingsView({ settings, players, onRefresh }: Props) {
           </div>
         </div>
       </section>
-        </>
+    </>
+  );
+}
+
+export function SettingsView({ settings, players, activeTab, onChangeTab, onRefresh }: Props) {
+  const [internalTab, setInternalTab] = useState<SettingsSubTab>('general');
+  const subTab = activeTab ?? internalTab;
+
+  function selectTab(next: SettingsSubTab) {
+    setInternalTab(next);
+    onChangeTab?.(next);
+  }
+
+  const settingsKey = settings
+    ? `${settings.team_name}|${settings.coach_email}|${settings.drive_root_folder}|${settings.drive_game_folder}|${settings.drive_practice_folder}|${settings.email_provider}|${settings.auto_delete_video}|${settings.report_style}`
+    : 'loading';
+
+  return (
+    <div>
+      <div style={{ marginBottom: 18 }}>
+        <div className="segmented" role="tablist" aria-label="Settings Categories">
+          <button
+            id="settings-tab-general"
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'general'}
+            className={subTab === 'general' ? 'active' : ''}
+            onClick={() => selectTab('general')}
+          >
+            <SettingsIcon size={15} /> Team &amp; Drive
+          </button>
+          <button
+            id="settings-tab-roster"
+            type="button"
+            role="tab"
+            aria-selected={subTab === 'roster'}
+            className={subTab === 'roster' ? 'active' : ''}
+            onClick={() => selectTab('roster')}
+          >
+            <Users size={15} /> Roster ({players.length})
+          </button>
+        </div>
+      </div>
+
+      {subTab === 'roster' ? (
+        <RosterView players={players} onRefresh={onRefresh} />
+      ) : (
+        <GeneralSettingsForm key={settingsKey} settings={settings} onRefresh={onRefresh} />
       )}
     </div>
   );

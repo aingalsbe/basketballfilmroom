@@ -58,6 +58,8 @@ function parseMinutes(startTs: string, endTs: string): number {
   return diff > 0 ? diff / 60 : 0;
 }
 
+const TODAY_ISO = new Date().toISOString().slice(0, 10);
+
 export function NewSessionView({
   drills,
   settings,
@@ -65,20 +67,21 @@ export function NewSessionView({
   onSessionLaunched,
   onDrillsUpdated,
 }: Props) {
-  const today = new Date().toISOString().slice(0, 10);
   const [sessionType, setSessionType] = useState<SessionType>('practice');
   const [title, setTitle] = useState('Varsity Practice');
-  const [sessionDate, setSessionDate] = useState(today);
+  const [sessionDate, setSessionDate] = useState(TODAY_ISO);
   const [opponent, setOpponent] = useState('');
-  const [coachEmail, setCoachEmail] = useState(settings?.coach_email || '');
+  const [coachEmailOverride, setCoachEmailOverride] = useState<string | null>(null);
+  const coachEmail = coachEmailOverride ?? settings?.coach_email ?? '';
   const [ourJerseyColor, setOurJerseyColor] = useState('');
   const [opponentJerseyColor, setOpponentJerseyColor] = useState('');
   const [firstHalfBasket, setFirstHalfBasket] = useState('');
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
 
   const [videoSourceMode, setVideoSourceMode] = useState<'hudl_url' | 'local_file'>('hudl_url');
   const [hudlVideoUrl, setHudlVideoUrl] = useState('');
   const [videoFile, setVideoFile] = useState<File | null>(null);
-  const [segments, setSegments] = useState<DraftSegment[]>([
+  const [segments, setSegments] = useState<DraftSegment[]>(() => [
     {
       localId: crypto.randomUUID(),
       start_ts: '01:30',
@@ -107,12 +110,6 @@ export function NewSessionView({
   const [launchStatus, setLaunchStatus] = useState('');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [error, setError] = useState('');
-
-  useEffect(() => {
-    if (settings?.coach_email && !coachEmail) {
-      setCoachEmail(settings.coach_email);
-    }
-  }, [settings, coachEmail]);
 
   const activeMinutes = useMemo(() => {
     if (sessionType === 'game') return 48;
@@ -199,7 +196,7 @@ export function NewSessionView({
       if (ledger.games.length > 0) {
         const first = ledger.games[0];
         setSelectedGameKey(first.game_key);
-        setSessionDate(first.date || today);
+        setSessionDate(first.date || TODAY_ISO);
         setOpponent(first.opponent);
         setTitle(`Game vs ${first.opponent}`);
       }
@@ -220,7 +217,7 @@ export function NewSessionView({
       if (ledger.games.length > 0) {
         const first = ledger.games[0];
         setSelectedGameKey(first.game_key);
-        setSessionDate(first.date || today);
+        setSessionDate(first.date || TODAY_ISO);
         setOpponent(first.opponent);
         setTitle(`Game vs ${first.opponent}`);
       }
@@ -419,60 +416,76 @@ export function NewSessionView({
               />
             </div>
           )}
-          <div className="field">
-            <label htmlFor="coach-email">Coach Delivery Email</label>
-            <input
-              id="coach-email"
-              type="email"
-              className="input"
-              value={coachEmail}
-              onChange={(e) => setCoachEmail(e.target.value)}
-              placeholder="coach@school.edu"
-            />
-          </div>
         </div>
 
-        <div className="form-grid" style={{ marginBottom: 16 }}>
-          <div className="field">
-            <label htmlFor="our-jersey-color">
-              {sessionType === 'game' ? 'Our Jersey Color (Player ID Filter)' : 'Practice Jersey / Penny Color (Optional)'}
-            </label>
-            <input
-              id="our-jersey-color"
-              className="input"
-              value={ourJerseyColor}
-              onChange={(e) => setOurJerseyColor(e.target.value)}
-              placeholder={sessionType === 'game' ? 'e.g., Navy Blue (Home White)' : 'e.g., Dark / White Reversible'}
-            />
-          </div>
-          {sessionType === 'game' && (
-            <>
-              <div className="field">
-                <label htmlFor="opponent-jersey-color">Opponent Jersey Color (Ignored)</label>
-                <input
-                  id="opponent-jersey-color"
-                  className="input"
-                  value={opponentJerseyColor}
-                  onChange={(e) => setOpponentJerseyColor(e.target.value)}
-                  placeholder="e.g., White or Red"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="first-half-basket">1st Half Attack Basket</label>
-                <select
-                  id="first-half-basket"
-                  className="select"
-                  value={firstHalfBasket}
-                  onChange={(e) => setFirstHalfBasket(e.target.value)}
-                >
-                  <option value="">Auto / Not Specified</option>
-                  <option value="left">Left Basket (switches 2nd Half)</option>
-                  <option value="right">Right Basket (switches 2nd Half)</option>
-                </select>
-              </div>
-            </>
-          )}
+        <div style={{ marginBottom: 14 }}>
+          <button
+            type="button"
+            className="disclosure-btn"
+            aria-expanded={showAdvancedOptions}
+            onClick={() => setShowAdvancedOptions((prev) => !prev)}
+          >
+            {showAdvancedOptions ? '▾ Hide' : '▸ Show'} Optional Film Grounding &amp; Email Override
+            {(ourJerseyColor || opponentJerseyColor || firstHalfBasket) && (
+              <span className="tag tag-accent">Configured</span>
+            )}
+          </button>
         </div>
+
+        {showAdvancedOptions && (
+          <div className="form-grid" style={{ marginBottom: 16 }}>
+            <div className="field">
+              <label htmlFor="our-jersey-color">
+                {sessionType === 'game' ? 'Our Jersey Color (Player ID Filter)' : 'Practice Jersey / Penny Color (Optional)'}
+              </label>
+              <input
+                id="our-jersey-color"
+                className="input"
+                value={ourJerseyColor}
+                onChange={(e) => setOurJerseyColor(e.target.value)}
+                placeholder={sessionType === 'game' ? 'e.g., Navy Blue (Home White)' : 'e.g., Dark / White Reversible'}
+              />
+            </div>
+            {sessionType === 'game' && (
+              <>
+                <div className="field">
+                  <label htmlFor="opponent-jersey-color">Opponent Jersey Color (Ignored)</label>
+                  <input
+                    id="opponent-jersey-color"
+                    className="input"
+                    value={opponentJerseyColor}
+                    onChange={(e) => setOpponentJerseyColor(e.target.value)}
+                    placeholder="e.g., White or Red"
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="first-half-basket">1st Half Attack Basket</label>
+                  <select
+                    id="first-half-basket"
+                    className="select"
+                    value={firstHalfBasket}
+                    onChange={(e) => setFirstHalfBasket(e.target.value)}
+                  >
+                    <option value="">Auto / Not Specified</option>
+                    <option value="left">Left Basket (switches 2nd Half)</option>
+                    <option value="right">Right Basket (switches 2nd Half)</option>
+                  </select>
+                </div>
+              </>
+            )}
+            <div className="field">
+              <label htmlFor="coach-email">Coach Delivery Email</label>
+              <input
+                id="coach-email"
+                type="email"
+                className="input"
+                value={coachEmail}
+                onChange={(e) => setCoachEmailOverride(e.target.value)}
+                placeholder="coach@school.edu"
+              />
+            </div>
+          </div>
+        )}
 
         <div style={{ marginTop: 4 }}>
           <div

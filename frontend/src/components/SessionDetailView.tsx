@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -6,13 +6,18 @@ import {
   ExternalLink,
   FolderUp,
   Mail,
+  Printer,
   RefreshCw,
   Save,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { gradeClass, toMetricPairs } from '../types';
 import type { AppSettings, ReportCard, SessionDetail } from '../types';
+import { ConfirmDialog } from './ui/ConfirmDialog';
+import { LoadingSkeleton } from './ui/Skeleton';
+import { useToast } from './ui/toastContext';
 
 const LETTER_GRADES = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-', 'D+', 'D', 'D-', 'F', 'N/A'];
 
@@ -23,6 +28,7 @@ interface Props {
 }
 
 export function SessionDetailView({ sessionId, settings, onBack }: Props) {
+  const { pushToast } = useToast();
   const [session, setSession] = useState<SessionDetail | null>(null);
   const [tab, setTab] = useState<'summary' | 'players'>('summary');
   const [selectedReportId, setSelectedReportId] = useState<string>('');
@@ -30,6 +36,8 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
   const [gradeDraft, setGradeDraft] = useState('');
   const [savingNotes, setSavingNotes] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
+  const [confirmDeleteVideo, setConfirmDeleteVideo] = useState(false);
+  const [deletingVideo, setDeletingVideo] = useState(false);
 
   const [publishing, setPublishing] = useState(false);
   const [publishBanner, setPublishBanner] = useState<{
@@ -41,32 +49,51 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
   const [showEmailPreview, setShowEmailPreview] = useState(false);
   const [error, setError] = useState('');
 
-  async function load() {
+  const applySessionData = useCallback((data: SessionDetail) => {
+    setSession(data);
+    setSelectedReportId((prev) => {
+      if (prev || data.report_cards.length === 0) return prev;
+      const first = data.report_cards[0];
+      setCoachNotesDraft(first.coach_notes || '');
+      setGradeDraft(first.overall_grade);
+      return first.id;
+    });
+  }, []);
+
+  const refreshSession = useCallback(async () => {
     try {
       const data = await api.getSession(sessionId);
-      setSession(data);
-      if (data.report_cards.length > 0 && !selectedReportId) {
-        setSelectedReportId(data.report_cards[0].id);
-        setCoachNotesDraft(data.report_cards[0].coach_notes || '');
-        setGradeDraft(data.report_cards[0].overall_grade);
-      }
+      applySessionData(data);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load session');
     }
-  }
+  }, [sessionId, applySessionData]);
 
   useEffect(() => {
-    load();
-  }, [sessionId]);
+    let cancelled = false;
+    api
+      .getSession(sessionId)
+      .then((data) => {
+        if (!cancelled) applySessionData(data);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load session');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, applySessionData]);
 
-  // Poll automatically while swarm is actively running
+  const sessionStatus = session?.status;
   useEffect(() => {
-    if (!session) return;
-    if (['queued', 'slicing', 'watching', 'verifying', 'grading', 'synthesizing'].includes(session.status)) {
-      const timer = setInterval(load, 1500);
+    if (!sessionStatus) return;
+    if (['queued', 'slicing', 'watching', 'verifying', 'grading', 'synthesizing'].includes(sessionStatus)) {
+      const timer = setInterval(() => {
+        void refreshSession();
+      }, 1500);
       return () => clearInterval(timer);
     }
-  }, [session?.status]);
+  }, [sessionStatus, refreshSession]);
 
   const activeCard: ReportCard | undefined = session?.report_cards.find((c) => c.id === selectedReportId);
 
@@ -92,8 +119,11 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
           : prev,
       );
       setSavedNotice('Saved to report card.');
+      pushToast(`Saved Coach's Notes for ${activeCard.player_name}.`, 'success');
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not save notes');
+      const msg = e instanceof Error ? e.message : 'Could not save notes';
+      setError(msg);
+      pushToast(msg, 'error');
     } finally {
       setSavingNotes(false);
     }
@@ -111,9 +141,12 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
         folderUrl: res.drive.folder_url,
         emailPreview: res.email?.html_preview,
       });
-      await load();
+      pushToast('Published Google Docs to Drive.', 'success');
+      await refreshSession();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Publish failed');
+      const msg = e instanceof Error ? e.message : 'Publish failed';
+      setError(msg);
+      pushToast(msg, 'error');
     } finally {
       setPublishing(false);
     }
@@ -122,17 +155,27 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
   async function handleRerun() {
     if (!session) return;
     await api.runSessionSwarm(session.id);
-    await load();
+    pushToast('Re-running Film Swarm analysis…', 'info');
+    await refreshSession();
   }
 
-  async function handleDeleteVideo() {
+  async function handleConfirmDeleteVideo() {
     if (!session) return;
-    const updated = await api.deleteSessionVideo(session.id);
-    setSession(updated);
+    setDeletingVideo(true);
+    try {
+      const updated = await api.deleteSessionVideo(session.id);
+      setSession(updated);
+      setConfirmDeleteVideo(false);
+      pushToast('Deleted source MP4 to free storage.', 'info');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Failed to delete video.', 'error');
+    } finally {
+      setDeletingVideo(false);
+    }
   }
 
   if (!session) {
-    return <div className="panel">{error || 'Loading film session…'}</div>;
+    return error ? <div className="callout callout-danger">{error}</div> : <LoadingSkeleton lines={5} />;
   }
 
   const isRunning = ['queued', 'slicing', 'watching', 'verifying', 'grading', 'synthesizing'].includes(session.status);
@@ -144,7 +187,17 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
 
   return (
     <div>
-      <div style={{ marginBottom: 14 }}>
+      <ConfirmDialog
+        open={confirmDeleteVideo}
+        title="Delete Source Video?"
+        message="This removes the stored MP4 from disk/GCS to free space. Your grades, Coach's Notes, and published Google Docs are preserved."
+        confirmLabel="Delete Video"
+        busy={deletingVideo}
+        onConfirm={handleConfirmDeleteVideo}
+        onCancel={() => setConfirmDeleteVideo(false)}
+      />
+
+      <div className="no-print" style={{ marginBottom: 14 }}>
         <button type="button" className="btn btn-ghost btn-sm" onClick={onBack}>
           <ArrowLeft size={14} /> All Film Sessions
         </button>
@@ -152,7 +205,7 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
 
       <div className="page-header">
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
+          <div className="meta-row" style={{ marginBottom: 4 }}>
             <span className="tag tag-accent">{session.session_type.toUpperCase()}</span>
             <span className="tag mono">{session.session_date}</span>
             <span className="tag">{session.execution_mode === 'live' ? 'Live Gemini' : 'Demo Mode'}</span>
@@ -164,15 +217,24 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        <div className="page-actions no-print">
           {summary && (
             <span className={`grade-badge lg ${gradeClass(summary.overall_team_grade)}`}>
               {summary.overall_team_grade}
             </span>
           )}
+          {summary && (
+            <button type="button" className="btn btn-secondary" onClick={() => window.print()}>
+              <Printer size={15} /> Print
+            </button>
+          )}
           {session.video_filename && !isRunning && (
-            <button type="button" className="btn btn-danger-ghost btn-sm" onClick={handleDeleteVideo}>
-              Delete MP4 (Free Disk)
+            <button
+              type="button"
+              className="btn btn-danger-ghost btn-sm"
+              onClick={() => setConfirmDeleteVideo(true)}
+            >
+              <Trash2 size={14} /> Delete MP4
             </button>
           )}
           <button type="button" className="btn btn-secondary" onClick={handleRerun} disabled={isRunning}>
