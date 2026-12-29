@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 LetterGrade = Literal["A+", "A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D+", "D", "D-", "F", "N/A"]
 SessionType = Literal["game", "practice"]
@@ -642,9 +642,10 @@ class HudlStreamInspectResponse(BaseModel):
     variants: list[HudlStreamVariant] = Field(default_factory=list)
 
 
-ScoutEventPeriod = Literal["", "Q1", "Q2", "Q3", "Q4", "OT"]
-ScoutShotZone = Literal["", "rim_paint", "mid_range", "three_pt"]
-ScoutPlayContext = Literal["", "transition", "half_court", "second_chance", "blob_slob", "press_break"]
+VALID_SCOUT_PERIODS = {"Q1", "Q2", "Q3", "Q4", "OT"}
+VALID_SHOT_ZONES = {"rim_paint", "mid_range", "three_pt"}
+VALID_PLAY_CONTEXTS = {"transition", "half_court", "second_chance", "blob_slob", "press_break"}
+VALID_SCOREBOARD_SIDES = {"team_a", "team_b"}
 
 
 class OpponentScoutEvent(BaseModel):
@@ -660,20 +661,66 @@ class OpponentScoutEvent(BaseModel):
         default="",
         description="Uniform jersey color visibly worn by this player (e.g. 'White', 'Blue', 'Red').",
     )
-    period: ScoutEventPeriod = Field(
+    period: str = Field(
         default="",
-        description="Game period if readable on scoreboard ('Q1', 'Q2', 'Q3', 'Q4', 'OT'), otherwise ''.",
+        description="Game period if readable on scoreboard ('Q1', 'Q2', 'Q3', 'Q4', or 'OT'), otherwise empty string ''.",
     )
-    shot_zone: ScoutShotZone = Field(
+    shot_zone: str = Field(
         default="",
-        description="For field goal attempts: 'rim_paint' (layup/dunk/paint), 'mid_range' (2PT outside paint), 'three_pt' (3PT attempt), or '' for non-shots.",
+        description="For field goal attempts: 'rim_paint' (layup/dunk/paint), 'mid_range' (2PT outside paint), or 'three_pt' (3PT attempt); otherwise empty string ''.",
     )
-    play_context: ScoutPlayContext = Field(
+    play_context: str = Field(
         default="",
-        description="Possession context when clear: 'transition', 'half_court', 'second_chance', 'blob_slob', 'press_break', or ''.",
+        description="Possession context when clear: 'transition', 'half_court', 'second_chance', 'blob_slob', or 'press_break'; otherwise empty string ''.",
     )
     confidence: ConfidenceLevel = "medium"
     description: str = Field(default="", description="Concise play description (<= 12 words, no repetition).")
+
+    @field_validator("period", mode="before")
+    @classmethod
+    def _normalize_period(cls, v: object) -> str:
+        s = str(v or "").strip().upper()
+        if not s or s in {"UNKNOWN", "NONE", "N/A", "NA"}:
+            return ""
+        aliases = {
+            "1": "Q1", "1ST": "Q1", "1Q": "Q1", "QTR1": "Q1", "QTR 1": "Q1",
+            "2": "Q2", "2ND": "Q2", "2Q": "Q2", "QTR2": "Q2", "QTR 2": "Q2",
+            "3": "Q3", "3RD": "Q3", "3Q": "Q3", "QTR3": "Q3", "QTR 3": "Q3",
+            "4": "Q4", "4TH": "Q4", "4Q": "Q4", "QTR4": "Q4", "QTR 4": "Q4",
+            "OVERTIME": "OT", "OT1": "OT", "OT2": "OT", "2OT": "OT",
+        }
+        s = aliases.get(s, s)
+        return s if s in VALID_SCOUT_PERIODS else ""
+
+    @field_validator("shot_zone", mode="before")
+    @classmethod
+    def _normalize_shot_zone(cls, v: object) -> str:
+        s = str(v or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if not s or s in {"unknown", "none", "n/a", "na"}:
+            return ""
+        aliases = {
+            "rim": "rim_paint", "paint": "rim_paint", "layup": "rim_paint", "dunk": "rim_paint",
+            "midrange": "mid_range", "mid": "mid_range", "two_pt": "mid_range",
+            "3pt": "three_pt", "three": "three_pt", "three_pointer": "three_pt",
+        }
+        s = aliases.get(s, s)
+        return s if s in VALID_SHOT_ZONES else ""
+
+    @field_validator("play_context", mode="before")
+    @classmethod
+    def _normalize_play_context(cls, v: object) -> str:
+        s = str(v or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if not s or s in {"unknown", "none", "n/a", "na"}:
+            return ""
+        aliases = {
+            "fast_break": "transition", "fastbreak": "transition",
+            "halfcourt": "half_court", "set": "half_court",
+            "putback": "second_chance", "2nd_chance": "second_chance",
+            "blob": "blob_slob", "slob": "blob_slob", "inbound": "blob_slob",
+            "press": "press_break",
+        }
+        s = aliases.get(s, s)
+        return s if s in VALID_PLAY_CONTEXTS else ""
 
 
 class DefenseSchemeObservation(BaseModel):
@@ -709,9 +756,9 @@ class OpponentWatcherWindowOutput(BaseModel):
         default=False,
         description="True if an on-screen scoreboard or score bug showing both teams' scores is readable in this clip.",
     )
-    scoreboard_left_team: Literal["", "team_a", "team_b"] = Field(
+    scoreboard_left_team: str = Field(
         default="",
-        description="Which team occupies the LEFT (or TOP) slot on the on-screen scoreboard ('team_a' or 'team_b'), or '' if unreadable.",
+        description="Which team occupies the LEFT (or TOP) slot on the on-screen scoreboard ('team_a' or 'team_b'), or empty string '' if unreadable.",
     )
     scoreboard_start_team_a: int | None = Field(
         default=None,
@@ -733,6 +780,12 @@ class OpponentWatcherWindowOutput(BaseModel):
         default="",
         description="Short period/quarter label at end of clip if shown on scoreboard (e.g., 'Q1', 'Q2', 'Q4', 'OT', 'Final').",
     )
+
+    @field_validator("scoreboard_left_team", mode="before")
+    @classmethod
+    def _normalize_scoreboard_left_team(cls, v: object) -> str:
+        s = str(v or "").strip().lower()
+        return s if s in VALID_SCOREBOARD_SIDES else ""
 
 
 class ThreePointShooterStat(BaseModel):

@@ -171,18 +171,63 @@ def test_deterministic_stat_calculation_dedupe_color_reconcile_and_3pt_shooters(
 
 
 def test_opponent_scout_gemini_schemas_have_zero_empty_objects():
-    def _assert_no_empty_obj(node, path="root"):
+    from google.genai import _transformers as genai_transformers
+    from app.schemas import CoarseActivityScanOutput
+
+    def _assert_vertex_safe(node, path="root"):
         if isinstance(node, dict):
-            if node.get("type") == "object" and not node.get("properties"):
+            node_type = str(node.get("type") or "").lower()
+            if node_type == "object" and not node.get("properties"):
                 raise AssertionError(f"Empty object schema at {path}: {node}")
+            if "enum" in node:
+                for idx, val in enumerate(node["enum"]):
+                    if val == "" or val is None:
+                        raise AssertionError(
+                            f"Vertex AI forbids empty/null enum value at {path}.enum[{idx}]: {node['enum']}"
+                        )
             for k, v in node.items():
-                _assert_no_empty_obj(v, f"{path}.{k}")
+                _assert_vertex_safe(v, f"{path}.{k}")
         elif isinstance(node, list):
             for idx, item in enumerate(node):
-                _assert_no_empty_obj(item, f"{path}[{idx}]")
+                _assert_vertex_safe(item, f"{path}[{idx}]")
 
-    for schema_cls in (OpponentWatcherWindowOutput, OpponentScoutingBriefOutput):
-        _assert_no_empty_obj(schema_cls.model_json_schema(), schema_cls.__name__)
+    for schema_cls in (
+        OpponentWatcherWindowOutput,
+        OpponentScoutingBriefOutput,
+        CoarseActivityScanOutput,
+    ):
+        _assert_vertex_safe(schema_cls.model_json_schema(), schema_cls.__name__)
+        genai_schema = genai_transformers.t_schema(None, schema_cls).model_dump(exclude_none=True)
+        _assert_vertex_safe(genai_schema, f"genai:{schema_cls.__name__}")
+
+    # Verify optional tactical/scoreboard string normalizers accept aliases & unknown/null cleanly
+    ev = OpponentScoutEvent(
+        timestamp="01:10",
+        team="team_a",
+        event_type="two_pt_make",
+        period="1st",
+        shot_zone="paint",
+        play_context="fast break",
+    )
+    assert ev.period == "Q1"
+    assert ev.shot_zone == "rim_paint"
+    assert ev.play_context == "transition"
+
+    ev_blank = OpponentScoutEvent(
+        timestamp="01:12",
+        team="team_b",
+        event_type="steal",
+        period="unknown",
+        shot_zone="N/A",
+        play_context="none",
+    )
+    assert ev_blank.period == ""
+    assert ev_blank.shot_zone == ""
+    assert ev_blank.play_context == ""
+
+    win_out = OpponentWatcherWindowOutput(scoreboard_left_team="unknown")
+    assert win_out.scoreboard_left_team == ""
+    assert OpponentWatcherWindowOutput(scoreboard_left_team="TEAM_B").scoreboard_left_team == "team_b"
 
 
 @pytest.mark.asyncio
