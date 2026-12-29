@@ -287,3 +287,73 @@ class ScoutFocusTemplate(Base):
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
+
+class LiveGameSession(Base):
+    """Real-time (or VOD) basketball game watcher generating exact BoxScore & PlayByPlay XLSX files."""
+
+    __tablename__ = "live_game_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    title: Mapped[str] = mapped_column(String(240), nullable=False)
+    file_prefix: Mapped[str] = mapped_column(String(120), default="")  # e.g. BishopWardvsHeritage
+    game_date: Mapped[str] = mapped_column(String(32), default="")     # YYYY-MM-DD
+
+    # Stream / video source metadata
+    stream_url: Mapped[str] = mapped_column(Text, default="")
+    source_kind: Mapped[str] = mapped_column(String(32), default="hudl_fan")  # hudl_fan | hudl_schedule | youtube_live | youtube_vod | hls | direct_mp4
+    resolved_stream_url: Mapped[str] = mapped_column(Text, default="")
+    is_live_stream: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # Teams & uniform colors (Our Team = individual roster players; Opponent = team-level)
+    our_team_name: Mapped[str] = mapped_column(String(140), nullable=False, default="Maranatha Christian Academy")
+    our_jersey_color: Mapped[str] = mapped_column(String(48), default="")
+    opponent_name: Mapped[str] = mapped_column(String(140), nullable=False, default="Opponent")
+    opponent_jersey_color: Mapped[str] = mapped_column(String(48), default="")
+
+    # Game rules & lineup initialization
+    quarter_length_min: Mapped[int] = mapped_column(Integer, default=8)
+    timezone_name: Mapped[str] = mapped_column(String(64), default="America/Chicago")
+    starting_five_json: Mapped[list | None] = mapped_column(JSON, nullable=True)  # list of jersey numbers
+    auto_upload_drive: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # Live state machine & telemetry
+    status: Mapped[str] = mapped_column(String(32), default="queued")  # queued | watching | finalizing | completed | stopped | failed
+    phase: Mapped[str] = mapped_column(String(32), default="WAITING_FOR_STREAM")
+    current_period: Mapped[int] = mapped_column(Integer, default=1)
+    our_score: Mapped[int] = mapped_column(Integer, default=0)
+    opponent_score: Mapped[int] = mapped_column(Integer, default=0)
+    scoreboard_left_team: Mapped[str] = mapped_column(String(16), default="")  # our_team | opponent | ""
+    chunks_processed: Mapped[int] = mapped_column(Integer, default=0)
+    live_chunks_charted: Mapped[int] = mapped_column(Integer, default=0)
+    ignored_warmup_chunks: Mapped[int] = mapped_column(Integer, default=0)
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
+
+    # Wall-clock Scheduled Tip-Off, actual Tip-Off, and Final Buzzer timestamps (UTC stored, formatted in timezone_name)
+    scheduled_start_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    tip_off_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    status_message: Mapped[str] = mapped_column(Text, default="")
+    error_message: Mapped[str] = mapped_column(Text, default="")
+
+    # Live & reconciled game state
+    events_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    active_lineup_json: Mapped[list | None] = mapped_column(JSON, nullable=True)  # current 5 jersey numbers on court
+    box_score_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    checkpoint_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # Generated XLSX files & Google Drive publish links
+    box_xlsx_filename: Mapped[str] = mapped_column(String(240), default="")
+    pbp_xlsx_filename: Mapped[str] = mapped_column(String(240), default="")
+    box_xlsx_path: Mapped[str] = mapped_column(Text, default="")
+    pbp_xlsx_path: Mapped[str] = mapped_column(Text, default="")
+    drive_folder_url: Mapped[str] = mapped_column(Text, default="")
+    drive_box_file_url: Mapped[str] = mapped_column(Text, default="")
+    drive_pbp_file_url: Mapped[str] = mapped_column(Text, default="")
+    drive_upload_error: Mapped[str] = mapped_column(Text, default="")
+
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+

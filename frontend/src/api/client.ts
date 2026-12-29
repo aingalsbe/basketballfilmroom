@@ -7,6 +7,11 @@ import type {
   DrillTemplate,
   FocusTargetTeam,
   HudlStreamInspectResponse,
+  LiveGameDetail,
+  LiveGameListItem,
+  LivePbPEventName,
+  LiveStreamInspectResponse,
+  LiveTeamSide,
   OpponentScoutDetail,
   OpponentScoutEvent,
   OpponentScoutListItem,
@@ -558,4 +563,76 @@ export const api = {
     request<OpponentScoutDetail>(`/api/opponent-scouts/${scoutId}/video`, { method: 'DELETE' }),
   deleteOpponentScout: (scoutId: string) =>
     request<void>(`/api/opponent-scouts/${scoutId}`, { method: 'DELETE' }),
+
+  // Live Game Watcher & Automated XLSX Exporter
+  inspectLiveStream: (stream_url: string) =>
+    request<LiveStreamInspectResponse>('/api/live-games/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stream_url }),
+    }),
+  listLiveGames: () => request<LiveGameListItem[]>('/api/live-games'),
+  getLiveGame: (gameId: string) => request<LiveGameDetail>(`/api/live-games/${gameId}`),
+  createLiveGame: (body: {
+    stream_url: string;
+    title?: string;
+    file_prefix?: string;
+    game_date?: string;
+    scheduled_start_at?: string;
+    our_team_name: string;
+    our_jersey_color: string;
+    opponent_name: string;
+    opponent_jersey_color: string;
+    quarter_length_min?: number;
+    timezone_name?: string;
+    starting_five?: string[];
+    auto_upload_drive?: boolean;
+  }) =>
+    request<LiveGameDetail>('/api/live-games', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  startLiveGameNow: (gameId: string) =>
+    request<LiveGameDetail>(`/api/live-games/${gameId}/start-now`, { method: 'POST' }),
+  overrideLiveGamePhase: (
+    gameId: string,
+    action: 'start_now' | 'mark_tipoff' | 'mark_halftime' | 'resume_play' | 'end_and_export' | 'stop',
+    period?: number,
+  ) =>
+    request<LiveGameDetail>(`/api/live-games/${gameId}/phase`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, period }),
+    }),
+  addLiveGameEvent: (
+    gameId: string,
+    body: {
+      event: LivePbPEventName;
+      team_side: LiveTeamSide;
+      player_jersey?: string;
+      player?: string;
+      period: number;
+      game_time: string;
+      notes?: string;
+    },
+  ) =>
+    request<LiveGameDetail>(`/api/live-games/${gameId}/events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  deleteLiveGameEvent: (gameId: string, eventIdx: number) =>
+    request<LiveGameDetail>(`/api/live-games/${gameId}/events/${eventIdx}`, { method: 'DELETE' }),
+  publishLiveGameDrive: (gameId: string) =>
+    request<{
+      published_to_drive: boolean;
+      target_path: string;
+      folder_url: string;
+      box_file_url: string;
+      pbp_file_url: string;
+      message: string;
+    }>(`/api/live-games/${gameId}/publish-drive`, { method: 'POST' }),
+  deleteLiveGame: (gameId: string) =>
+    request<void>(`/api/live-games/${gameId}`, { method: 'DELETE' }),
 };

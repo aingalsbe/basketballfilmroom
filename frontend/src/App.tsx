@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Film,
   Plus,
+  Radio,
   Search,
   Settings,
   Trash2,
@@ -14,6 +15,7 @@ import {
 import { api } from './api/client';
 import { CoachingLibraryView } from './components/CoachingLibraryView';
 import type { LibrarySubTab } from './components/CoachingLibraryView';
+import { LiveGameView } from './components/LiveGameView';
 import { NewSessionView } from './components/NewSessionView';
 import { OpponentScoutView } from './components/OpponentScoutView';
 import { SessionDetailView } from './components/SessionDetailView';
@@ -25,6 +27,7 @@ import { gradeClass } from './types';
 import type {
   AppSettings,
   DrillTemplate,
+  LiveGameListItem,
   OpponentScoutListItem,
   PlaybookEntry,
   Player,
@@ -34,12 +37,13 @@ import type {
 const GAME_STATS_DASHBOARD_URL = 'https://datastudio.google.com/reporting/d510aa77-d7c1-4699-b6fb-f1d536934da4';
 const CURRENT_YEAR = new Date().getFullYear();
 
-type Route = 'sessions' | 'new' | 'scout' | 'library' | 'settings';
+type Route = 'sessions' | 'new' | 'scout' | 'live' | 'library' | 'settings';
 
 interface ParsedLocation {
   route: Route;
   sessionId: string | null;
   scoutId: string | null;
+  liveGameId: string | null;
   libraryTab: LibrarySubTab;
   settingsTab: SettingsSubTab;
 }
@@ -54,6 +58,7 @@ function parseHashRoute(hash: string): ParsedLocation {
       route: 'sessions',
       sessionId: parts[1] ? decodeURIComponent(parts[1]) : null,
       scoutId: null,
+      liveGameId: null,
       libraryTab: 'drills',
       settingsTab: 'general',
     };
@@ -63,6 +68,17 @@ function parseHashRoute(hash: string): ParsedLocation {
       route: 'scout',
       sessionId: null,
       scoutId: parts[1] ? decodeURIComponent(parts[1]) : null,
+      liveGameId: null,
+      libraryTab: 'drills',
+      settingsTab: 'general',
+    };
+  }
+  if (head === 'live' || head === 'live-games') {
+    return {
+      route: 'live',
+      sessionId: null,
+      scoutId: null,
+      liveGameId: parts[1] ? decodeURIComponent(parts[1]) : null,
       libraryTab: 'drills',
       settingsTab: 'general',
     };
@@ -73,6 +89,7 @@ function parseHashRoute(hash: string): ParsedLocation {
       route: 'library',
       sessionId: null,
       scoutId: null,
+      liveGameId: null,
       libraryTab: sub,
       settingsTab: 'general',
     };
@@ -83,6 +100,7 @@ function parseHashRoute(hash: string): ParsedLocation {
       route: 'settings',
       sessionId: null,
       scoutId: null,
+      liveGameId: null,
       libraryTab: 'drills',
       settingsTab: sub,
     };
@@ -91,6 +109,7 @@ function parseHashRoute(hash: string): ParsedLocation {
     route: 'new',
     sessionId: null,
     scoutId: null,
+    liveGameId: null,
     libraryTab: 'drills',
     settingsTab: 'general',
   };
@@ -102,6 +121,9 @@ function buildHash(loc: ParsedLocation): string {
   }
   if (loc.route === 'scout') {
     return loc.scoutId ? `#/scouts/${encodeURIComponent(loc.scoutId)}` : '#/scouts';
+  }
+  if (loc.route === 'live') {
+    return loc.liveGameId ? `#/live/${encodeURIComponent(loc.liveGameId)}` : '#/live';
   }
   if (loc.route === 'library') {
     return `#/library/${loc.libraryTab}`;
@@ -118,6 +140,7 @@ export function App() {
 
   const [sessions, setSessions] = useState<SessionListItem[]>([]);
   const [opponentScouts, setOpponentScouts] = useState<OpponentScoutListItem[]>([]);
+  const [liveGames, setLiveGames] = useState<LiveGameListItem[]>([]);
   const [drills, setDrills] = useState<DrillTemplate[]>([]);
   const [playbookEntries, setPlaybookEntries] = useState<PlaybookEntry[]>([]);
   const [players, setPlayers] = useState<Player[]>([]);
@@ -150,9 +173,10 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sess, scouts, dr, pb, pl, cfg] = await Promise.all([
+      const [sess, scouts, live, dr, pb, pl, cfg] = await Promise.all([
         api.listSessions(),
         api.listOpponentScouts(),
+        api.listLiveGames(),
         api.listDrills(),
         api.listPlaybook(),
         api.listRoster(),
@@ -160,6 +184,7 @@ export function App() {
       ]);
       setSessions(sess);
       setOpponentScouts(scouts);
+      setLiveGames(live);
       setDrills(dr);
       setPlaybookEntries(pb);
       setPlayers(pl);
@@ -174,15 +199,17 @@ export function App() {
     Promise.all([
       api.listSessions(),
       api.listOpponentScouts(),
+      api.listLiveGames(),
       api.listDrills(),
       api.listPlaybook(),
       api.listRoster(),
       api.getSettings(),
     ])
-      .then(([sess, scouts, dr, pb, pl, cfg]) => {
+      .then(([sess, scouts, live, dr, pb, pl, cfg]) => {
         if (cancelled) return;
         setSessions(sess);
         setOpponentScouts(scouts);
+        setLiveGames(live);
         setDrills(dr);
         setPlaybookEntries(pb);
         setPlayers(pl);
@@ -282,11 +309,22 @@ export function App() {
               type="button"
               className={`nav-tab ${loc.route === 'scout' ? 'active' : ''}`}
               onClick={() => {
-                navigate({ route: 'scout', sessionId: null, scoutId: null });
+                navigate({ route: 'scout', sessionId: null, scoutId: null, liveGameId: null });
                 void refreshAll();
               }}
             >
               <Crosshair size={15} /> Opponent Scout ({opponentScouts.length})
+            </button>
+            <button
+              id="nav-live-game"
+              type="button"
+              className={`nav-tab ${loc.route === 'live' ? 'active' : ''}`}
+              onClick={() => {
+                navigate({ route: 'live', sessionId: null, scoutId: null, liveGameId: null });
+                void refreshAll();
+              }}
+            >
+              <Radio size={15} /> Live Game ({liveGames.length})
             </button>
             <button
               id="nav-coaching-library"
@@ -470,6 +508,17 @@ export function App() {
             activeScoutId={loc.scoutId}
             onSelectScout={(id) => navigate({ route: 'scout', scoutId: id })}
             onRefresh={refreshAll}
+          />
+        )}
+
+        {loc.route === 'live' && (
+          <LiveGameView
+            games={liveGames}
+            selectedGameId={loc.liveGameId}
+            players={players}
+            settings={settings}
+            onSelectGame={(id) => navigate({ route: 'live', liveGameId: id })}
+            onGamesUpdated={refreshAll}
           />
         )}
 

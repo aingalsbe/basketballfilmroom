@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+import asyncio
 import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db import init_db
-from app.routers import drills, opponent_scouts, playbook, roster, sessions, settings as settings_router, stats
+from app.routers import drills, live_games, opponent_scouts, playbook, roster, sessions, settings as settings_router, stats
 
 logging.basicConfig(
     level=logging.INFO,
@@ -20,7 +21,13 @@ logging.basicConfig(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    yield
+    scheduler_task = asyncio.create_task(live_games.live_game_scheduler_loop(30.0))
+    try:
+        yield
+    finally:
+        scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await scheduler_task
 
 
 app = FastAPI(
@@ -43,6 +50,7 @@ app.include_router(playbook.router)
 app.include_router(stats.router)
 app.include_router(sessions.router)
 app.include_router(opponent_scouts.router)
+app.include_router(live_games.router)
 app.include_router(settings_router.router)
 
 

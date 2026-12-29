@@ -253,6 +253,9 @@ def _run_lightweight_migrations() -> None:
             ("team_b_roster_text", "TEXT DEFAULT ''"),
             ("checkpoint_json", "JSON"),
         ],
+        "live_game_sessions": [
+            ("scheduled_start_at", "DATETIME"),
+        ],
     }
 
     with engine.begin() as conn:

@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     google_drive_game_reports_folder: str = "Game Film Reports"
     google_drive_practice_reports_folder: str = "Practice Film Reports"
     google_drive_opponent_scout_folder: str = "Opponent Scout Reports"
+    google_drive_game_stats_folder: str = "Game Statistics"
+
+    # Live Game Watcher defaults (8-min HS quarters, US Central timezone)
+    live_chunk_seconds: int = 30
+    live_max_runtime_minutes: int = 210
+    live_wake_lead_minutes: int = 10
+    local_timezone: str = "America/Chicago"
 
     # Google Workspace OAuth 2.0
     google_client_id: str = ""

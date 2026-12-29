@@ -539,6 +539,86 @@ class GoogleWorkspacePublisher:
             "message": f"Published Opponent Scout Google Doc to {root}/{sub}/{doc_title}.",
         }
 
+    def _upload_or_update_xlsx(self, drive_svc, local_path: Path, filename: str, parent_id: str) -> dict:
+        """Upload an .xlsx workbook into parent_id, updating in-place if the exact filename already exists."""
+        from googleapiclient.http import MediaFileUpload
+
+        xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        safe_name = filename.replace("\\", "\\\\").replace("'", "\\'")
+        q = f"name='{safe_name}' and '{parent_id}' in parents and trashed=false"
+        existing = (
+            drive_svc.files()
+            .list(q=q, spaces="drive", fields="files(id, name, webViewLink)", pageSize=3)
+            .execute()
+            .get("files", [])
+        )
+        media = MediaFileUpload(str(local_path), mimetype=xlsx_mime, resumable=False)
+        if existing:
+            file_id = existing[0]["id"]
+            return (
+                drive_svc.files()
+                .update(fileId=file_id, media_body=media, fields="id, name, webViewLink")
+                .execute()
+            )
+        return (
+            drive_svc.files()
+            .create(
+                body={"name": filename, "mimeType": xlsx_mime, "parents": [parent_id]},
+                media_body=media,
+                fields="id, name, webViewLink",
+            )
+            .execute()
+        )
+
+    def publish_live_game_xlsx_files(
+        self,
+        box_xlsx_path: Path,
+        pbp_xlsx_path: Path,
+        box_filename: str,
+        pbp_filename: str,
+        root_folder: str | None = None,
+        stats_folder: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload <Prefix>-Box-<Date>.xlsx and <Prefix>-PbP-<Date>.xlsx directly into Basketball / Game Statistics."""
+        root = (root_folder or settings.google_drive_root_folder).strip() or "Basketball"
+        sub = (stats_folder or settings.google_drive_game_stats_folder).strip() or "Game Statistics"
+
+        creds = self._load_credentials()
+        if creds is None:
+            return {
+                "published_to_drive": False,
+                "target_path": f"{root}/{sub}",
+                "folder_url": "",
+                "box_file_url": "",
+                "pbp_file_url": "",
+                "message": (
+                    f"Google OAuth not connected yet — saved '{box_filename}' and '{pbp_filename}' locally. "
+                    f"Connect Google in Settings and click Upload to Drive to push them into {root}/{sub}."
+                ),
+            }
+
+        from googleapiclient.discovery import build
+
+        drive_svc = build("drive", "v3", credentials=creds)
+        root_obj = self._find_or_create_folder(drive_svc, root, parent_id=None)
+        sub_obj = self._find_or_create_folder(drive_svc, sub, parent_id=root_obj["id"])
+
+        box_obj = self._upload_or_update_xlsx(drive_svc, box_xlsx_path, box_filename, sub_obj["id"])
+        pbp_obj = self._upload_or_update_xlsx(drive_svc, pbp_xlsx_path, pbp_filename, sub_obj["id"])
+
+        folder_url = sub_obj.get("webViewLink", f"https://drive.google.com/drive/folders/{sub_obj['id']}")
+        box_url = box_obj.get("webViewLink", f"https://drive.google.com/file/d/{box_obj['id']}/view")
+        pbp_url = pbp_obj.get("webViewLink", f"https://drive.google.com/file/d/{pbp_obj['id']}/view")
+
+        return {
+            "published_to_drive": True,
+            "target_path": f"{root}/{sub}",
+            "folder_url": folder_url,
+            "box_file_url": box_url,
+            "pbp_file_url": pbp_url,
+            "message": f"Uploaded {box_filename} and {pbp_filename} to My Drive -> {root} -> {sub}.",
+        }
+
 
 def extract_google_api_error(exc: Exception) -> tuple[int, str]:
     """Map Google OAuth / Drive / Docs API exceptions into an actionable (http_status, detail_message)."""

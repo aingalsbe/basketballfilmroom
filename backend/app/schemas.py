@@ -1177,3 +1177,342 @@ class OpponentProfileDetailOut(BaseModel):
     games: list[OpponentProfileGameRow] = Field(default_factory=list)
 
 
+# ---------------------------------------------------------------------------
+# Live Game Watcher & Automated XLSX Stat Exporter Schemas
+# ---------------------------------------------------------------------------
+
+LivePbPEventName = Literal[
+    "Score 2",
+    "Attempt 2",
+    "Score 3",
+    "Attempt 3",
+    "Score FT",
+    "Free throw",
+    "Offensive Rebound",
+    "Defensive Rebound",
+    "Assist",
+    "Steal",
+    "Block",
+    "Turnover",
+    "Foul",
+    "Timeout",
+    "Coming in",
+    "Going out",
+]
+
+LiveTeamSide = Literal["our_team", "opponent"]
+
+LiveStateLabel = Literal[
+    "pre_game_warmup",
+    "tip_off_started",
+    "live_play",
+    "quarter_break",
+    "halftime_break",
+    "second_half_started",
+    "game_ended_final",
+    "stream_idle",
+]
+
+LiveChunkPhaseSignal = Literal[
+    "live_play",
+    "quarter_end",
+    "halftime_start",
+    "game_end_tied",
+    "game_end_final",
+]
+
+VALID_LIVE_SCOREBOARD_SIDES = {"our_team", "opponent"}
+
+
+class LiveStateCheckOutput(BaseModel):
+    """Tier A lightweight state-detector output (gemini_lite_model, 1 FPS) during warmups & halftime."""
+
+    game_state: LiveStateLabel = Field(
+        ...,
+        description=(
+            "Visual classification of this clip: 'pre_game_warmup' (shootaround/warmups/anthem/empty court before tip), "
+            "'tip_off_started' (referees in stripes at center circle tossing jump ball or immediate opening 5v5 possession), "
+            "'live_play' (active 5v5 officiated game play with 1 ball and refs), "
+            "'quarter_break' (short 1-min break between Q1-Q2 or Q3-Q4), "
+            "'halftime_break' (Q2 buzzer/halftime — INCLUDING boys shooting around, layup lines, or multiple basketballs on court!), "
+            "'second_half_started' (referees checking ball inbounds & 5v5 officiated Q3/2nd-half possession begins), "
+            "'game_ended_final' (Q4/OT final buzzer with handshake line, teams exiting floor, or scoreboard reading FINAL), "
+            "'stream_idle' (static graphic, black screen, or broadcast splash)."
+        ),
+    )
+    confidence: ConfidenceLevel = "medium"
+    transition_offset_sec: float = Field(
+        default=0.0,
+        description="Seconds from start of this clip when tip-off, 2nd-half start, or final buzzer occurs (0.0 if none).",
+    )
+    multiple_balls_or_shootaround: bool = Field(
+        default=False,
+        description="True if multiple basketballs, layup lines, or uncontested warmup shooting is visible.",
+    )
+    referees_officiating_5v5: bool = Field(
+        default=False,
+        description="True ONLY if striped referees are actively officiating a 5v5 live game possession with one ball.",
+    )
+    scoreboard_period: str = Field(
+        default="",
+        description="Readable period on scoreboard (e.g., '1', 'Q1', '2', 'HALF', '3', 'Q3', '4', 'OT', 'FINAL'), or empty string ''.",
+    )
+    scoreboard_clock: str = Field(
+        default="",
+        description="Readable game clock on scoreboard (e.g., '7:42', '0:00', '10:00'), or empty string ''.",
+    )
+    scoreboard_our_score: int | None = Field(default=None, description="Our team's visible score on scoreboard, or null.")
+    scoreboard_opp_score: int | None = Field(default=None, description="Opponent's visible score on scoreboard, or null.")
+    scoreboard_left_team: str = Field(
+        default="",
+        description="Which team is on the LEFT (or TOP) of scoreboard: 'our_team' or 'opponent', or empty string '' if unreadable.",
+    )
+    reason: str = Field(default="", description="Brief visual rationale (<= 18 words).")
+
+    @field_validator("scoreboard_left_team", mode="before")
+    @classmethod
+    def _normalize_left_team(cls, v: object) -> str:
+        s = str(v or "").strip().lower()
+        return s if s in VALID_LIVE_SCOREBOARD_SIDES else ""
+
+
+class LivePbPEvent(BaseModel):
+    """Single play-by-play event charted by Tier B Live Stat Tracker."""
+
+    offset_sec: float = Field(
+        default=0.0,
+        description="Seconds from the start of THIS clip when the event occurs.",
+    )
+    event: LivePbPEventName = Field(
+        ...,
+        description=(
+            "Exact PlayByPlay event label: 'Score 2' (made 2PT), 'Attempt 2' (MISSED 2PT), "
+            "'Score 3' (made 3PT), 'Attempt 3' (MISSED 3PT), 'Score FT' (made FT), 'Free throw' (MISSED FT), "
+            "'Offensive Rebound', 'Defensive Rebound', 'Assist', 'Steal', 'Block', 'Turnover', 'Foul', "
+            "'Timeout', 'Coming in', or 'Going out'."
+        ),
+    )
+    team_side: LiveTeamSide = Field(..., description="'our_team' or 'opponent'")
+    player_jersey: str = Field(
+        default="",
+        description=(
+            "Digits-only jersey number (e.g., '24', '2', '14') for our_team events whenever readable. "
+            "Leave empty '' for opponent team-level events or team rebounds/timeouts."
+        ),
+    )
+    jersey_color_seen: str = Field(default="", description="Observed jersey color of the player involved.")
+    period: int = Field(default=1, description="Quarter number: 1, 2, 3, 4, or 5 for OT.")
+    game_clock_remaining: str = Field(
+        default="",
+        description="On-screen countdown game clock M:SS when this event happened (e.g., '7:42'), or empty string '' if unreadable.",
+    )
+    confidence: ConfidenceLevel = "medium"
+    notes: str = Field(default="", description="Short play note (<= 10 words).")
+
+    @field_validator("period", mode="before")
+    @classmethod
+    def _normalize_period(cls, v: object) -> int:
+        if isinstance(v, int):
+            return max(1, min(6, v))
+        s = str(v or "1").strip().upper()
+        if "OT" in s:
+            return 5
+        digits = "".join(ch for ch in s if ch.isdigit())
+        if digits:
+            return max(1, min(6, int(digits[0])))
+        return 1
+
+
+class LiveChunkStatOutput(BaseModel):
+    """Tier B live stat-tracker output (gemini_flash_model, 2 FPS, HIGH res) for active game chunks."""
+
+    events: list[LivePbPEvent] = Field(default_factory=list)
+    active_lineup_jerseys: list[str] = Field(
+        default_factory=list,
+        description="Up to 5 digits-only jersey numbers of our_team players visibly on the court at the END of this clip.",
+    )
+    phase_signal: LiveChunkPhaseSignal = Field(
+        default="live_play",
+        description=(
+            "'live_play' during active game, 'quarter_end' if Q1 or Q3 ended, "
+            "'halftime_start' if Q2 ended / halftime began, "
+            "'game_end_tied' if Q4/OT buzzer sounded with tied score (going to OT), "
+            "'game_end_final' if Q4/OT ended with uneven score / handshake line / FINAL."
+        ),
+    )
+    current_period: int = Field(default=1, description="Current quarter at end of clip (1, 2, 3, 4, or 5 for OT).")
+    scoreboard_visible: bool = Field(default=False)
+    scoreboard_left_team: str = Field(
+        default="",
+        description="Which team is on the LEFT (or TOP) of scoreboard: 'our_team' or 'opponent', or empty string ''.",
+    )
+    scoreboard_start_our: int | None = Field(default=None)
+    scoreboard_start_opp: int | None = Field(default=None)
+    scoreboard_end_our: int | None = Field(default=None)
+    scoreboard_end_opp: int | None = Field(default=None)
+    game_clock_end: str = Field(
+        default="",
+        description="On-screen game clock remaining at END of clip (e.g. '4:15', '0:00'), or empty string ''.",
+    )
+    handshake_or_exit_visible: bool = Field(
+        default=False,
+        description="True ONLY if post-game handshake line or teams leaving court after final buzzer is clearly visible.",
+    )
+
+    @field_validator("scoreboard_left_team", mode="before")
+    @classmethod
+    def _normalize_left_team(cls, v: object) -> str:
+        s = str(v or "").strip().lower()
+        return s if s in VALID_LIVE_SCOREBOARD_SIDES else ""
+
+    @field_validator("current_period", mode="before")
+    @classmethod
+    def _normalize_period(cls, v: object) -> int:
+        if isinstance(v, int):
+            return max(1, min(6, v))
+        s = str(v or "1").strip().upper()
+        if "OT" in s:
+            return 5
+        digits = "".join(ch for ch in s if ch.isdigit())
+        if digits:
+            return max(1, min(6, int(digits[0])))
+        return 1
+
+
+class LiveStreamInspectRequest(BaseModel):
+    stream_url: str = Field(..., min_length=8)
+
+
+class LiveStreamInspectResponse(BaseModel):
+    stream_url: str
+    source_kind: str = "hudl_fan"  # hudl_fan | hudl_schedule | youtube_live | youtube_vod | hls | direct_mp4
+    title: str = ""
+    suggested_file_prefix: str = ""
+    game_date: str = ""
+    scheduled_start_at: str = ""  # ISO datetime if stream has a scheduled broadcast start time
+    status: str = ""
+    is_live: bool = False
+    is_upcoming: bool = False
+    duration_sec: float = 0.0
+    resolved_stream_url: str = ""
+    suggested_our_team: str = ""
+    suggested_opponent: str = ""
+    warning: str = ""
+
+
+class LiveGameCreate(BaseModel):
+    stream_url: str = Field(..., min_length=8)
+    title: str = Field(default="", max_length=240)
+    file_prefix: str = Field(default="", max_length=120)
+    game_date: str = Field(default="", max_length=32)
+    scheduled_start_at: str = Field(
+        default="",
+        max_length=64,
+        description="Optional scheduled tip-off datetime (ISO 'YYYY-MM-DDTHH:MM' in timezone_name, or ISO UTC with Z/offset). Leave blank to start immediately.",
+    )
+    our_team_name: str = Field(..., min_length=1, max_length=140)
+    our_jersey_color: str = Field(..., min_length=1, max_length=48)
+    opponent_name: str = Field(..., min_length=1, max_length=140)
+    opponent_jersey_color: str = Field(..., min_length=1, max_length=48)
+    quarter_length_min: int = Field(default=8, ge=4, le=20)
+    timezone_name: str = Field(default="America/Chicago", max_length=64)
+    starting_five: list[str] = Field(default_factory=list)
+    auto_upload_drive: bool = True
+
+
+class LiveGamePhaseOverrideRequest(BaseModel):
+    action: Literal["start_now", "mark_tipoff", "mark_halftime", "resume_play", "end_and_export", "stop"]
+    period: int | None = Field(default=None, ge=1, le=6)
+
+
+class LivePbPEventMutation(BaseModel):
+    event: LivePbPEventName
+    player: str = Field(default="", max_length=140)
+    team_side: LiveTeamSide = "our_team"
+    player_jersey: str = Field(default="", max_length=12)
+    period: int = Field(default=1, ge=1, le=6)
+    game_time: str = Field(default="0:00", max_length=16)
+    date_time: str = Field(default="", max_length=32)
+    notes: str = Field(default="", max_length=240)
+
+
+class LiveGameListItem(BaseModel):
+    id: str
+    title: str
+    file_prefix: str
+    game_date: str
+    scheduled_start_at: dt.datetime | None = None
+    source_kind: str
+    is_live_stream: bool
+    our_team_name: str
+    our_jersey_color: str
+    opponent_name: str
+    opponent_jersey_color: str
+    status: str
+    phase: str
+    current_period: int
+    our_score: int
+    opponent_score: int
+    chunks_processed: int
+    live_chunks_charted: int
+    ignored_warmup_chunks: int
+    estimated_cost_usd: float
+    execution_mode: str
+    box_xlsx_filename: str
+    pbp_xlsx_filename: str
+    drive_box_file_url: str
+    drive_pbp_file_url: str
+    created_at: dt.datetime
+
+    model_config = {"from_attributes": True}
+
+
+class LiveGameDetailOut(BaseModel):
+    id: str
+    title: str
+    file_prefix: str
+    game_date: str
+    scheduled_start_at: dt.datetime | None = None
+    stream_url: str
+    source_kind: str
+    resolved_stream_url: str
+    is_live_stream: bool
+    our_team_name: str
+    our_jersey_color: str
+    opponent_name: str
+    opponent_jersey_color: str
+    quarter_length_min: int
+    timezone_name: str
+    starting_five_json: list[str] | None = None
+    auto_upload_drive: bool
+    status: str
+    phase: str
+    current_period: int
+    our_score: int
+    opponent_score: int
+    scoreboard_left_team: str
+    chunks_processed: int
+    live_chunks_charted: int
+    ignored_warmup_chunks: int
+    estimated_cost_usd: float
+    execution_mode: str
+    tip_off_at: dt.datetime | None = None
+    ended_at: dt.datetime | None = None
+    status_message: str
+    error_message: str
+    events_json: list[dict] | None = None
+    active_lineup_json: list[str] | None = None
+    box_score_json: dict | None = None
+    box_xlsx_filename: str
+    pbp_xlsx_filename: str
+    drive_folder_url: str
+    drive_box_file_url: str
+    drive_pbp_file_url: str
+    drive_upload_error: str
+    created_at: dt.datetime
+    updated_at: dt.datetime
+
+    model_config = {"from_attributes": True}
+
+
+

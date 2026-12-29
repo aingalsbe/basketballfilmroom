@@ -18,6 +18,8 @@ dependencies = [
     "python-docx>=1.1.2",
     "pillow>=11.0.0",
     "google-cloud-storage>=2.18.0",
+    "openpyxl>=3.1.5",
+    "yt-dlp>=2025.1.0",
 ]
 
 [project.optional-dependencies]

@@ -741,4 +741,150 @@ export interface OpponentProfileDetail {
   games: OpponentProfileGameRow[];
 }
 
+// ---------------------------------------------------------------------------
+// Live Game Watcher & Automated XLSX Exporter Types
+// ---------------------------------------------------------------------------
+
+export type LivePbPEventName =
+  | 'Score 2'
+  | 'Attempt 2'
+  | 'Score 3'
+  | 'Attempt 3'
+  | 'Score FT'
+  | 'Free throw'
+  | 'Offensive Rebound'
+  | 'Defensive Rebound'
+  | 'Assist'
+  | 'Steal'
+  | 'Block'
+  | 'Turnover'
+  | 'Foul'
+  | 'Timeout'
+  | 'Coming in'
+  | 'Going out';
+
+export type LiveTeamSide = 'our_team' | 'opponent';
+
+export interface LiveStreamInspectResponse {
+  stream_url: string;
+  source_kind: string;
+  title: string;
+  suggested_file_prefix: string;
+  game_date: string;
+  scheduled_start_at: string;
+  status: string;
+  is_live: boolean;
+  is_upcoming: boolean;
+  duration_sec: number;
+  resolved_stream_url: string;
+  suggested_our_team: string;
+  suggested_opponent: string;
+  warning: string;
+}
+
+export interface LivePbPEventRecord {
+  event: LivePbPEventName;
+  player: string;
+  team: string;
+  team_side: LiveTeamSide;
+  player_jersey: string;
+  period: number;
+  game_time: string;
+  date_time: string;
+  stream_sec?: number;
+  confidence?: 'high' | 'medium' | 'low';
+  notes?: string;
+}
+
+export interface LiveGameBoxScore {
+  game_date: string;
+  start_time: string;
+  end_time: string;
+  our_team_name: string;
+  opponent_name: string;
+  our_score: number;
+  opponent_score: number;
+  headers: string[];
+  rows: string[][];
+  opponent_totals: Record<string, string>;
+  our_totals: Record<string, string>;
+  our_players: Record<string, string>[];
+}
+
+export interface LiveGameListItem {
+  id: string;
+  title: string;
+  file_prefix: string;
+  game_date: string;
+  scheduled_start_at: string | null;
+  source_kind: string;
+  is_live_stream: boolean;
+  our_team_name: string;
+  our_jersey_color: string;
+  opponent_name: string;
+  opponent_jersey_color: string;
+  status: string;
+  phase: string;
+  current_period: number;
+  our_score: number;
+  opponent_score: number;
+  chunks_processed: number;
+  live_chunks_charted: number;
+  ignored_warmup_chunks: number;
+  estimated_cost_usd: number;
+  execution_mode: string;
+  box_xlsx_filename: string;
+  pbp_xlsx_filename: string;
+  drive_box_file_url: string;
+  drive_pbp_file_url: string;
+  created_at: string;
+}
+
+export interface LiveGameDetail {
+  id: string;
+  title: string;
+  file_prefix: string;
+  game_date: string;
+  scheduled_start_at: string | null;
+  stream_url: string;
+  source_kind: string;
+  resolved_stream_url: string;
+  is_live_stream: boolean;
+  our_team_name: string;
+  our_jersey_color: string;
+  opponent_name: string;
+  opponent_jersey_color: string;
+  quarter_length_min: number;
+  timezone_name: string;
+  starting_five_json: string[] | null;
+  auto_upload_drive: boolean;
+  status: string;
+  phase: string;
+  current_period: number;
+  our_score: number;
+  opponent_score: number;
+  scoreboard_left_team: string;
+  chunks_processed: number;
+  live_chunks_charted: number;
+  ignored_warmup_chunks: number;
+  estimated_cost_usd: number;
+  execution_mode: string;
+  tip_off_at: string | null;
+  ended_at: string | null;
+  status_message: string;
+  error_message: string;
+  events_json: LivePbPEventRecord[] | null;
+  active_lineup_json: string[] | null;
+  box_score_json: LiveGameBoxScore | null;
+  box_xlsx_filename: string;
+  pbp_xlsx_filename: string;
+  drive_folder_url: string;
+  drive_box_file_url: string;
+  drive_pbp_file_url: string;
+  drive_upload_error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+
 
