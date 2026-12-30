@@ -257,6 +257,11 @@ _YOUTUBE_BOT_CHECK_MARKERS = (
     "cookies-from-browser",
     "use --cookies",
 )
+_YOUTUBE_FORMAT_ERR_MARKERS = (
+    "requested format is not available",
+    "no video formats found",
+    "only images are available",
+)
 _YOUTUBE_FALLBACK_CLIENTS: tuple[list[str], ...] = (
     ["tv"],
     ["android_vr"],
@@ -268,6 +273,11 @@ _YOUTUBE_FALLBACK_CLIENTS: tuple[list[str], ...] = (
 def _is_youtube_bot_error(exc: Exception) -> bool:
     msg = str(exc or "").lower()
     return any(marker in msg for marker in _YOUTUBE_BOT_CHECK_MARKERS)
+
+
+def _is_youtube_format_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(marker in msg for marker in _YOUTUBE_FORMAT_ERR_MARKERS)
 
 
 def _resolve_youtube_cookiefile() -> str | None:
@@ -293,14 +303,21 @@ def _resolve_youtube_cookiefile() -> str | None:
 
 
 def _run_yt_dlp_with_fallback(base_opts: dict, action: Callable, *, context_label: str):
-    """Run a yt-dlp operation with configured cookies and automatic player_client fallback on bot checks."""
+    """Run a yt-dlp operation with configured cookies, JS runtimes, and automatic player_client fallback."""
     import yt_dlp
 
     cookie_path = _resolve_youtube_cookiefile()
     attempts: list[tuple[str, dict]] = []
 
-    def _make_opts(player_clients: list[str] | None = None, use_cookies: bool = True) -> dict:
+    def _make_opts(
+        player_clients: list[str] | None = None,
+        use_cookies: bool = True,
+        drop_format: bool = False,
+    ) -> dict:
         opts = dict(base_opts)
+        opts.setdefault("js_runtimes", {"deno": {}, "node": {}})
+        if drop_format:
+            opts.pop("format", None)
         if use_cookies and cookie_path:
             opts["cookiefile"] = cookie_path
         if player_clients:
@@ -316,8 +333,11 @@ def _run_yt_dlp_with_fallback(base_opts: dict, action: Callable, *, context_labe
         attempts.append((",".join(clients), _make_opts(clients, use_cookies=True)))
     if cookie_path:
         attempts.append(("tv-no-cookies", _make_opts(["tv"], use_cookies=False)))
+    if base_opts.get("skip_download") and "format" in base_opts:
+        attempts.append(("metadata-no-format", _make_opts(None, use_cookies=True, drop_format=True)))
 
     last_bot_exc: Exception | None = None
+    last_retryable_exc: Exception | None = None
     for label, opts in attempts:
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -326,20 +346,28 @@ def _run_yt_dlp_with_fallback(base_opts: dict, action: Callable, *, context_labe
             if _is_youtube_bot_error(exc):
                 logger.warning("yt-dlp hit YouTube bot check (%s, client=%s): %s", context_label, label, exc)
                 last_bot_exc = exc
+                last_retryable_exc = exc
+                continue
+            if _is_youtube_format_error(exc):
+                logger.warning("yt-dlp format unavailable (%s, client=%s): %s", context_label, label, exc)
+                last_retryable_exc = exc
                 continue
             raise RuntimeError(f"{context_label}: {exc}") from exc
 
-    if cookie_path:
+    if last_bot_exc is not None and last_retryable_exc is last_bot_exc:
+        if cookie_path:
+            raise RuntimeError(
+                f"{context_label}: YouTube blocked this server with a bot-verification check even with the saved cookies file. "
+                "Your YouTube cookies may have expired — export a fresh cookies.txt from a logged-in browser and update it in "
+                "Settings → API & Workspace Connections."
+            ) from last_bot_exc
         raise RuntimeError(
-            f"{context_label}: YouTube blocked this server with a bot-verification check even with the saved cookies file. "
-            "Your YouTube cookies may have expired — export a fresh cookies.txt from a logged-in browser and update it in "
-            "Settings → API & Workspace Connections."
+            f"{context_label}: YouTube blocked this server's IP with a bot-verification check ('Sign in to confirm you're not a bot'). "
+            "Export your YouTube cookies.txt from a logged-in browser and paste or upload it in "
+            "Settings → API & Workspace Connections (or save it to ./data/youtube_cookies.txt), then retry."
         ) from last_bot_exc
-    raise RuntimeError(
-        f"{context_label}: YouTube blocked this server's IP with a bot-verification check ('Sign in to confirm you're not a bot'). "
-        "Export your YouTube cookies.txt from a logged-in browser and paste or upload it in "
-        "Settings → API & Workspace Connections (or save it to ./data/youtube_cookies.txt), then retry."
-    ) from last_bot_exc
+
+    raise RuntimeError(f"{context_label}: {last_retryable_exc}") from last_retryable_exc
 
 
 def _inspect_youtube_url(raw_url: str) -> LiveStreamInspectResponse:
@@ -349,7 +377,7 @@ def _inspect_youtube_url(raw_url: str) -> LiveStreamInspectResponse:
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
+        "format": "best[height<=720]/bestvideo[height<=720]+bestaudio/best/bestvideo+bestaudio",
         "socket_timeout": 15,
     }
     info = _run_yt_dlp_with_fallback(
@@ -467,7 +495,7 @@ def download_vod_video(stream_url: str, source_kind: str, dest_mp4: Path) -> Pat
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
-            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+            "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/bestvideo+bestaudio/best",
             "merge_output_format": "mp4",
             "outtmpl": out_tpl,
         }

@@ -3,9 +3,9 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Install FFmpeg (for Tier-1 Hudl MP4 window slicing + half-court cropping) & curl for healthchecks
+# Install FFmpeg (for Tier-1 Hudl MP4 window slicing + half-court cropping), Node.js (for yt-dlp YouTube EJS), & curl for healthchecks
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ffmpeg curl && \
+    apt-get install -y --no-install-recommends ffmpeg curl nodejs && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

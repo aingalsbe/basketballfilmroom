@@ -672,4 +672,45 @@ def test_live_game_adjust_jerseys():
             client.delete(f"/api/roster/{player_id}")
 
 
+def test_youtube_inspect_falls_back_on_format_unavailable(monkeypatch, tmp_path):
+    """When default YouTube client raises Requested format is not available, fallback retries and succeeds."""
+    import yt_dlp
+    from app.config import settings
+    from app.services.live_stream_capture import inspect_live_stream_url
+
+    monkeypatch.setattr(settings, "youtube_cookies_file", str(tmp_path / "missing_cookies.txt"))
+    seen_opts = []
+
+    class FakeFormatYDL:
+        def __init__(self, opts):
+            self.opts = opts
+            seen_opts.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            if "extractor_args" not in self.opts:
+                raise Exception("ERROR: [youtube] FZ8dYp9Tqtk: Requested format is not available. Use --list-formats for a list of available formats")
+            return {
+                "title": "Maranatha Basketball Replay",
+                "is_live": False,
+                "live_status": "was_live",
+                "duration": 3600,
+                "upload_date": "20261229",
+                "url": "https://cdn.example.com/replay.mp4",
+            }
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeFormatYDL)
+    res = inspect_live_stream_url("https://www.youtube.com/watch?v=FZ8dYp9Tqtk")
+    assert res.source_kind == "youtube_vod"
+    assert res.title == "Maranatha Basketball Replay"
+    assert seen_opts[0].get("js_runtimes") == {"deno": {}, "node": {}}
+    assert len(seen_opts) == 2
+
+
+
 
