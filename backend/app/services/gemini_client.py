@@ -650,6 +650,8 @@ class GeminiClient:
             reference_image_bytes,
         )
 
+    analyze_video_clip = analyze_video_window
+
     async def generate_structured(
         self,
         prompt: str,

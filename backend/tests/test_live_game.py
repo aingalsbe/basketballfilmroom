@@ -712,5 +712,72 @@ def test_youtube_inspect_falls_back_on_format_unavailable(monkeypatch, tmp_path)
     assert len(seen_opts) == 2
 
 
+async def test_process_single_chunk_calls_analyze_video_window(monkeypatch, tmp_path):
+    """Verify LiveGameWatcherEngine.process_single_chunk calls GeminiClient.analyze_video_window without AttributeError."""
+    import datetime as dt
+    from app.schemas import LiveChunkStatOutput, LivePbPEvent, LiveStateCheckOutput
+    from app.services.gemini_client import GeminiClient
+    from app.services.live_game_watcher import LiveGameStateMachine, LiveGameWatcherEngine
+    from app.services.live_stream_capture import CapturedChunk
+
+    client = GeminiClient()
+    calls = []
+
+    def fake_sync(video_path, prompt, response_schema, model, fps, media_resolution, thinking_level, reference_image_bytes):
+        calls.append(response_schema.__name__)
+        if response_schema is LiveStateCheckOutput:
+            return LiveStateCheckOutput(
+                game_state="tip_off_started",
+                referees_officiating_5v5=True,
+                multiple_balls_or_shootaround=False,
+                transition_offset_sec=2.0,
+            )
+        return LiveChunkStatOutput(
+            current_period=1,
+            events=[
+                LivePbPEvent(
+                    event="Score 2",
+                    team_side="our_team",
+                    player_jersey="12",
+                    offset_sec=10.0,
+                    game_clock_remaining="7:45",
+                )
+            ],
+            active_lineup_jerseys=["12"],
+        )
+
+    monkeypatch.setattr(client, "_generate_with_video_sync", fake_sync)
+    engine = LiveGameWatcherEngine(gemini=client)
+    sm = LiveGameStateMachine(our_team_name="Maranatha", opponent_name="Heritage")
+    chunk_file = tmp_path / "chunk_00000.mp4"
+    chunk_file.write_bytes(b"fake")
+    chunk = CapturedChunk(
+        index=0,
+        path=chunk_file,
+        started_at_utc=dt.datetime.now(dt.timezone.utc),
+        duration_sec=30.0,
+        stream_offset_sec=0.0,
+    )
+
+    events, lineup, cost = await engine.process_single_chunk(
+        chunk=chunk,
+        sm=sm,
+        our_team_name="Maranatha",
+        our_color="White",
+        opponent_name="Heritage",
+        opp_color="Navy",
+        roster_players=[{"game_jersey": "12", "full_name": "Jordan"}],
+        roster_by_jersey={"12": "Jordan"},
+        events=[],
+        active_lineup=["12"],
+        timezone_name="America/Chicago",
+    )
+    assert calls == ["LiveStateCheckOutput", "LiveChunkStatOutput"]
+    assert len(events) == 1
+    assert events[0]["player_jersey"] == "12"
+    assert cost > 0
+
+
+
 
 

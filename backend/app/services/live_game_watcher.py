@@ -630,7 +630,7 @@ class LiveGameWatcherEngine:
                 opp_color=opp_color,
                 scoreboard_left_team=sm.scoreboard_left_team,
             )
-            check: LiveStateCheckOutput = await self.gemini.analyze_video_clip(
+            check: LiveStateCheckOutput = await self.gemini.analyze_video_window(
                 video_path=chunk.path,
                 prompt=prompt_a,
                 response_schema=LiveStateCheckOutput,
@@ -659,7 +659,7 @@ class LiveGameWatcherEngine:
                 scoreboard_left_team=sm.scoreboard_left_team,
                 recent_events=events,
             )
-            stat_out: LiveChunkStatOutput = await self.gemini.analyze_video_clip(
+            stat_out: LiveChunkStatOutput = await self.gemini.analyze_video_window(
                 video_path=chunk.path,
                 prompt=prompt_b,
                 response_schema=LiveChunkStatOutput,
@@ -950,6 +950,7 @@ class LiveGameWatcherEngine:
             chunk_idx = 0
             vod_base_utc = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=total_dur)
 
+            consecutive_failures = 0
             while cursor < total_dur:
                 if _apply_pending_overrides():
                     break
@@ -989,8 +990,15 @@ class LiveGameWatcherEngine:
                         timezone_name=timezone_name,
                     )
                     estimated_cost += cost
+                    consecutive_failures = 0
                 except Exception as exc:
+                    consecutive_failures += 1
                     logger.warning("VOD chunk %d failed (continuing): %s", chunk_idx, exc)
+                    sm.status_message = f"Chunk {chunk_idx + 1} AI error ({type(exc).__name__}: {str(exc)[:120]}) — retrying…"
+                    if sm.chunks_processed == 0 and consecutive_failures >= 5:
+                        raise RuntimeError(
+                            f"Aborted VOD analysis after {consecutive_failures} consecutive chunk failures: {type(exc).__name__}: {exc}"
+                        ) from exc
                 finally:
                     chunk_path.unlink(missing_ok=True)
 
