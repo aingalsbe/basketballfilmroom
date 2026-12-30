@@ -502,3 +502,174 @@ def test_scheduled_live_game_sleeps_until_wake_window_and_supports_start_now(mon
         assert client.delete(f"/api/live-games/{gid}").status_code == 200
         assert client.delete(f"/api/live-games/{gid2}").status_code == 200
 
+
+def test_youtube_inspect_falls_back_on_bot_check(monkeypatch, tmp_path):
+    """When default YouTube client hits bot-check, _inspect_youtube_url retries with fallback player_client."""
+    import yt_dlp
+    from app.config import settings
+    from app.services.live_stream_capture import inspect_live_stream_url
+
+    monkeypatch.setattr(settings, "youtube_cookies_file", str(tmp_path / "missing_cookies.txt"))
+    seen_opts = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+            seen_opts.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            if "extractor_args" not in self.opts:
+                raise Exception("ERROR: [youtube] FZ8dYp9Tqtk: Sign in to confirm you’re not a bot.")
+            return {
+                "title": "Maranatha vs Heritage Christian Basketball",
+                "is_live": False,
+                "live_status": "was_live",
+                "duration": 5400,
+                "upload_date": "20261229",
+                "url": "https://cdn.example.com/stream.mp4",
+            }
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    res = inspect_live_stream_url("https://www.youtube.com/watch?v=FZ8dYp9Tqtk")
+    assert res.source_kind == "youtube_vod"
+    assert res.title == "Maranatha vs Heritage Christian Basketball"
+    assert len(seen_opts) == 2
+    assert seen_opts[1]["extractor_args"]["youtube"]["player_client"] == ["tv"]
+
+
+def test_youtube_inspect_uses_cookiefile_and_reports_actionable_error(monkeypatch, tmp_path):
+    """Configured youtube_cookies.txt is passed to yt-dlp, and total bot-check failure gives actionable guidance."""
+    import yt_dlp
+    from app.config import settings
+    from app.services.live_stream_capture import _inspect_youtube_url
+
+    cookies_file = tmp_path / "youtube_cookies.txt"
+    cookies_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\t123\n", encoding="utf-8")
+    monkeypatch.setattr(settings, "youtube_cookies_file", str(cookies_file))
+
+    seen_cookiefiles = []
+
+    class AlwaysBotFailYDL:
+        def __init__(self, opts):
+            seen_cookiefiles.append(opts.get("cookiefile"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            raise Exception("Sign in to confirm you're not a bot")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", AlwaysBotFailYDL)
+    try:
+        _inspect_youtube_url("https://www.youtube.com/watch?v=FZ8dYp9Tqtk")
+        assert False, "Expected RuntimeError"
+    except RuntimeError as exc:
+        assert "Settings" in str(exc)
+        assert "cookies" in str(exc).lower()
+    assert str(cookies_file) in seen_cookiefiles
+
+
+def test_settings_youtube_cookies_endpoints(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from app.config import settings
+    from app.main import app
+
+    cookies_file = tmp_path / "youtube_cookies.txt"
+    monkeypatch.setattr(settings, "youtube_cookies_file", str(cookies_file))
+
+    with TestClient(app) as client:
+        # Invalid payload rejected
+        bad = client.post("/api/settings/youtube-cookies", json={"cookies_txt": "not-a-cookie-file"})
+        assert bad.status_code == 400
+
+        # Valid Netscape cookies saved
+        ok = client.post(
+            "/api/settings/youtube-cookies",
+            json={"cookies_txt": ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["youtube_cookies_configured"] is True
+        assert ok.json()["youtube_cookies_count"] == 1
+        assert cookies_file.exists()
+
+        # GET /api/settings reflects configured cookies
+        st = client.get("/api/settings")
+        assert st.status_code == 200
+        assert st.json()["youtube_cookies_configured"] is True
+
+        # DELETE clears cookies
+        cleared = client.delete("/api/settings/youtube-cookies")
+        assert cleared.status_code == 200
+        assert cleared.json()["youtube_cookies_configured"] is False
+        assert not cookies_file.exists()
+
+
+def test_live_game_adjust_jerseys():
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        p = client.post(
+            "/api/roster",
+            json={"full_name": "Jordan Tester", "game_jersey": "12", "position": "G"},
+        )
+        assert p.status_code == 201
+        player_id = p.json()["id"]
+
+        try:
+            g = client.post(
+                "/api/live-games",
+                json={
+                    "stream_url": "https://example.com/live.m3u8",
+                    "our_team_name": "Maranatha",
+                    "our_jersey_color": "White",
+                    "opponent_name": "Heritage",
+                    "opponent_jersey_color": "Navy",
+                    "scheduled_start_at": "2027-02-01T19:00",
+                    "starting_five": ["12"],
+                    "auto_upload_drive": False,
+                },
+            )
+            assert g.status_code == 201
+            gid = g.json()["id"]
+
+            ev = client.post(
+                f"/api/live-games/{gid}/events",
+                json={
+                    "event": "Score 3",
+                    "team_side": "our_team",
+                    "player_jersey": "12",
+                    "period": 1,
+                    "game_time": "6:30",
+                },
+            )
+            assert ev.status_code == 200
+
+            upd = client.patch(
+                f"/api/live-games/{gid}/jerseys",
+                json={"updates": [{"player_id": player_id, "game_jersey": "24"}]},
+            )
+            assert upd.status_code == 200
+            data = upd.json()
+            assert data["starting_five_json"] == ["24"]
+            assert data["events_json"][0]["player_jersey"] == "24"
+            assert "24" in data["events_json"][0]["player"]
+
+            roster = client.get("/api/roster").json()
+            matched = [r for r in roster if r["id"] == player_id]
+            assert matched and matched[0]["game_jersey"] == "24"
+            assert client.delete(f"/api/live-games/{gid}").status_code == 200
+        finally:
+            client.delete(f"/api/roster/{player_id}")
+
+
+

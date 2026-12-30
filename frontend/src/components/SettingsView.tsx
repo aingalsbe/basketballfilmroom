@@ -36,6 +36,8 @@ function GeneralSettingsForm({
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [oauthError, setOauthError] = useState('');
+  const [cookiesText, setCookiesText] = useState('');
+  const [savingCookies, setSavingCookies] = useState(false);
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -69,6 +71,46 @@ function GeneralSettingsForm({
       window.location.href = auth_url;
     } catch (e) {
       setOauthError(e instanceof Error ? e.message : 'Unable to start Google OAuth flow.');
+    }
+  }
+
+  async function handleSaveCookies() {
+    if (!cookiesText.trim()) return;
+    setSavingCookies(true);
+    try {
+      const res = await api.saveYouTubeCookies(cookiesText);
+      setCookiesText('');
+      pushToast(`Saved ${res.youtube_cookies_count} YouTube cookies for stream inspection.`, 'success');
+      onRefresh();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not save YouTube cookies.', 'error');
+    } finally {
+      setSavingCookies(false);
+    }
+  }
+
+  async function handleClearCookies() {
+    setSavingCookies(true);
+    try {
+      await api.clearYouTubeCookies();
+      setCookiesText('');
+      pushToast('Cleared saved YouTube cookies.', 'success');
+      onRefresh();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not clear YouTube cookies.', 'error');
+    } finally {
+      setSavingCookies(false);
+    }
+  }
+
+  async function handleCookiesFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setCookiesText(text);
+    } catch {
+      pushToast('Could not read selected cookies file.', 'error');
     }
   }
 
@@ -280,6 +322,59 @@ function GeneralSettingsForm({
               </button>
             </div>
             {oauthError && <p style={{ color: 'var(--danger-text)', fontSize: 12.5, margin: '8px 0 0' }}>{oauthError}</p>}
+          </div>
+
+          <div className="stat-cell" style={{ padding: 16 }}>
+            <div className="stat-cell-label">YouTube Stream Cookies (yt-dlp Bot Check)</div>
+            <div style={{ marginTop: 6, fontWeight: 700, fontSize: 15 }}>
+              {settings?.youtube_cookies_configured
+                ? `Configured (${settings.youtube_cookies_count ?? 0} cookies loaded)`
+                : 'Not Configured (Using Cookie-Free Fallback)'}
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 4 }}>
+              Cloud server IPs often trigger YouTube&apos;s &ldquo;Sign in to confirm you&apos;re not a bot&rdquo; check. Export Netscape{' '}
+              <code>cookies.txt</code> from a logged-in browser and paste or upload it here.
+            </div>
+            <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <input
+                id="input-youtube-cookies-file"
+                type="file"
+                accept=".txt,text/plain"
+                onChange={handleCookiesFileUpload}
+                style={{ fontSize: 12 }}
+              />
+              <textarea
+                id="textarea-youtube-cookies"
+                className="input mono"
+                rows={3}
+                placeholder="# Netscape HTTP Cookie File&#10;.youtube.com&#9;TRUE&#9;/&#9;TRUE&#9;..."
+                value={cookiesText}
+                onChange={(e) => setCookiesText(e.target.value)}
+                style={{ fontSize: 11.5, resize: 'vertical' }}
+              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  id="btn-save-youtube-cookies"
+                  type="button"
+                  className="btn btn-dark btn-sm"
+                  disabled={savingCookies || !cookiesText.trim()}
+                  onClick={handleSaveCookies}
+                >
+                  {savingCookies ? 'Saving…' : 'Save Cookies'}
+                </button>
+                {settings?.youtube_cookies_configured && (
+                  <button
+                    id="btn-clear-youtube-cookies"
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={savingCookies}
+                    onClick={handleClearCookies}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </section>

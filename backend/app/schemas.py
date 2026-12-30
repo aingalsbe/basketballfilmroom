@@ -1425,6 +1425,15 @@ class LiveGamePhaseOverrideRequest(BaseModel):
     period: int | None = Field(default=None, ge=1, le=6)
 
 
+class LiveGameJerseyUpdateItem(BaseModel):
+    player_id: str
+    game_jersey: str = Field(..., min_length=1, max_length=12)
+
+
+class LiveGameJerseysUpdateRequest(BaseModel):
+    updates: list[LiveGameJerseyUpdateItem] = Field(..., min_length=1)
+
+
 class LivePbPEventMutation(BaseModel):
     event: LivePbPEventName
     player: str = Field(default="", max_length=140)

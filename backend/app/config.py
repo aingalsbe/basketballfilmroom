@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     live_max_runtime_minutes: int = 210
     live_wake_lead_minutes: int = 10
     local_timezone: str = "America/Chicago"
+    youtube_cookies_file: str = "./data/youtube_cookies.txt"
 
     # Google Workspace OAuth 2.0
     google_client_id: str = ""

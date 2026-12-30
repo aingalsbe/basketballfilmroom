@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
+from app.config import settings
 from app.schemas import LiveStreamInspectResponse
 from app.services.gcs_storage import validate_public_url
 from app.services.hudl_stream import (
@@ -249,10 +250,100 @@ def _inspect_hudl_schedule_url(raw_url: str) -> LiveStreamInspectResponse:
     )
 
 
-def _inspect_youtube_url(raw_url: str) -> LiveStreamInspectResponse:
-    """Resolve a YouTube Live stream or standard YouTube VOD video via yt-dlp."""
+_YOUTUBE_BOT_CHECK_MARKERS = (
+    "confirm you're not a bot",
+    "confirm you’re not a bot",
+    "sign in to confirm",
+    "cookies-from-browser",
+    "use --cookies",
+)
+_YOUTUBE_FALLBACK_CLIENTS: tuple[list[str], ...] = (
+    ["tv"],
+    ["android_vr"],
+    ["ios"],
+    ["mweb"],
+)
+
+
+def _is_youtube_bot_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(marker in msg for marker in _YOUTUBE_BOT_CHECK_MARKERS)
+
+
+def _resolve_youtube_cookiefile() -> str | None:
+    """Return path to a non-empty Netscape cookies.txt file for yt-dlp if configured/present."""
+    candidates: list[Path] = []
+    configured = (settings.youtube_cookies_file or "").strip()
+    if configured:
+        candidates.append(Path(configured))
+    candidates.extend([Path("./data/youtube_cookies.txt"), Path("/app/data/youtube_cookies.txt")])
+
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return str(path)
+        except OSError:
+            continue
+    return None
+
+
+def _run_yt_dlp_with_fallback(base_opts: dict, action: Callable, *, context_label: str):
+    """Run a yt-dlp operation with configured cookies and automatic player_client fallback on bot checks."""
     import yt_dlp
 
+    cookie_path = _resolve_youtube_cookiefile()
+    attempts: list[tuple[str, dict]] = []
+
+    def _make_opts(player_clients: list[str] | None = None, use_cookies: bool = True) -> dict:
+        opts = dict(base_opts)
+        if use_cookies and cookie_path:
+            opts["cookiefile"] = cookie_path
+        if player_clients:
+            existing_args = dict(opts.get("extractor_args") or {})
+            yt_args = dict(existing_args.get("youtube") or {})
+            yt_args["player_client"] = player_clients
+            existing_args["youtube"] = yt_args
+            opts["extractor_args"] = existing_args
+        return opts
+
+    attempts.append(("default", _make_opts(None, use_cookies=True)))
+    for clients in _YOUTUBE_FALLBACK_CLIENTS:
+        attempts.append((",".join(clients), _make_opts(clients, use_cookies=True)))
+    if cookie_path:
+        attempts.append(("tv-no-cookies", _make_opts(["tv"], use_cookies=False)))
+
+    last_bot_exc: Exception | None = None
+    for label, opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return action(ydl)
+        except Exception as exc:
+            if _is_youtube_bot_error(exc):
+                logger.warning("yt-dlp hit YouTube bot check (%s, client=%s): %s", context_label, label, exc)
+                last_bot_exc = exc
+                continue
+            raise RuntimeError(f"{context_label}: {exc}") from exc
+
+    if cookie_path:
+        raise RuntimeError(
+            f"{context_label}: YouTube blocked this server with a bot-verification check even with the saved cookies file. "
+            "Your YouTube cookies may have expired — export a fresh cookies.txt from a logged-in browser and update it in "
+            "Settings → API & Workspace Connections."
+        ) from last_bot_exc
+    raise RuntimeError(
+        f"{context_label}: YouTube blocked this server's IP with a bot-verification check ('Sign in to confirm you're not a bot'). "
+        "Export your YouTube cookies.txt from a logged-in browser and paste or upload it in "
+        "Settings → API & Workspace Connections (or save it to ./data/youtube_cookies.txt), then retry."
+    ) from last_bot_exc
+
+
+def _inspect_youtube_url(raw_url: str) -> LiveStreamInspectResponse:
+    """Resolve a YouTube Live stream or standard YouTube VOD video via yt-dlp."""
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -261,11 +352,11 @@ def _inspect_youtube_url(raw_url: str) -> LiveStreamInspectResponse:
         "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
         "socket_timeout": 15,
     }
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(raw_url, download=False)
-    except Exception as exc:
-        raise RuntimeError(f"Could not inspect YouTube video/stream via yt-dlp: {exc}") from exc
+    info = _run_yt_dlp_with_fallback(
+        ydl_opts,
+        lambda ydl: ydl.extract_info(raw_url, download=False),
+        context_label="Could not inspect YouTube video/stream via yt-dlp",
+    )
 
     if not isinstance(info, dict):
         raise RuntimeError("YouTube inspection returned empty metadata.")
@@ -371,8 +462,6 @@ def download_vod_video(stream_url: str, source_kind: str, dest_mp4: Path) -> Pat
     dest_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     if source_kind == "youtube_vod" or is_youtube_url(stream_url):
-        import yt_dlp
-
         out_tpl = str(dest_mp4.with_suffix(".%(ext)s"))
         ydl_opts = {
             "quiet": True,
@@ -382,8 +471,11 @@ def download_vod_video(stream_url: str, source_kind: str, dest_mp4: Path) -> Pat
             "merge_output_format": "mp4",
             "outtmpl": out_tpl,
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([stream_url])
+        _run_yt_dlp_with_fallback(
+            ydl_opts,
+            lambda ydl: ydl.download([stream_url]),
+            context_label="Could not download YouTube video via yt-dlp",
+        )
         if dest_mp4.exists() and dest_mp4.stat().st_size > 0:
             return dest_mp4
         # Find whatever extension yt-dlp wrote and remux to mp4

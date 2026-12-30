@@ -209,6 +209,16 @@ export const api = {
       body: JSON.stringify({ session_type, total_active_minutes, active_player_count }),
     }),
   getGoogleAuthUrl: () => request<{ auth_url: string }>('/api/settings/google/auth-url'),
+  saveYouTubeCookies: (cookies_txt: string) =>
+    request<{ youtube_cookies_configured: boolean; youtube_cookies_count: number }>('/api/settings/youtube-cookies', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cookies_txt }),
+    }),
+  clearYouTubeCookies: () =>
+    request<{ youtube_cookies_configured: boolean; youtube_cookies_count: number }>('/api/settings/youtube-cookies', {
+      method: 'DELETE',
+    }),
 
   // Roster
   listRoster: () => request<Player[]>('/api/roster'),
@@ -604,6 +614,12 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, period }),
+    }),
+  updateLiveGameJerseys: (gameId: string, updates: Array<{ player_id: string; game_jersey: string }>) =>
+    request<LiveGameDetail>(`/api/live-games/${gameId}/jerseys`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ updates }),
     }),
   addLiveGameEvent: (
     gameId: string,

@@ -21,6 +21,7 @@ from app.models import AppSetting, LiveGameSession, Player
 from app.schemas import (
     LiveGameCreate,
     LiveGameDetailOut,
+    LiveGameJerseysUpdateRequest,
     LiveGameListItem,
     LiveGamePhaseOverrideRequest,
     LivePbPEventMutation,
@@ -46,6 +47,7 @@ router = APIRouter(prefix="/api/live-games", tags=["live-games"])
 
 # In-process override queues for actively running live watcher sessions
 _PHASE_OVERRIDE_QUEUES: dict[str, deque[tuple[str, int | None]]] = defaultdict(deque)
+_JERSEY_REMAP_QUEUES: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
 _ACTIVE_WATCHER_IDS: set[str] = set()
 
 
@@ -157,6 +159,12 @@ async def _run_live_game_worker(game_id: str) -> None:
             return q.popleft()
         return None
 
+    def _pop_jersey_remap() -> dict[str, Any] | None:
+        q = _JERSEY_REMAP_QUEUES.get(game_id)
+        if q:
+            return q.popleft()
+        return None
+
     engine = LiveGameWatcherEngine()
     try:
         await engine.run_session(
@@ -179,6 +187,7 @@ async def _run_live_game_worker(game_id: str) -> None:
             work_dir=work_dir,
             on_update=_on_update,
             pop_override=_pop_override,
+            pop_jersey_remap=_pop_jersey_remap,
         )
     except Exception as exc:
         logger.exception("Live game watcher failed for %s", game_id)
@@ -192,6 +201,7 @@ async def _run_live_game_worker(game_id: str) -> None:
     finally:
         _ACTIVE_WATCHER_IDS.discard(game_id)
         _PHASE_OVERRIDE_QUEUES.pop(game_id, None)
+        _JERSEY_REMAP_QUEUES.pop(game_id, None)
 
 
 def _as_utc(value: dt.datetime | None) -> dt.datetime | None:
@@ -627,6 +637,65 @@ async def publish_live_game_to_drive(game_id: str, db: Session = Depends(get_db)
     game.drive_upload_error = "" if res.get("published_to_drive") else res.get("message", "")
     db.commit()
     return res
+
+
+@router.patch("/{game_id}/jerseys", response_model=LiveGameDetailOut)
+def update_live_game_jerseys(
+    game_id: str,
+    payload: LiveGameJerseysUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    game = db.get(LiveGameSession, game_id)
+    if not game:
+        raise HTTPException(status_code=404, detail="Live game session not found.")
+
+    remap: dict[str, str] = {}
+    name_by_jersey: dict[str, str] = {}
+    for item in payload.updates:
+        player = db.get(Player, item.player_id)
+        if not player:
+            raise HTTPException(status_code=404, detail=f"Player {item.player_id} not found.")
+        old_j = normalize_jersey_number(player.game_jersey)
+        new_j = normalize_jersey_number(item.game_jersey.lstrip("#").strip())
+        if not new_j:
+            raise HTTPException(status_code=400, detail=f"Invalid jersey number for {player.full_name}.")
+        if old_j and old_j != new_j:
+            remap[old_j] = new_j
+        player.game_jersey = new_j
+        name_by_jersey[new_j] = player.full_name
+
+    if remap:
+        if game.starting_five_json:
+            game.starting_five_json = [remap.get(normalize_jersey_number(j), j) for j in game.starting_five_json]
+        if game.active_lineup_json:
+            game.active_lineup_json = [remap.get(normalize_jersey_number(j), j) for j in game.active_lineup_json]
+
+        updated_events = []
+        for ev in list(game.events_json or []):
+            ev_copy = dict(ev)
+            if ev_copy.get("team_side") == "our_team":
+                oj = normalize_jersey_number(str(ev_copy.get("player_jersey") or ""))
+                if oj in remap:
+                    nj = remap[oj]
+                    ev_copy["player_jersey"] = nj
+                    ev_copy["player"] = format_player_label(nj, name_by_jersey.get(nj, ""), game.our_team_name)
+            updated_events.append(ev_copy)
+        game.events_json = updated_events
+
+    db.flush()
+    _recompute_box_and_xlsx(game, db)
+    db.commit()
+    db.refresh(game)
+
+    if game_id in _ACTIVE_WATCHER_IDS:
+        _JERSEY_REMAP_QUEUES[game_id].append(
+            {
+                "remap": remap,
+                "roster_players": _load_active_roster_dicts(db),
+            }
+        )
+
+    return game
 
 
 @router.delete("/{game_id}")

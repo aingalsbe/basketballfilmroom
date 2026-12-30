@@ -301,6 +301,8 @@ export interface AppSettings {
   gcs_bucket_name?: string;
   google_oauth_configured: boolean;
   google_connected: boolean;
+  youtube_cookies_configured?: boolean;
+  youtube_cookies_count?: number;
 }
 
 export interface CostEstimate {

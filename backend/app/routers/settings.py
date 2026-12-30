@@ -43,6 +43,27 @@ def _get_all_settings(db: Session) -> dict[str, str]:
     return data
 
 
+class YouTubeCookiesPayload(BaseModel):
+    cookies_txt: str
+
+
+def _youtube_cookies_status() -> tuple[bool, int]:
+    from app.services.live_stream_capture import _resolve_youtube_cookiefile
+
+    cookie_path = _resolve_youtube_cookiefile()
+    if not cookie_path:
+        return False, 0
+    try:
+        lines = [
+            ln.strip()
+            for ln in Path(cookie_path).read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        return len(lines) > 0, len(lines)
+    except OSError:
+        return False, 0
+
+
 @router.get("")
 def get_settings(db: Session = Depends(get_db)):
     data = _get_all_settings(db)
@@ -50,6 +71,7 @@ def get_settings(db: Session = Depends(get_db)):
     style = data.get("report_style", "clipboard").strip().lower()
     if style not in ("clipboard", "detailed"):
         style = "clipboard"
+    yt_cookies_ok, yt_cookies_count = _youtube_cookies_status()
     return {
         **data,
         "report_style": style,
@@ -64,6 +86,8 @@ def get_settings(db: Session = Depends(get_db)):
         "gcs_bucket_name": settings.gcs_bucket_name.strip(),
         "google_oauth_configured": bool(settings.google_client_id and settings.google_client_secret),
         "google_connected": pub.is_connected(),
+        "youtube_cookies_configured": yt_cookies_ok,
+        "youtube_cookies_count": yt_cookies_count,
     }
 
 
@@ -182,3 +206,50 @@ def google_oauth_callback(
 
     target = settings.frontend_url.rstrip("/")
     return RedirectResponse(url=f"{target}/?google=connected")
+
+
+@router.post("/youtube-cookies")
+def save_youtube_cookies(payload: YouTubeCookiesPayload):
+    raw = (payload.cookies_txt or "").replace("\r\n", "\n").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Paste or upload a non-empty Netscape cookies.txt file.")
+
+    cookie_lines = [
+        ln.strip()
+        for ln in raw.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not cookie_lines or not any("\t" in ln for ln in cookie_lines):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid cookies.txt format. Export Netscape HTTP Cookie File format (tab-separated columns) from your browser.",
+        )
+
+    cookie_path = Path((settings.youtube_cookies_file or "./data/youtube_cookies.txt").strip())
+    cookie_path.parent.mkdir(parents=True, exist_ok=True)
+    header = "" if raw.startswith("# Netscape HTTP Cookie File") else "# Netscape HTTP Cookie File\n"
+    cookie_path.write_text(f"{header}{raw}\n", encoding="utf-8")
+    return {
+        "youtube_cookies_configured": True,
+        "youtube_cookies_count": len(cookie_lines),
+    }
+
+
+@router.delete("/youtube-cookies")
+def delete_youtube_cookies():
+    from app.services.live_stream_capture import _resolve_youtube_cookiefile
+
+    for p in [
+        Path((settings.youtube_cookies_file or "./data/youtube_cookies.txt").strip()),
+        Path("./data/youtube_cookies.txt"),
+        Path("/app/data/youtube_cookies.txt"),
+    ]:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    still_ok, count = _youtube_cookies_status()
+    return {
+        "youtube_cookies_configured": still_ok,
+        "youtube_cookies_count": count,
+    }

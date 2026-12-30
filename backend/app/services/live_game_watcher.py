@@ -724,13 +724,17 @@ class LiveGameWatcherEngine:
         work_dir: Path,
         on_update: Callable[[dict[str, Any]], None],
         pop_override: Callable[[], tuple[str, int | None] | None],
+        pop_jersey_remap: Callable[[], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """Full end-to-end live (or VOD) watch session lifecycle."""
-        roster_by_jersey = {
-            normalize_jersey_number(str(p.get("game_jersey") or "")): str(p.get("full_name") or "").strip()
-            for p in roster_players
-            if p.get("game_jersey")
-        }
+        def _build_roster_map(players_list: list[dict[str, Any]]) -> dict[str, str]:
+            return {
+                normalize_jersey_number(str(p.get("game_jersey") or "")): str(p.get("full_name") or "").strip()
+                for p in players_list
+                if p.get("game_jersey")
+            }
+
+        roster_by_jersey = _build_roster_map(roster_players)
         sm = LiveGameStateMachine(
             our_team_name=our_team_name,
             opponent_name=opponent_name,
@@ -779,7 +783,29 @@ class LiveGameWatcherEngine:
             return payload
 
         def _apply_pending_overrides() -> bool:
-            """Apply any queued coach override. Returns True if session should exit main loop."""
+            """Apply any queued coach override or jersey remap. Returns True if session should exit main loop."""
+            nonlocal roster_by_jersey
+            while pop_jersey_remap is not None:
+                jr = pop_jersey_remap()
+                if not jr:
+                    break
+                remap = jr.get("remap") or {}
+                new_roster = jr.get("roster_players")
+                if isinstance(new_roster, list):
+                    roster_players[:] = new_roster
+                    roster_by_jersey = _build_roster_map(roster_players)
+                if remap:
+                    starting_five[:] = [remap.get(j, j) for j in starting_five]
+                    active_lineup[:] = [remap.get(j, j) for j in active_lineup]
+                    for ev in events:
+                        if ev.get("team_side") == "our_team":
+                            oj = normalize_jersey_number(str(ev.get("player_jersey") or ""))
+                            if oj in remap:
+                                nj = remap[oj]
+                                ev["player_jersey"] = nj
+                                ev["player"] = format_player_label(nj, roster_by_jersey.get(nj, ""), our_team_name)
+                _sync_db(status="finalizing" if sm.phase == "FINALIZING" else ("stopped" if sm.phase == "STOPPED" else "watching"))
+
             while True:
                 ov = pop_override()
                 if not ov:

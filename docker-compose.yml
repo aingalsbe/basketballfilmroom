@@ -12,6 +12,7 @@ services:
       - DATABASE_URL=sqlite:////app/data/courtiq.db
       - STORAGE_DIR=/app/data/storage
       - GOOGLE_TOKEN_FILE=/app/data/google_token.json
+      - YOUTUBE_COOKIES_FILE=/app/data/youtube_cookies.txt
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:8080}
       - GOOGLE_REDIRECT_URI=${GOOGLE_REDIRECT_URI:-http://localhost:8080/api/settings/google/callback}
     volumes:

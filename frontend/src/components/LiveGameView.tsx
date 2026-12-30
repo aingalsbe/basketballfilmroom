@@ -164,6 +164,11 @@ export function LiveGameView({
   const [newEvGameTime, setNewEvGameTime] = useState('0:00');
   const [savingEvent, setSavingEvent] = useState(false);
 
+  // Inline Jersey Number Editor State (shared for setup & active live game)
+  const [editingJerseys, setEditingJerseys] = useState(false);
+  const [jerseyDrafts, setJerseyDrafts] = useState<Record<string, string>>({});
+  const [savingJerseys, setSavingJerseys] = useState(false);
+
   const detail = selectedGameId && detailState?.id === selectedGameId ? detailState : null;
   const loadingDetail = Boolean(selectedGameId && !detail);
 
@@ -249,6 +254,74 @@ export function LiveGameView({
       }
       return [...prev, jersey];
     });
+  }
+
+  function openJerseyEditor() {
+    const drafts: Record<string, string> = {};
+    for (const p of activeRoster) {
+      drafts[p.id] = p.game_jersey;
+    }
+    setJerseyDrafts(drafts);
+    setEditingJerseys(true);
+  }
+
+  function getChangedJerseys(): Array<{ player: Player; nextJersey: string }> {
+    const changes: Array<{ player: Player; nextJersey: string }> = [];
+    for (const p of activeRoster) {
+      const next = (jerseyDrafts[p.id] ?? p.game_jersey).replace(/^#/, '').trim();
+      if (next && next !== p.game_jersey.trim()) {
+        changes.push({ player: p, nextJersey: next });
+      }
+    }
+    return changes;
+  }
+
+  async function handleSaveSetupJerseys() {
+    const changes = getChangedJerseys();
+    if (changes.length === 0) {
+      setEditingJerseys(false);
+      return;
+    }
+    setSavingJerseys(true);
+    try {
+      const remap: Record<string, string> = {};
+      for (const { player, nextJersey } of changes) {
+        await api.updatePlayer(player.id, { game_jersey: nextJersey });
+        remap[player.game_jersey] = nextJersey;
+      }
+      setStartingFive((prev) => prev.map((j) => remap[j] ?? j));
+      await onGamesUpdated();
+      setEditingJerseys(false);
+      pushToast(`Updated ${changes.length} jersey number${changes.length > 1 ? 's' : ''}.`, 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to update jersey numbers.', 'error');
+    } finally {
+      setSavingJerseys(false);
+    }
+  }
+
+  async function handleSaveLiveJerseys() {
+    if (!detail) return;
+    const changes = getChangedJerseys();
+    if (changes.length === 0) {
+      setEditingJerseys(false);
+      return;
+    }
+    setSavingJerseys(true);
+    try {
+      const updated = await api.updateLiveGameJerseys(
+        detail.id,
+        changes.map(({ player, nextJersey }) => ({ player_id: player.id, game_jersey: nextJersey })),
+      );
+      setDetailState(updated);
+      await onGamesUpdated();
+      setEditingJerseys(false);
+      pushToast(`Updated ${changes.length} jersey number${changes.length > 1 ? 's' : ''} & refreshed box score.`, 'success');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to update live game jerseys.', 'error');
+    } finally {
+      setSavingJerseys(false);
+    }
   }
 
   async function handleLaunchLiveWatch(e: React.FormEvent) {
@@ -658,14 +731,83 @@ export function LiveGameView({
 
         {/* Live Box Score Preview (Matches BoxScore.xlsx) */}
         <section className="panel" style={{ padding: 20 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
             <div>
               <h3 style={{ margin: 0 }}>Box Score ({detail.box_xlsx_filename})</h3>
               <p className="muted" style={{ margin: '2px 0 0', fontSize: 12 }}>
                 Exact 42-column XLSX schema · Tip: {box?.start_time || '—'} · End: {box?.end_time || '—'}
               </p>
             </div>
+            {activeRoster.length > 0 && (
+              <button
+                id="btn-live-adjust-jerseys"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => (editingJerseys ? setEditingJerseys(false) : openJerseyEditor())}
+              >
+                {editingJerseys ? 'Close Jersey Editor' : 'Adjust Jerseys'}
+              </button>
+            )}
           </div>
+
+          {editingJerseys && activeRoster.length > 0 && (
+            <div
+              style={{
+                marginBottom: 14,
+                padding: 12,
+                borderRadius: 10,
+                background: '#F8FAFC',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 8 }}>
+                Adjust Our Jersey Numbers (updates roster, live watcher &amp; existing events)
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 8 }}>
+                {activeRoster.map((p) => (
+                  <label
+                    key={p.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '6px 10px',
+                      borderRadius: 8,
+                      background: '#fff',
+                      border: '1px solid var(--border)',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {p.full_name}
+                    </span>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={jerseyDrafts[p.id] ?? p.game_jersey}
+                      onChange={(e) => setJerseyDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                      style={{ width: 58, padding: '4px 6px', textAlign: 'center', fontWeight: 700 }}
+                    />
+                  </label>
+                ))}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+                <button type="button" className="btn btn-sm" onClick={() => setEditingJerseys(false)} disabled={savingJerseys}>
+                  Cancel
+                </button>
+                <button
+                  id="btn-save-live-jerseys"
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={savingJerseys}
+                  onClick={() => void handleSaveLiveJerseys()}
+                >
+                  {savingJerseys ? 'Saving…' : 'Save & Refresh Box Score'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {box && box.rows.length > 0 ? (
             <div style={{ overflowX: 'auto' }}>
@@ -1064,9 +1206,77 @@ export function LiveGameView({
           {/* Optional Starting 5 Picker from Roster */}
           {activeRoster.length > 0 && (
             <div>
-              <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>
-                Starting 5 (Optional — improves Minutes &amp; +/- from opening tip, {startingFive.length}/5 selected)
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  Starting 5 (Optional — improves Minutes &amp; +/- from opening tip, {startingFive.length}/5 selected)
+                </div>
+                <button
+                  id="btn-setup-adjust-jerseys"
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => (editingJerseys ? setEditingJerseys(false) : openJerseyEditor())}
+                >
+                  {editingJerseys ? 'Close Jersey Editor' : 'Adjust Jerseys'}
+                </button>
               </div>
+              {editingJerseys && (
+                <div
+                  style={{
+                    marginBottom: 10,
+                    padding: 12,
+                    borderRadius: 10,
+                    background: '#F8FAFC',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 8 }}>
+                    Adjust Our Jersey Numbers for This Game
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 8 }}>
+                    {activeRoster.map((p) => (
+                      <label
+                        key={p.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          padding: '6px 10px',
+                          borderRadius: 8,
+                          background: '#fff',
+                          border: '1px solid var(--border)',
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {p.full_name}
+                        </span>
+                        <input
+                          type="text"
+                          className="input mono"
+                          value={jerseyDrafts[p.id] ?? p.game_jersey}
+                          onChange={(e) => setJerseyDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                          style={{ width: 58, padding: '4px 6px', textAlign: 'center', fontWeight: 700 }}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+                    <button type="button" className="btn btn-sm" onClick={() => setEditingJerseys(false)} disabled={savingJerseys}>
+                      Cancel
+                    </button>
+                    <button
+                      id="btn-save-setup-jerseys"
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={savingJerseys}
+                      onClick={() => void handleSaveSetupJerseys()}
+                    >
+                      {savingJerseys ? 'Saving…' : 'Save Jerseys'}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                 {activeRoster.map((p) => {
                   const selected = startingFive.includes(p.game_jersey);
