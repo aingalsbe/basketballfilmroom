@@ -318,6 +318,7 @@ def _run_yt_dlp_with_fallback(base_opts: dict, action: Callable, *, context_labe
         opts.setdefault("js_runtimes", {"deno": {}, "node": {}})
         if drop_format:
             opts.pop("format", None)
+            opts["ignore_no_formats_error"] = True
         if use_cookies and cookie_path:
             opts["cookiefile"] = cookie_path
         if player_clients:
