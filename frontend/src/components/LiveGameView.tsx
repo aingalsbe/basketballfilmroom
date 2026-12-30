@@ -59,6 +59,7 @@ const ALL_PBP_EVENTS: LivePbPEventName[] = [
 const PHASE_META: Record<string, { label: string; tone: string }> = {
   SCHEDULED: { label: 'Scheduled (Sleeping)', tone: '#1E3A8A' },
   WAITING_FOR_STREAM: { label: 'Waiting for Stream', tone: '#64748B' },
+  DOWNLOADING_VOD: { label: 'Downloading Video', tone: '#0284C7' },
   PRE_GAME_WARMUP: { label: 'Pre-Game Warmups (Ignored)', tone: '#D97706' },
   LIVE_Q1: { label: 'Q1 Live', tone: '#0D9488' },
   BREAK_Q1_Q2: { label: 'End of Q1 Break', tone: '#64748B' },

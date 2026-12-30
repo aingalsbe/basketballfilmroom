@@ -486,12 +486,44 @@ def inspect_live_stream_url(raw_url: str) -> LiveStreamInspectResponse:
     )
 
 
-def download_vod_video(stream_url: str, source_kind: str, dest_mp4: Path) -> Path:
+def download_vod_video(
+    stream_url: str,
+    source_kind: str,
+    dest_mp4: Path,
+    on_progress: Callable[[str], None] | None = None,
+) -> Path:
     """Download a recorded YouTube VOD or Hudl/HLS VOD to a clean local MP4 for sequential chunk analysis."""
     dest_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     if source_kind == "youtube_vod" or is_youtube_url(stream_url):
+        import time
+
         out_tpl = str(dest_mp4.with_suffix(".%(ext)s"))
+        last_emit = [0.0]
+
+        def _progress_hook(d: dict) -> None:
+            if not on_progress:
+                return
+            status = d.get("status")
+            if status == "downloading":
+                now = time.monotonic()
+                if now - last_emit[0] < 2.0:
+                    return
+                last_emit[0] = now
+                downloaded = float(d.get("downloaded_bytes") or 0)
+                total = float(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+                speed = float(d.get("speed") or 0)
+                dl_mb = downloaded / (1024 * 1024)
+                if total > 0:
+                    tot_mb = total / (1024 * 1024)
+                    pct = min(100, int(round((downloaded / total) * 100)))
+                    spd_str = f" @ {speed / (1024 * 1024):.1f} MB/s" if speed > 0 else ""
+                    on_progress(f"Downloading recorded YouTube video… {pct}% ({dl_mb:.0f} / {tot_mb:.0f} MB{spd_str})")
+                else:
+                    on_progress(f"Downloading recorded YouTube video… {dl_mb:.1f} MB")
+            elif status == "finished":
+                on_progress("Download complete — finalizing MP4 before Tip-Off scan…")
+
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
@@ -500,6 +532,8 @@ def download_vod_video(stream_url: str, source_kind: str, dest_mp4: Path) -> Pat
             "merge_output_format": "mp4",
             "outtmpl": out_tpl,
         }
+        if on_progress:
+            ydl_opts["progress_hooks"] = [_progress_hook]
         _run_yt_dlp_with_fallback(
             ydl_opts,
             lambda ydl: ydl.download([stream_url]),

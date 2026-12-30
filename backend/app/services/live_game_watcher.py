@@ -920,13 +920,20 @@ class LiveGameWatcherEngine:
                     sm.status_message = "Broadcast stream ended — finalizing BoxScore & PlayByPlay XLSX…"
         else:
             # Recorded VOD mode (YouTube video or archived Hudl broadcast) through the exact same state machine!
+            sm.phase = "DOWNLOADING_VOD"
             sm.status_message = "Downloading recorded video for automated Tip-Off → Final analysis…"
             _sync_db(status="watching")
+
+            def _on_dl_progress(msg: str) -> None:
+                sm.status_message = msg
+                _sync_db(status="watching")
+
             vod_mp4 = await asyncio.to_thread(
                 download_vod_video,
                 resolved_stream_url if source_kind not in ("youtube_vod",) else stream_url,
                 source_kind,
                 work_dir / "source_vod.mp4",
+                _on_dl_progress,
             )
             meta = await asyncio.to_thread(probe_video_metadata, vod_mp4)
             total_dur = float(meta.get("duration_sec") or 0.0)
