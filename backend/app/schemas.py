@@ -476,6 +476,7 @@ class SessionListItem(BaseModel):
     progress_pct: int
     execution_mode: str
     estimated_cost_usd: float
+    cost_incomplete: bool = False
     overall_team_grade: str = ""
     drive_folder_url: str = ""
     created_at: dt.datetime
@@ -500,6 +501,7 @@ class SessionDetailOut(BaseModel):
     error_message: str
     execution_mode: str
     estimated_cost_usd: float
+    cost_incomplete: bool = False
     official_stats_json: dict | None
     team_summary_json: dict | None
     drive_folder_id: str
@@ -1466,6 +1468,7 @@ class LiveGameListItem(BaseModel):
     live_chunks_charted: int
     ignored_warmup_chunks: int
     estimated_cost_usd: float
+    cost_incomplete: bool = False
     execution_mode: str
     box_xlsx_filename: str
     pbp_xlsx_filename: str
@@ -1504,6 +1507,7 @@ class LiveGameDetailOut(BaseModel):
     live_chunks_charted: int
     ignored_warmup_chunks: int
     estimated_cost_usd: float
+    cost_incomplete: bool = False
     execution_mode: str
     tip_off_at: dt.datetime | None = None
     ended_at: dt.datetime | None = None

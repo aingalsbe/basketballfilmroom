@@ -14,6 +14,7 @@ from app.models import AppSetting
 from app.schemas import CostEstimateRequest, CostEstimateResponse
 from app.services.google_workspace import GOOGLE_SCOPES, GoogleWorkspacePublisher
 from app.services.media_prep import estimate_tier1_cost
+from app.services.pricing import pricing_table_payload
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -105,6 +106,18 @@ def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
             db.add(AppSetting(key=k, value=str_val))
     db.commit()
     return get_settings(db)
+
+
+@router.get("/pricing")
+def get_pricing_table():
+    """Serve the central Gemini price and video-token table used by UI estimates."""
+    payload = pricing_table_payload()
+    payload["flash_model"] = settings.gemini_flash_model
+    payload["pro_model"] = settings.gemini_pro_model
+    payload["lite_model"] = settings.gemini_lite_model
+    payload["video_fps"] = settings.gemini_video_fps
+    payload["video_resolution"] = settings.gemini_video_resolution
+    return payload
 
 
 @router.post("/estimate-cost", response_model=CostEstimateResponse)

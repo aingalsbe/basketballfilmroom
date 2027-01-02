@@ -7,6 +7,7 @@ import datetime as dt
 import logging
 import re
 import shutil
+import threading
 import uuid
 from pathlib import Path
 
@@ -50,6 +51,7 @@ from app.services.gcs_storage import (
     validate_public_url,
 )
 from app.services.google_workspace import GoogleWorkspacePublisher, extract_google_api_error
+from app.services.job_claim import claim_scout_run
 from app.services.hudl_stream import capture_hudl_stream_to_mp4, inspect_hudl_stream
 from app.services.media_prep import parse_timestamp_to_seconds, probe_video_metadata
 from app.services.opponent_scout import (
@@ -73,6 +75,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/opponent-scouts", tags=["opponent-scouts"])
 
 _CANCELLED_SCOUT_IDS: set[str] = set()
+_ACTIVE_SCOUT_IDS: set[str] = set()
+_SCOUT_START_LOCK = threading.Lock()
 
 
 def _to_scout_detail(scout: OpponentScout) -> OpponentScoutDetailOut:
@@ -591,6 +595,19 @@ def _is_scout_cancelled(scout_id: str) -> bool:
 
 
 async def _execute_opponent_scout_job(scout_id: str) -> None:
+    with _SCOUT_START_LOCK:
+        if scout_id in _ACTIVE_SCOUT_IDS:
+            logger.warning("Refusing duplicate opponent-scout worker for %s", scout_id)
+            return
+        _ACTIVE_SCOUT_IDS.add(scout_id)
+    try:
+        await _execute_opponent_scout_job_inner(scout_id)
+    finally:
+        with _SCOUT_START_LOCK:
+            _ACTIVE_SCOUT_IDS.discard(scout_id)
+
+
+async def _execute_opponent_scout_job_inner(scout_id: str) -> None:
     """Background worker: resolves & captures Hudl Fan stream if needed, then runs Stages 1–3 Opponent Scout."""
     with SessionLocal() as db:
         scout = db.get(OpponentScout, scout_id)
@@ -603,8 +620,8 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
             with SessionLocal() as p_db:
                 row = p_db.get(OpponentScout, scout_id)
                 if row and row.status != "cancelled":
-                    row.status = stage
-                    row.progress_pct = pct
+                    row.status = "synthesizing" if stage == "ready" else stage
+                    row.progress_pct = 99 if stage == "ready" else pct
                     row.status_message = msg
                     p_db.commit()
 
@@ -785,6 +802,9 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 cancel_check=lambda: _is_scout_cancelled(scout_id),
                 on_progress=_on_progress,
             )
+            pipeline.gemini.log_job_usage("opponent_scout", scout_id)
+            if pipeline.gemini.cost_incomplete:
+                logger.warning("Opponent scout %s finished with incomplete Gemini cost metadata", scout_id)
 
             if (
                 result.gemini_file_uri
@@ -832,6 +852,8 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
             db.commit()
         except Exception as exc:
             logger.exception("Opponent Scout pipeline failed for %s", scout_id)
+            if "pipeline" in locals():
+                pipeline.gemini.log_job_usage("opponent_scout", scout_id)
             scout.status = "failed"
             scout.error_message = f"{type(exc).__name__}: {exc}"
             scout.status_message = "Opponent Scout failed."
@@ -855,11 +877,9 @@ def run_opponent_scout(
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
     _CANCELLED_SCOUT_IDS.discard(scout_id)
-    scout.status = "queued"
-    scout.progress_pct = 3
-    scout.status_message = "Queued for Opponent Scout film analysis…"
-    scout.error_message = ""
-    db.commit()
+    if scout_id in _ACTIVE_SCOUT_IDS or not claim_scout_run(db, scout_id):
+        db.refresh(scout)
+        raise HTTPException(status_code=409, detail=f"Opponent Scout is '{scout.status}' and cannot be started again yet.")
     db.refresh(scout)
     background_tasks.add_task(_run_scout_sync_wrapper, scout_id)
     return _to_scout_detail(scout)

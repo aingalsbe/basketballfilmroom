@@ -69,6 +69,13 @@ def test_validate_public_url_blocks_ssrf_targets(bad_url: str):
         validate_public_url(bad_url)
 
 
+def test_validate_public_url_blocks_hostname_resolving_to_private_ip():
+    with pytest.raises(ValueError, match="private or restricted"):
+        validate_public_url("https://internal.courtiq.test/secret.mp4")
+    with pytest.raises(ValueError, match="private or restricted"):
+        validate_public_url("https://metadata.internal.test/latest/meta-data/")
+
+
 def test_gcs_uri_helpers():
     bucket, blob = parse_gcs_uri("gs://my-team-bucket/courtiq/sessions/abc/game.mp4")
     assert bucket == "my-team-bucket"

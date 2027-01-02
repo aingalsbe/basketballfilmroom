@@ -38,6 +38,13 @@ from app.services.live_stream_capture import (
     slice_vod_chunk,
 )
 from app.services.media_prep import probe_video_metadata
+from app.services.pricing import (
+    ESTIMATE_LIVE_TIER_A_OUTPUT_TOKENS,
+    ESTIMATE_LIVE_TIER_A_PROMPT_TOKENS,
+    ESTIMATE_LIVE_TIER_B_OUTPUT_TOKENS,
+    ESTIMATE_LIVE_TIER_B_PROMPT_TOKENS,
+    estimate_video_call_usd,
+)
 from app.services.opponent_scout_profiles import normalize_jersey_number
 
 logger = logging.getLogger(__name__)
@@ -497,6 +504,27 @@ class LiveGameWatcherEngine:
     def __init__(self, gemini: GeminiClient | None = None) -> None:
         self.gemini = gemini or GeminiClient()
 
+    def _chunk_call_cost(
+        self,
+        *,
+        model: str,
+        duration_sec: float,
+        fps: float,
+        resolution: str,
+        prompt_tokens: int,
+        output_tokens: int,
+    ) -> float:
+        if getattr(self.gemini, "last_call_had_usage", False):
+            return float(getattr(self.gemini, "last_call_cost_usd", 0.0) or 0.0)
+        return estimate_video_call_usd(
+            model=model,
+            duration_sec=duration_sec,
+            fps=fps,
+            resolution=resolution,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+        )
+
     def _build_canonical_events_from_chunk(
         self,
         *,
@@ -639,7 +667,14 @@ class LiveGameWatcherEngine:
                 media_resolution="LOW",
                 thinking_level="LOW",
             )
-            added_cost += 0.0018
+            added_cost += self._chunk_call_cost(
+                model=settings.gemini_lite_model,
+                duration_sec=chunk.duration_sec,
+                fps=1.0,
+                resolution="LOW",
+                prompt_tokens=ESTIMATE_LIVE_TIER_A_PROMPT_TOKENS,
+                output_tokens=ESTIMATE_LIVE_TIER_A_OUTPUT_TOKENS,
+            )
             just_went_live = sm.process_state_check(check, chunk.started_at_utc, chunk.duration_sec)
             if just_went_live:
                 should_run_tier_b = True
@@ -668,7 +703,14 @@ class LiveGameWatcherEngine:
                 media_resolution=settings.gemini_video_resolution,
                 thinking_level=settings.gemini_watcher_thinking,
             )
-            added_cost += 0.022
+            added_cost += self._chunk_call_cost(
+                model=settings.gemini_flash_model,
+                duration_sec=chunk.duration_sec,
+                fps=settings.gemini_video_fps,
+                resolution=settings.gemini_video_resolution,
+                prompt_tokens=ESTIMATE_LIVE_TIER_B_PROMPT_TOKENS,
+                output_tokens=ESTIMATE_LIVE_TIER_B_OUTPUT_TOKENS,
+            )
             new_events, active_lineup = self._build_canonical_events_from_chunk(
                 out=stat_out,
                 chunk=chunk,
@@ -725,6 +767,7 @@ class LiveGameWatcherEngine:
         on_update: Callable[[dict[str, Any]], None],
         pop_override: Callable[[], tuple[str, int | None] | None],
         pop_jersey_remap: Callable[[], dict[str, Any] | None] | None = None,
+        resume: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Full end-to-end live (or VOD) watch session lifecycle."""
         def _build_roster_map(players_list: list[dict[str, Any]]) -> dict[str, str]:
@@ -735,14 +778,39 @@ class LiveGameWatcherEngine:
             }
 
         roster_by_jersey = _build_roster_map(roster_players)
+        resume = resume or {}
         sm = LiveGameStateMachine(
             our_team_name=our_team_name,
             opponent_name=opponent_name,
             quarter_length_min=quarter_length_min,
         )
-        events: list[dict[str, Any]] = []
-        active_lineup: list[str] = [normalize_jersey_number(j) for j in starting_five if normalize_jersey_number(j)][:5]
-        estimated_cost = 0.0
+        events: list[dict[str, Any]] = list(resume.get("events") or [])
+        saved_lineup = [normalize_jersey_number(j) for j in (resume.get("active_lineup") or []) if normalize_jersey_number(j)]
+        active_lineup: list[str] = saved_lineup[:5] or [
+            normalize_jersey_number(j) for j in starting_five if normalize_jersey_number(j)
+        ][:5]
+        estimated_cost = float(resume.get("estimated_cost_usd") or 0.0)
+        prior_cost = estimated_cost
+        cost_incomplete = bool(resume.get("cost_incomplete"))
+        resume_phase = str(resume.get("phase") or "").strip()
+        if resume_phase and resume_phase not in {"INTERRUPTED", "WAITING_FOR_STREAM", ""}:
+            sm.phase = resume_phase
+        if resume.get("current_period"):
+            sm.current_period = int(resume.get("current_period") or 1)
+        sm.our_score = int(resume.get("our_score") or 0)
+        sm.opponent_score = int(resume.get("opponent_score") or 0)
+        sm.scoreboard_left_team = str(resume.get("scoreboard_left_team") or "")
+        sm.chunks_processed = int(resume.get("chunks_processed") or 0)
+        sm.live_chunks_charted = int(resume.get("live_chunks_charted") or 0)
+        sm.ignored_warmup_chunks = int(resume.get("ignored_warmup_chunks") or 0)
+        sm.tip_off_at = resume.get("tip_off_at")
+        sm.ended_at = resume.get("ended_at")
+        checkpoint = resume.get("checkpoint") if isinstance(resume.get("checkpoint"), dict) else {}
+        sm.halftime_chunks_seen = int(checkpoint.get("halftime_chunks_seen") or 0)
+        sm.final_confirm_chunks = int(checkpoint.get("final_confirm_chunks") or 0)
+        sm.quarter_elapsed_sec = int(checkpoint.get("quarter_elapsed_sec") or 0)
+        if events or sm.chunks_processed:
+            sm.status_message = "Resuming from saved plays after interruption…"
 
         def _sync_db(status: str = "watching", extra: dict[str, Any] | None = None) -> dict[str, Any]:
             start_hm = format_local_time_hm(sm.tip_off_at, timezone_name)
@@ -770,6 +838,12 @@ class LiveGameWatcherEngine:
                 "live_chunks_charted": sm.live_chunks_charted,
                 "ignored_warmup_chunks": sm.ignored_warmup_chunks,
                 "estimated_cost_usd": round(estimated_cost, 4),
+                "cost_incomplete": cost_incomplete or bool(getattr(self.gemini, "cost_incomplete", False)),
+                "checkpoint_json": {
+                    "halftime_chunks_seen": sm.halftime_chunks_seen,
+                    "final_confirm_chunks": sm.final_confirm_chunks,
+                    "quarter_elapsed_sec": sm.quarter_elapsed_sec,
+                },
                 "tip_off_at": sm.tip_off_at,
                 "ended_at": sm.ended_at,
                 "status_message": sm.status_message,
@@ -817,6 +891,29 @@ class LiveGameWatcherEngine:
 
         # ---- Demo Mode when Gemini API / Vertex AI is not configured ----
         if not self.gemini.is_live:
+            self.gemini.log_job_usage("live_game", game_id)
+            if events:
+                sm.status_message = "Resumed saved demo/partial plays after interruption."
+                if sm.phase in {"", "INTERRUPTED", "WAITING_FOR_STREAM", "PRE_GAME_WARMUP"} and sm.live_chunks_charted:
+                    sm.phase = "FINALIZING"
+                return await self._finalize_and_export(
+                    sm=sm,
+                    our_team_name=our_team_name,
+                    opponent_name=opponent_name,
+                    file_prefix=file_prefix,
+                    game_date=game_date,
+                    quarter_length_min=quarter_length_min,
+                    timezone_name=timezone_name,
+                    roster_players=roster_players,
+                    starting_five=starting_five,
+                    active_lineup=active_lineup,
+                    events=events,
+                    estimated_cost=estimated_cost,
+                    cost_incomplete=cost_incomplete,
+                    auto_upload_drive=auto_upload_drive,
+                    work_dir=work_dir,
+                    on_update=on_update,
+                )
             return await self._run_demo_session(
                 sm=sm,
                 our_team_name=our_team_name,
@@ -838,8 +935,11 @@ class LiveGameWatcherEngine:
         started_wall = dt.datetime.now(dt.timezone.utc)
         max_runtime_sec = max(30, settings.live_max_runtime_minutes) * 60
 
-        sm.phase = "WAITING_FOR_STREAM"
-        sm.status_message = "Connecting to broadcast stream…"
+        if not (events or sm.chunks_processed):
+            sm.phase = "WAITING_FOR_STREAM"
+            sm.status_message = "Connecting to broadcast stream…"
+        else:
+            sm.status_message = "Resuming saved plays — reconnecting to the broadcast from the current moment…"
         _sync_db(status="watching", extra={"execution_mode": "live"})
 
         def _refresh_url() -> str:
@@ -865,8 +965,13 @@ class LiveGameWatcherEngine:
                     logger.debug("Scheduled stream poll failed: %s", exc)
 
             if active_media_url and not sm.is_terminal():
-                sm.phase = "PRE_GAME_WARMUP"
-                sm.status_message = "Connected to live stream — watching for Tip-Off (ignoring pre-game warmups)…"
+                if not sm.is_live_phase() and sm.phase not in BREAK_OR_WARMUP_PHASES:
+                    sm.phase = "PRE_GAME_WARMUP"
+                if sm.is_live_phase() or events:
+                    sm.status_message = "Reconnected — continuing from saved plays. Footage during the outage may be missing."
+                else:
+                    sm.phase = "PRE_GAME_WARMUP"
+                    sm.status_message = "Connected to live stream — watching for Tip-Off (ignoring pre-game warmups)…"
                 _sync_db(status="watching", extra={"resolved_stream_url": active_media_url})
 
                 segmenter = LiveStreamSegmenter(
@@ -940,14 +1045,19 @@ class LiveGameWatcherEngine:
             if total_dur <= 0:
                 raise RuntimeError("Could not determine duration of downloaded video.")
 
-            sm.phase = "PRE_GAME_WARMUP"
-            sm.status_message = f"Video ready ({round(total_dur / 60.0, 1)} min) — scanning for Tip-Off…"
-            _sync_db(status="watching")
-
             step_sec = float(max(20, settings.live_chunk_seconds))
             overlap_sec = 4.0
-            cursor = 0.0
-            chunk_idx = 0
+            resume_chunks = int(sm.chunks_processed or 0)
+            cursor = min(total_dur, resume_chunks * step_sec)
+            chunk_idx = resume_chunks
+            if resume_chunks:
+                sm.status_message = (
+                    f"Video ready ({round(total_dur / 60.0, 1)} min) — resuming from saved chunk {resume_chunks}…"
+                )
+            else:
+                sm.phase = "PRE_GAME_WARMUP"
+                sm.status_message = f"Video ready ({round(total_dur / 60.0, 1)} min) — scanning for Tip-Off…"
+            _sync_db(status="watching")
             vod_base_utc = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=total_dur)
 
             consecutive_failures = 0
@@ -1015,6 +1125,10 @@ class LiveGameWatcherEngine:
                 sm.status_message = "Finished video — finalizing BoxScore & PlayByPlay XLSX…"
 
         # ---- Finalization: Export XLSX & Auto-Upload to My Drive -> Basketball -> Game Statistics ----
+        if getattr(self.gemini, "usage_calls", 0) or getattr(self.gemini, "cost_incomplete", False):
+            estimated_cost = prior_cost + float(self.gemini.total_cost_usd)
+            cost_incomplete = cost_incomplete or bool(self.gemini.cost_incomplete)
+        self.gemini.log_job_usage("live_game", game_id)
         if sm.phase == "STOPPED":
             return _sync_db(status="stopped")
 
@@ -1031,6 +1145,7 @@ class LiveGameWatcherEngine:
             active_lineup=active_lineup,
             events=events,
             estimated_cost=estimated_cost,
+            cost_incomplete=cost_incomplete,
             auto_upload_drive=auto_upload_drive,
             work_dir=work_dir,
             on_update=on_update,
@@ -1054,6 +1169,7 @@ class LiveGameWatcherEngine:
         auto_upload_drive: bool,
         work_dir: Path,
         on_update: Callable[[dict[str, Any]], None],
+        cost_incomplete: bool = False,
     ) -> dict[str, Any]:
         now_utc = dt.datetime.now(dt.timezone.utc)
         sm.tip_off_at = sm.tip_off_at or now_utc
@@ -1131,6 +1247,7 @@ class LiveGameWatcherEngine:
             "live_chunks_charted": sm.live_chunks_charted,
             "ignored_warmup_chunks": sm.ignored_warmup_chunks,
             "estimated_cost_usd": round(estimated_cost, 4),
+            "cost_incomplete": bool(cost_incomplete or getattr(self.gemini, "cost_incomplete", False)),
             "tip_off_at": sm.tip_off_at,
             "ended_at": sm.ended_at,
             "status_message": sm.status_message,

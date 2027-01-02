@@ -132,12 +132,14 @@ class FilmSession(Base):
     official_stats_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # Swarm execution status
-    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | slicing | watching | verifying | grading | synthesizing | ready | failed
+    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | slicing | watching | verifying | grading | synthesizing | ready | failed | interrupted
     progress_pct: Mapped[int] = mapped_column(Integer, default=0)
     status_message: Mapped[str] = mapped_column(Text, default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
     execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
     estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_incomplete: Mapped[bool] = mapped_column(Boolean, default=False)
+    has_billed_cost: Mapped[bool] = mapped_column(Boolean, default=False)
 
     # Stage 2/4 artifacts
     verified_events_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
@@ -252,7 +254,7 @@ class OpponentScout(Base):
     gemini_file_expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Pipeline execution state
-    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | fetching_stream | watching | aggregating | synthesizing | ready | failed | cancelled
+    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | fetching_stream | watching | aggregating | synthesizing | ready | failed | cancelled | interrupted
     progress_pct: Mapped[int] = mapped_column(Integer, default=0)
     status_message: Mapped[str] = mapped_column(Text, default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
@@ -317,7 +319,7 @@ class LiveGameSession(Base):
     auto_upload_drive: Mapped[bool] = mapped_column(Boolean, default=True)
 
     # Live state machine & telemetry
-    status: Mapped[str] = mapped_column(String(32), default="queued")  # queued | watching | finalizing | completed | stopped | failed
+    status: Mapped[str] = mapped_column(String(32), default="queued")  # queued | watching | finalizing | completed | stopped | failed | interrupted
     phase: Mapped[str] = mapped_column(String(32), default="WAITING_FOR_STREAM")
     current_period: Mapped[int] = mapped_column(Integer, default=1)
     our_score: Mapped[int] = mapped_column(Integer, default=0)
@@ -327,6 +329,7 @@ class LiveGameSession(Base):
     live_chunks_charted: Mapped[int] = mapped_column(Integer, default=0)
     ignored_warmup_chunks: Mapped[int] = mapped_column(Integer, default=0)
     estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_incomplete: Mapped[bool] = mapped_column(Boolean, default=False)
     execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
 
     # Wall-clock Scheduled Tip-Off, actual Tip-Off, and Final Buzzer timestamps (UTC stored, formatted in timezone_name)

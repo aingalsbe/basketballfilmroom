@@ -99,6 +99,7 @@ export function OpponentScoutView({
   const [pendingDeleteScout, setPendingDeleteScout] = useState<OpponentScoutListItem | null>(null);
   const [deletingScout, setDeletingScout] = useState(false);
   const [confirmDeleteVideo, setConfirmDeleteVideo] = useState(false);
+  const [confirmRetry, setConfirmRetry] = useState(false);
   const [deletingVideo, setDeletingVideo] = useState(false);
 
   // Reusable Scout Focus Library
@@ -254,11 +255,21 @@ export function OpponentScoutView({
     }
   }
 
+  function rerunConfirmMessage(): string {
+    if (!detail) return '';
+    const canResume = Boolean(detail.events_json && detail.events_json.length && !detail.report_json);
+    if (canResume) {
+      return 'Retry keeps the saved scout events and continues from that checkpoint. Remaining windows will be billed. Continue?';
+    }
+    return 'Retry will reprocess this opponent film from the start and bill again. The previous report stays until the new run finishes. Continue?';
+  }
+
   async function handleRerun() {
     if (!detail) return;
     setDetailError('');
     await api.runOpponentScout(detail.id);
-    pushToast('Re-running Opponent Scout…', 'info');
+    setConfirmRetry(false);
+    pushToast(detail.status === 'interrupted' ? 'Retrying Opponent Scout…' : 'Re-running Opponent Scout…', 'info');
     await refreshDetail(detail.id);
   }
 
@@ -430,6 +441,7 @@ export function OpponentScoutView({
     }
 
     const isRunning = RUNNING_STATUSES.includes(detail.status);
+    const isInterrupted = detail.status === 'interrupted';
     const report = detail.report_json;
     const teamA = report?.team_a;
     const teamB = report?.team_b;
@@ -526,6 +538,15 @@ export function OpponentScoutView({
     return (
       <div>
         <ConfirmDialog
+          open={confirmRetry}
+          title={detail?.status === 'interrupted' ? 'Retry Opponent Scout?' : 'Re-Run Opponent Scout?'}
+          message={rerunConfirmMessage()}
+          confirmLabel={detail?.status === 'interrupted' ? 'Retry' : 'Re-Run'}
+          danger={false}
+          onConfirm={() => void handleRerun()}
+          onCancel={() => setConfirmRetry(false)}
+        />
+        <ConfirmDialog
           open={confirmDeleteVideo}
           title="Delete Stored Video?"
           message="This removes the uploaded MP4 from server/GCS storage to save space. Your scouting report, stats, and Play-by-Play log stay intact."
@@ -593,8 +614,8 @@ export function OpponentScoutView({
               <button type="button" className="btn btn-secondary" onClick={openEditFocuses} disabled={isRunning}>
                 <SlidersHorizontal size={15} /> Edit Focuses
               </button>
-              <button type="button" className="btn btn-secondary" onClick={handleRerun} disabled={isRunning}>
-                <RefreshCw size={15} /> Re-Run
+              <button type="button" className="btn btn-secondary" onClick={() => setConfirmRetry(true)} disabled={isRunning}>
+                <RefreshCw size={15} /> {isInterrupted ? 'Retry' : 'Re-Run'}
               </button>
               {exportMenuItems.length > 0 && (
                 <ExportMenu label="Export" icon={<Download size={15} />} items={exportMenuItems} disabled={isRunning} />
@@ -677,6 +698,18 @@ export function OpponentScoutView({
           </section>
         )}
 
+        {isInterrupted && (
+          <div className="callout callout-warn" style={{ marginBottom: 16 }}>
+            <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>Opponent Scout Interrupted</strong>
+              <div style={{ marginTop: 2, fontSize: 13 }}>
+                {detail.status_message || 'This scout stopped because the server restarted.'} Click <strong>Retry</strong> to run it again.
+              </div>
+            </div>
+          </div>
+        )}
+
         {detail.status === 'cancelled' && (
           <div className="callout callout-warn" style={{ marginBottom: 16 }}>
             <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -689,7 +722,7 @@ export function OpponentScoutView({
           </div>
         )}
 
-        {(detailError || detail.status === 'failed' || detail.error_message) && (
+        {(detailError || detail.status === 'failed' || (!isInterrupted && detail.error_message)) && (
           <div className="callout callout-danger" style={{ marginBottom: 16 }}>
             <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
             <div>

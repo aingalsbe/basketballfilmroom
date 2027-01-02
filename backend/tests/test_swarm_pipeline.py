@@ -179,6 +179,7 @@ async def test_game_swarm_uses_official_gamestats_and_detects_dnp(tmp_path: Path
     assert "Season Avg" in stat_map
 
 
+@pytest.mark.ffmpeg
 def test_ffmpeg_half_court_slice(tmp_path: Path):
     sample_mp4 = tmp_path / "synthetic_hudl.mp4"
     cmd = [
@@ -206,6 +207,7 @@ def test_ffmpeg_half_court_slice(tmp_path: Path):
     assert len(build_analysis_windows([], "practice", total_duration_sec=360.0)) >= 2
 
 
+@pytest.mark.ffmpeg
 def test_zero_cpu_offset_vs_half_court_ffmpeg_routing(tmp_path: Path):
     from app.services.gemini_client import build_video_part
     from app.services.perception import Tier1FFmpegVLMPipeline

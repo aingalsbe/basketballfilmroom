@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Generator
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
@@ -19,9 +19,24 @@ def _ensure_sqlite_dir(db_url: str) -> None:
 
 
 _ensure_sqlite_dir(settings.database_url)
-connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
+connect_args = {"check_same_thread": False, "timeout": 30.0} if settings.database_url.startswith("sqlite") else {}
 engine = create_engine(settings.database_url, connect_args=connect_args, future=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def _apply_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
+    """Enable WAL and a 30s busy timeout so concurrent jobs don't hit 'database is locked'."""
+    if not settings.database_url.startswith("sqlite"):
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+    finally:
+        cursor.close()
+
+
+event.listen(engine, "connect", _apply_sqlite_pragmas)
 
 
 DEFAULT_SCOUT_FOCUSES = [
@@ -242,6 +257,8 @@ def _run_lightweight_migrations() -> None:
             ("gemini_file_name", "VARCHAR(200) DEFAULT ''"),
             ("gemini_file_uri", "TEXT DEFAULT ''"),
             ("gemini_file_expires_at", "DATETIME"),
+            ("cost_incomplete", "BOOLEAN DEFAULT 0"),
+            ("has_billed_cost", "BOOLEAN DEFAULT 0"),
         ],
         "opponent_scouts": [
             ("focus_target_team", "VARCHAR(16) DEFAULT 'both'"),
@@ -255,6 +272,7 @@ def _run_lightweight_migrations() -> None:
         ],
         "live_game_sessions": [
             ("scheduled_start_at", "DATETIME"),
+            ("cost_incomplete", "BOOLEAN DEFAULT 0"),
         ],
     }
 

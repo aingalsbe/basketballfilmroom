@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import logging
 import shutil
+import threading
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,7 @@ from app.services.live_game_xlsx import (
     generate_live_game_xlsx_files,
     sanitize_stream_title_prefix,
 )
+from app.services.job_claim import claim_live_game_retry, claim_scheduled_live_game_start
 from app.services.live_stream_capture import inspect_live_stream_url
 from app.services.opponent_scout_profiles import normalize_jersey_number
 
@@ -49,6 +51,20 @@ router = APIRouter(prefix="/api/live-games", tags=["live-games"])
 _PHASE_OVERRIDE_QUEUES: dict[str, deque[tuple[str, int | None]]] = defaultdict(deque)
 _JERSEY_REMAP_QUEUES: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
 _ACTIVE_WATCHER_IDS: set[str] = set()
+_WATCHER_START_LOCK = threading.Lock()
+
+
+def _claim_watcher_slot(game_id: str) -> bool:
+    with _WATCHER_START_LOCK:
+        if game_id in _ACTIVE_WATCHER_IDS:
+            return False
+        _ACTIVE_WATCHER_IDS.add(game_id)
+        return True
+
+
+def _clear_live_game_queues(game_id: str) -> None:
+    _PHASE_OVERRIDE_QUEUES.pop(game_id, None)
+    _JERSEY_REMAP_QUEUES.pop(game_id, None)
 
 
 def _live_game_dir(game_id: str) -> Path:
@@ -114,8 +130,11 @@ def _recompute_box_and_xlsx(game: LiveGameSession, db: Session) -> tuple[Path, P
 
 
 async def _run_live_game_worker(game_id: str) -> None:
-    _ACTIVE_WATCHER_IDS.add(game_id)
+    if not _claim_watcher_slot(game_id):
+        logger.warning("Refusing duplicate live-game worker for %s", game_id)
+        return
     db = SessionLocal()
+    resume: dict[str, Any] = {}
     try:
         game = db.get(LiveGameSession, game_id)
         if not game:
@@ -137,6 +156,23 @@ async def _run_live_game_worker(game_id: str) -> None:
         timezone_name = game.timezone_name or settings.local_timezone
         starting_five = list(game.starting_five_json or [])
         auto_upload_drive = bool(game.auto_upload_drive)
+        resume = {
+            "events": list(game.events_json or []),
+            "active_lineup": list(game.active_lineup_json or starting_five),
+            "phase": game.phase,
+            "current_period": game.current_period,
+            "our_score": game.our_score,
+            "opponent_score": game.opponent_score,
+            "scoreboard_left_team": game.scoreboard_left_team,
+            "chunks_processed": game.chunks_processed,
+            "live_chunks_charted": game.live_chunks_charted,
+            "ignored_warmup_chunks": game.ignored_warmup_chunks,
+            "estimated_cost_usd": float(game.estimated_cost_usd or 0.0),
+            "cost_incomplete": bool(getattr(game, "cost_incomplete", False)),
+            "tip_off_at": game.tip_off_at,
+            "ended_at": game.ended_at,
+            "checkpoint": dict(game.checkpoint_json or {}),
+        }
     finally:
         db.close()
 
@@ -188,14 +224,19 @@ async def _run_live_game_worker(game_id: str) -> None:
             on_update=_on_update,
             pop_override=_pop_override,
             pop_jersey_remap=_pop_jersey_remap,
+            resume=resume,
         )
     except Exception as exc:
         logger.exception("Live game watcher failed for %s", game_id)
+        engine.gemini.log_job_usage("live_game", game_id)
+        prior_cost = float(resume.get("estimated_cost_usd") or 0.0)
         _on_update(
             {
                 "status": "failed",
                 "status_message": "Live Game Watcher failed.",
                 "error_message": f"{type(exc).__name__}: {exc}",
+                "estimated_cost_usd": round(prior_cost + float(engine.gemini.total_cost_usd or 0.0), 4),
+                "cost_incomplete": bool(resume.get("cost_incomplete") or engine.gemini.cost_incomplete),
             }
         )
     finally:
@@ -419,6 +460,32 @@ def get_live_game(game_id: str, db: Session = Depends(get_db)):
     return game
 
 
+@router.post("/{game_id}/retry", response_model=LiveGameDetailOut)
+def retry_interrupted_live_game(
+    game_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Resume an interrupted or failed live watcher without wiping saved plays."""
+    game = db.get(LiveGameSession, game_id)
+    if not game:
+        raise HTTPException(status_code=404, detail="Live game session not found.")
+    if game_id in _ACTIVE_WATCHER_IDS:
+        raise HTTPException(status_code=409, detail="Live game watcher is already running.")
+    if game.status == "stopped":
+        raise HTTPException(status_code=409, detail="Stopped games cannot be retried. Use End & Export or start a new watch.")
+    if not claim_live_game_retry(db, game_id):
+        db.refresh(game)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Live game is '{game.status}' and cannot be retried.",
+        )
+    _clear_live_game_queues(game_id)
+    db.refresh(game)
+    background_tasks.add_task(_run_live_game_worker, game.id)
+    return game
+
+
 @router.post("/{game_id}/start-now", response_model=LiveGameDetailOut)
 def start_scheduled_live_game_now(
     game_id: str,
@@ -430,11 +497,14 @@ def start_scheduled_live_game_now(
     if not game:
         raise HTTPException(status_code=404, detail="Live game session not found.")
     if game_id in _ACTIVE_WATCHER_IDS:
-        return game
-    game.status = "queued"
-    game.phase = "WAITING_FOR_STREAM"
-    game.status_message = "Coach started watch early — connecting to broadcast stream…"
-    db.commit()
+        raise HTTPException(status_code=409, detail="Live game watcher is already running.")
+    if not claim_scheduled_live_game_start(db, game_id):
+        db.refresh(game)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Live game is '{game.status}' and cannot be started now.",
+        )
+    _clear_live_game_queues(game_id)
     db.refresh(game)
     background_tasks.add_task(_run_live_game_worker, game.id)
     return game

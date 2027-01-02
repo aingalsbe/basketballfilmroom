@@ -42,11 +42,14 @@ from app.services.gcs_storage import (
 from app.services.google_workspace import GoogleWorkspacePublisher, extract_google_api_error
 from app.services.knowledge_extractor import format_playbook_context
 from app.services.mailer import build_coach_email_html, send_coach_email
+from app.services.job_claim import claim_session_run
 from app.services.media_prep import estimate_tier1_cost, parse_timestamp_to_seconds, probe_video_metadata
 from app.services.swarm import BasketballFilmSwarm, RosterEntry
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+_ACTIVE_SESSION_IDS: set[str] = set()
+_SESSION_START_LOCK = threading.Lock()
 
 _video_import_lock = threading.Lock()
 _video_import_jobs: dict[str, dict] = {}
@@ -509,6 +512,19 @@ def delete_session_video(session_id: str, db: Session = Depends(get_db)):
 
 
 async def _execute_swarm_job(session_id: str) -> None:
+    with _SESSION_START_LOCK:
+        if session_id in _ACTIVE_SESSION_IDS:
+            logger.warning("Refusing duplicate swarm worker for session %s", session_id)
+            return
+        _ACTIVE_SESSION_IDS.add(session_id)
+    try:
+        await _execute_swarm_job_inner(session_id)
+    finally:
+        with _SESSION_START_LOCK:
+            _ACTIVE_SESSION_IDS.discard(session_id)
+
+
+async def _execute_swarm_job_inner(session_id: str) -> None:
     """Background worker executing Stages 0–4 and persisting grades/report cards."""
     with SessionLocal() as db:
         session = db.get(FilmSession, session_id)
@@ -575,8 +591,9 @@ async def _execute_swarm_job(session_id: str) -> None:
                 with SessionLocal() as p_db:
                     s_row = p_db.get(FilmSession, session_id)
                     if s_row:
-                        s_row.status = stage
-                        s_row.progress_pct = pct
+                        # Keep synthesizing until the router persists the final artifacts.
+                        s_row.status = "synthesizing" if stage == "ready" else stage
+                        s_row.progress_pct = 99 if stage == "ready" else pct
                         s_row.status_message = msg
                         p_db.commit()
 
@@ -670,6 +687,12 @@ async def _execute_swarm_job(session_id: str) -> None:
                 on_stage2_verified=_on_stage2_verified,
                 on_progress=_on_progress,
             )
+            swarm.gemini.log_job_usage("film_session", session_id)
+            prior_cost = float(session.estimated_cost_usd or 0.0) if session.has_billed_cost else 0.0
+            if swarm.gemini.usage_calls or swarm.gemini.cost_incomplete:
+                session.estimated_cost_usd = round(prior_cost + float(swarm.gemini.total_cost_usd or 0.0), 4)
+                session.cost_incomplete = bool(session.cost_incomplete or swarm.gemini.cost_incomplete)
+                session.has_billed_cost = True
 
             # Persist 47-hour Gemini Files API cache if a non-GCS remote file was uploaded
             if (
@@ -739,6 +762,12 @@ async def _execute_swarm_job(session_id: str) -> None:
             db.commit()
         except Exception as exc:
             logger.exception("Swarm pipeline failed for session %s", session_id)
+            if "swarm" in locals():
+                swarm.gemini.log_job_usage("film_session", session_id)
+                prior_cost = float(session.estimated_cost_usd or 0.0) if session.has_billed_cost else 0.0
+                session.estimated_cost_usd = round(prior_cost + float(swarm.gemini.total_cost_usd or 0.0), 4)
+                session.cost_incomplete = bool(session.cost_incomplete or swarm.gemini.cost_incomplete)
+                session.has_billed_cost = True
             session.status = "failed"
             session.error_message = f"{type(exc).__name__}: {exc}"
             session.status_message = "Swarm pipeline failed."
@@ -761,11 +790,9 @@ def run_session_swarm(
     session = db.get(FilmSession, session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found.")
-    session.status = "queued"
-    session.progress_pct = 5
-    session.status_message = "Queued for Basketball Film Room Swarm..."
-    session.error_message = ""
-    db.commit()
+    if session_id in _ACTIVE_SESSION_IDS or not claim_session_run(db, session_id):
+        db.refresh(session)
+        raise HTTPException(status_code=409, detail=f"Session is '{session.status}' and cannot be started again yet.")
     db.refresh(session)
     background_tasks.add_task(_run_swarm_sync_wrapper, session_id)
     return session

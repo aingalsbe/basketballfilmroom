@@ -9,8 +9,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app.db import init_db
+from app.db import SessionLocal, init_db
 from app.routers import drills, live_games, opponent_scouts, playbook, roster, sessions, settings as settings_router, stats
+from app.services.job_recovery import recover_interrupted_jobs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,6 +22,8 @@ logging.basicConfig(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    with SessionLocal() as db:
+        recover_interrupted_jobs(db)
     scheduler_task = asyncio.create_task(live_games.live_game_scheduler_loop(30.0))
     try:
         yield

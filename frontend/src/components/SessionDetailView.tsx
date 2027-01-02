@@ -37,6 +37,7 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
   const [savingNotes, setSavingNotes] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
   const [confirmDeleteVideo, setConfirmDeleteVideo] = useState(false);
+  const [confirmRetry, setConfirmRetry] = useState(false);
   const [deletingVideo, setDeletingVideo] = useState(false);
 
   const [publishing, setPublishing] = useState(false);
@@ -152,10 +153,19 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
     }
   }
 
+  function rerunConfirmMessage(): string {
+    if (!session) return '';
+    if (!session.team_summary_json) {
+      return 'Retry keeps any saved Stage 2 checkpoint and bills for the remaining work. If no checkpoint was saved, the film is reprocessed from the start and billed again. Continue?';
+    }
+    return 'Re-run will reprocess this film from the start and bill again. Existing report cards stay until the new run finishes. Continue?';
+  }
+
   async function handleRerun() {
     if (!session) return;
     await api.runSessionSwarm(session.id);
-    pushToast('Re-running Film Swarm analysis…', 'info');
+    setConfirmRetry(false);
+    pushToast(session.status === 'interrupted' ? 'Retrying Film Swarm analysis…' : 'Re-running Film Swarm analysis…', 'info');
     await refreshSession();
   }
 
@@ -179,6 +189,7 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
   }
 
   const isRunning = ['queued', 'slicing', 'watching', 'verifying', 'grading', 'synthesizing'].includes(session.status);
+  const isInterrupted = session.status === 'interrupted';
   const summary = session.team_summary_json;
   const folderHint =
     session.session_type === 'game'
@@ -187,6 +198,16 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
 
   return (
     <div>
+      <ConfirmDialog
+        open={confirmRetry}
+        title={isInterrupted ? 'Retry Swarm Analysis?' : 'Re-Run Swarm Analysis?'}
+        message={rerunConfirmMessage()}
+        confirmLabel={isInterrupted ? 'Retry' : 'Re-Run'}
+        danger={false}
+        onConfirm={() => void handleRerun()}
+        onCancel={() => setConfirmRetry(false)}
+      />
+
       <ConfirmDialog
         open={confirmDeleteVideo}
         title="Delete Source Video?"
@@ -237,8 +258,8 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
               <Trash2 size={14} /> Delete MP4
             </button>
           )}
-          <button type="button" className="btn btn-secondary" onClick={handleRerun} disabled={isRunning}>
-            <RefreshCw size={15} /> Re-Run Swarm
+          <button type="button" className="btn btn-secondary" onClick={() => setConfirmRetry(true)} disabled={isRunning}>
+            <RefreshCw size={15} /> {isInterrupted ? 'Retry' : 'Re-Run Swarm'}
           </button>
           <button
             id="btn-publish-drive"
@@ -252,7 +273,19 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
         </div>
       </div>
 
-      {(error || session.status === 'failed' || session.error_message) && (
+      {isInterrupted && (
+        <div className="callout callout-warn" style={{ marginBottom: 16 }}>
+          <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div>
+            <strong>Swarm Analysis Interrupted</strong>
+            <div style={{ marginTop: 4, fontSize: 13 }}>
+              {session.status_message || 'This job stopped because the server restarted.'} Click <strong>Retry</strong> to run it again.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {(error || session.status === 'failed' || (!isInterrupted && session.error_message)) && (
         <div className="callout callout-danger" style={{ marginBottom: 16 }}>
           <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
           <div>
@@ -282,7 +315,7 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
         </section>
       )}
 
-      {!isRunning && !summary && (
+      {!isRunning && !summary && !isInterrupted && (
         <section className="panel" style={{ marginBottom: 18 }}>
           <div className="panel-header">
             <div>

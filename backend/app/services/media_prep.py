@@ -9,6 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import settings
+from app.services.pricing import (
+    ESTIMATE_OUTPUT_TOKENS_PER_WINDOW,
+    ESTIMATE_PROMPT_TOKENS_PER_WINDOW,
+    cost_usd,
+    estimate_video_call_usd,
+    video_tokens_per_sec,
+)
 
 
 def parse_timestamp_to_seconds(ts: str) -> float:
@@ -280,7 +287,7 @@ def estimate_tier1_cost(
     total_active_minutes: float,
     active_player_count: int = 12,
 ) -> dict:
-    """Pre-flight Gemini Tier 1 token cost estimator using current Gemini 3.8 Flash & 3.5 Flash Lite pricing.
+    """Pre-flight Gemini Tier 1 token cost estimator using the central pricing table.
 
     Accounts for:
     - Pass 0 dead-time filter on full-game film (~35% dead time skipped via gemini-3.5-flash-lite AGENTIC mode)
@@ -297,21 +304,29 @@ def estimate_tier1_cost(
     )
     window_count = max(1, math.ceil(seconds / max(30, max_win - settings.window_overlap_seconds)))
 
-    # Stage 1: Gemini 3.8 Flash ($0.75 / 1M input, $3.75 / 1M output)
-    tokens_per_sec = 980 if session_type == "game" else 620  # HIGH full-court vs adaptive MEDIUM half-court at 2 FPS
-    flash_input_tokens = seconds * tokens_per_sec + window_count * 1400
-    flash_output_tokens = window_count * 1200
-    flash_usd = (flash_input_tokens / 1_000_000) * 0.75 + (flash_output_tokens / 1_000_000) * 3.75
+    flash_model = settings.gemini_flash_model
+    resolution = settings.gemini_video_resolution if session_type == "game" else settings.gemini_half_court_resolution
+    tokens_per_sec = video_tokens_per_sec(resolution, settings.gemini_video_fps)
+    flash_input_tokens = seconds * tokens_per_sec + window_count * ESTIMATE_PROMPT_TOKENS_PER_WINDOW
+    flash_output_tokens = window_count * ESTIMATE_OUTPUT_TOKENS_PER_WINDOW
+    flash_usd = cost_usd(flash_model, flash_input_tokens, flash_output_tokens)
     if session_type == "game" and settings.enable_dead_time_filter:
-        # Pass 0 coarse scan on gemini-3.5-flash-lite ($0.30 / $2.50) in AGENTIC mode
-        flash_usd += 0.03
+        # Pass 0 coarse AGENTIC scan on the lite model over the raw (pre-filter) duration at 1 FPS LOW.
+        flash_usd += estimate_video_call_usd(
+            model=settings.gemini_lite_model,
+            duration_sec=minutes * 60.0,
+            fps=1.0,
+            resolution="LOW",
+            prompt_tokens=800,
+            output_tokens=400,
+        )
 
     # Stage 3 & 4: Batched player scouting (4/batch) + segment graders + Head Coach Synthesizer
     batch_calls = max(1, math.ceil(max(1, active_player_count) / max(1, settings.player_scout_batch_size)))
     scout_calls = batch_calls + max(1, window_count // 3) + 1
     pro_input_tokens = scout_calls * 5500
     pro_output_tokens = scout_calls * 950  # Clipboard concise outputs
-    pro_usd = (pro_input_tokens / 1_000_000) * 0.75 + (pro_output_tokens / 1_000_000) * 3.75
+    pro_usd = cost_usd(settings.gemini_pro_model, pro_input_tokens, pro_output_tokens)
 
     total_usd = round(flash_usd + pro_usd, 2)
     return {

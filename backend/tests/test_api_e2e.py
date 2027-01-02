@@ -1,6 +1,8 @@
 """End-to-end FastAPI API integration test using the portable sample_gamestats.csv fixture."""
 
 from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 
 from app.db import init_db
@@ -96,6 +98,7 @@ def test_full_coach_workflow_e2e():
         client.delete(f"/api/drills/{custom_drill['id']}")
 
 
+@pytest.mark.ffmpeg
 def test_chunked_binary_video_upload_and_delete(tmp_path: Path):
     import subprocess
 
