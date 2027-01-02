@@ -96,8 +96,12 @@ def _enforce_rate_limit(request: Request) -> None:
     limit = max(1, int(settings.share_rate_limit_per_minute or 30))
     now = time.time()
     window_start = now - 60.0
+    ip = _client_ip(request)
     _evict_rate_map(now)
-    hits = _RATE_HITS[_client_ip(request)]
+    if ip not in _RATE_HITS and len(_RATE_HITS) >= _RATE_MAP_MAX:
+        oldest = min(_RATE_HITS.items(), key=lambda item: item[1][-1] if item[1] else 0.0)
+        _RATE_HITS.pop(oldest[0], None)
+    hits = _RATE_HITS[ip]
     while hits and hits[0] < window_start:
         hits.popleft()
     if len(hits) >= limit:

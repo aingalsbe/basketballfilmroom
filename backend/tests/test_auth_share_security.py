@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from pathlib import Path
 
 import jwt
@@ -21,8 +22,15 @@ from app.config import settings
 from app.db import SessionLocal, init_db
 from app.main import _ShareTokenLogFilter, app
 from app.models import AppSetting, FilmSession, LiveGameSession, OpponentScout, Player, ShareLink
-from app.routers.share import hash_share_token, reset_share_rate_limit
+from app.routers.share import (
+    _RATE_HITS,
+    _RATE_MAP_MAX,
+    _enforce_rate_limit,
+    hash_share_token,
+    reset_share_rate_limit,
+)
 from app.secure_files import chmod_existing_secret_files, restrict_secret_file, write_secret_text
+from app.services.share_views import _scrub
 
 TEAM_DOMAIN = "courtiq-test.cloudflareaccess.com"
 AUD = "test-aud-tag"
@@ -695,10 +703,56 @@ def test_write_secret_text_creates_owner_only_file(tmp_path):
 
 
 def test_nginx_masks_share_tokens_in_referer_and_sets_policy():
-    text = Path("/workspace/frontend/nginx.conf").read_text(encoding="utf-8")
+    nginx_conf = Path(__file__).resolve().parents[2] / "frontend" / "nginx.conf"
+    text = nginx_conf.read_text(encoding="utf-8")
     assert 'add_header Referrer-Policy "no-referrer" always;' in text
     assert "map $http_referer $safe_http_referer" in text
     log_format = text.split("log_format redacted", 1)[1].split("server {", 1)[0]
     assert "$safe_http_referer" in log_format
     assert "$http_referer" not in log_format
     assert "$safe_request_uri" in log_format
+
+
+def test_share_scrub_redacts_bare_and_encoded_links_but_keeps_prose():
+    prose = "Waverly scores in transition after made free throws. Deny #13 the left wing."
+    assert _scrub(prose) == prose
+
+    samples = [
+        "See www.youtube.com/watch?v=abc123 for the clip.",
+        "Replay at youtu.be/abc123XYZ.",
+        "Notes live at drive.google.com/file/d/secret.",
+        "Encoded https%3A%2F%2Fcdn.example.com%2Fsecret.m3u8 stream.",
+        "Bucket gs%3A%2F%2Fbucket%2Fgame.mp4 copy.",
+    ]
+    for sample in samples:
+        scrubbed = _scrub(sample)
+        assert "[redacted]" in scrubbed
+        for leaked in (
+            "www.youtube.com",
+            "youtu.be/abc123XYZ",
+            "drive.google.com/file",
+            "https%3A%2F%2Fcdn.example.com",
+            "gs%3A%2F%2Fbucket",
+        ):
+            assert leaked not in scrubbed
+
+
+def test_share_rate_limit_map_cap_is_exact(monkeypatch):
+    reset_share_rate_limit()
+    now = time.time()
+    for idx in range(_RATE_MAP_MAX):
+        _RATE_HITS[f"198.51.100.{idx}"] = deque([now])
+    assert len(_RATE_HITS) == _RATE_MAP_MAX
+
+    class _Client:
+        host = "203.0.113.50"
+
+    class _Req:
+        headers = {"X-Real-IP": "203.0.113.50"}
+        client = _Client()
+
+    monkeypatch.setattr("app.routers.share.settings.share_rate_limit_per_minute", 30)
+    _enforce_rate_limit(_Req())
+    assert len(_RATE_HITS) == _RATE_MAP_MAX
+    assert "203.0.113.50" in _RATE_HITS
+    reset_share_rate_limit()
