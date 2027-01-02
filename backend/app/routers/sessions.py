@@ -670,6 +670,9 @@ async def _execute_swarm_job(session_id: str) -> None:
                 on_stage2_verified=_on_stage2_verified,
                 on_progress=_on_progress,
             )
+            swarm.gemini.log_job_usage("film_session", session_id)
+            if swarm.gemini.usage_calls:
+                session.estimated_cost_usd = round(swarm.gemini.total_cost_usd, 4)
 
             # Persist 47-hour Gemini Files API cache if a non-GCS remote file was uploaded
             if (
@@ -739,6 +742,8 @@ async def _execute_swarm_job(session_id: str) -> None:
             db.commit()
         except Exception as exc:
             logger.exception("Swarm pipeline failed for session %s", session_id)
+            if "swarm" in locals():
+                swarm.gemini.log_job_usage("film_session", session_id)
             session.status = "failed"
             session.error_message = f"{type(exc).__name__}: {exc}"
             session.status_message = "Swarm pipeline failed."

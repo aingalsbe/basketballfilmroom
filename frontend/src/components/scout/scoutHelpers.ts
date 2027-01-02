@@ -97,10 +97,11 @@ export function estimateScoutCostUsd(durationSec: number): {
   const effectiveMin = Math.max(2, rawMin * 0.68);
   const seconds = effectiveMin * 60;
   const windows = Math.max(1, Math.ceil(seconds / 127));
-  const inputTokens = seconds * 980 + windows * 1500;
+  // Official Gemini HIGH @ 2 FPS = 585 tok/s; gemini-3.8-flash is $1.50 / $7.50 per 1M as of Jan 2027.
+  const inputTokens = seconds * 585 + windows * 1500;
   const outputTokens = windows * 1300;
-  // Pass 0 ($0.03) + Stage 1 Watchers + ~2 Stage 1.5 3.0 FPS re-watches (~$0.05) + Stage 3 Brief (~$0.01)
-  const usd = (inputTokens / 1_000_000) * 0.75 + (outputTokens / 1_000_000) * 3.75 + 0.09;
+  // Pass 0 + Stage 1 Watchers + ~2 Stage 1.5 3.0 FPS re-watches + Stage 3 Brief
+  const usd = (inputTokens / 1_000_000) * 1.5 + (outputTokens / 1_000_000) * 7.5 + 0.18;
   return {
     activeMinutes: Math.round(effectiveMin),
     windows,

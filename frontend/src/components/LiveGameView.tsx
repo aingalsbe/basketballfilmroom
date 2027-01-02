@@ -73,6 +73,7 @@ const PHASE_META: Record<string, { label: string; tone: string }> = {
   FINALIZING: { label: 'Finalizing & Exporting XLSX', tone: '#1E3A8A' },
   COMPLETED: { label: 'Final — Exported', tone: '#059669' },
   STOPPED: { label: 'Stopped', tone: '#64748B' },
+  INTERRUPTED: { label: 'Interrupted', tone: '#B45309' },
 };
 
 function sanitizePrefixPreview(raw: string, ourTeam: string, opponent: string): string {
@@ -396,6 +397,21 @@ export function LiveGameView({
     }
   }
 
+  async function handleRetryLiveGame() {
+    if (!detail) return;
+    setOverriding(true);
+    try {
+      const updated = await api.retryLiveGame(detail.id);
+      setDetailState(updated);
+      await onGamesUpdated();
+      pushToast('Retrying Live Game Watcher…', 'info');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Retry failed.', 'error');
+    } finally {
+      setOverriding(false);
+    }
+  }
+
   async function handlePublishDrive() {
     if (!detail) return;
     setUploadingDrive(true);
@@ -489,6 +505,7 @@ export function LiveGameView({
     const events = detail.events_json || [];
     const box = detail.box_score_json;
     const isRunning = ['queued', 'watching', 'finalizing'].includes(detail.status);
+    const isInterrupted = detail.status === 'interrupted';
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -555,9 +572,11 @@ export function LiveGameView({
               </div>
               <h2 style={{ margin: '10px 0 4px', fontSize: 22 }}>{detail.title}</h2>
               <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-                {detail.status_message || 'Watching stream…'}
+                {isInterrupted
+                  ? `${detail.status_message || 'Watcher interrupted by a server restart.'} Click Retry to start watching again.`
+                  : (detail.status_message || 'Watching stream…')}
               </p>
-              {detail.error_message && (
+              {detail.error_message && !isInterrupted && (
                 <p style={{ margin: '8px 0 0', color: '#DC2626', fontSize: 13, fontWeight: 600 }}>
                   Error: {detail.error_message}
                 </p>
@@ -633,6 +652,16 @@ export function LiveGameView({
                   <Play size={14} /> Start Watching Now
                 </button>
               )}
+              {(isInterrupted || detail.status === 'failed' || detail.status === 'stopped') && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={overriding}
+                  onClick={() => void handleRetryLiveGame()}
+                >
+                  <RefreshCw size={14} /> Retry
+                </button>
+              )}
               {isRunning && ['WAITING_FOR_STREAM', 'PRE_GAME_WARMUP'].includes(detail.phase) && (
                 <button
                   type="button"
@@ -663,7 +692,7 @@ export function LiveGameView({
                   <Play size={14} /> Resume Play
                 </button>
               )}
-              {detail.status !== 'completed' && detail.status !== 'scheduled' && (
+              {detail.status !== 'completed' && detail.status !== 'scheduled' && !isInterrupted && (
                 <button
                   type="button"
                   className="btn btn-primary"

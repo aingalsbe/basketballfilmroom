@@ -33,3 +33,6 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "ffmpeg: test shells out to ffmpeg/ffprobe",
+]

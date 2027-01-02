@@ -785,6 +785,7 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
                 cancel_check=lambda: _is_scout_cancelled(scout_id),
                 on_progress=_on_progress,
             )
+            pipeline.gemini.log_job_usage("opponent_scout", scout_id)
 
             if (
                 result.gemini_file_uri
@@ -832,6 +833,8 @@ async def _execute_opponent_scout_job(scout_id: str) -> None:
             db.commit()
         except Exception as exc:
             logger.exception("Opponent Scout pipeline failed for %s", scout_id)
+            if "pipeline" in locals():
+                pipeline.gemini.log_job_usage("opponent_scout", scout_id)
             scout.status = "failed"
             scout.error_message = f"{type(exc).__name__}: {exc}"
             scout.status_message = "Opponent Scout failed."

@@ -605,6 +605,8 @@ export const api = {
     }),
   startLiveGameNow: (gameId: string) =>
     request<LiveGameDetail>(`/api/live-games/${gameId}/start-now`, { method: 'POST' }),
+  retryLiveGame: (gameId: string) =>
+    request<LiveGameDetail>(`/api/live-games/${gameId}/retry`, { method: 'POST' }),
   overrideLiveGamePhase: (
     gameId: string,
     action: 'start_now' | 'mark_tipoff' | 'mark_halftime' | 'resume_play' | 'end_and_export' | 'stop',

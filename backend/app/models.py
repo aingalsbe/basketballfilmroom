@@ -132,7 +132,7 @@ class FilmSession(Base):
     official_stats_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # Swarm execution status
-    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | slicing | watching | verifying | grading | synthesizing | ready | failed
+    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | slicing | watching | verifying | grading | synthesizing | ready | failed | interrupted
     progress_pct: Mapped[int] = mapped_column(Integer, default=0)
     status_message: Mapped[str] = mapped_column(Text, default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
@@ -252,7 +252,7 @@ class OpponentScout(Base):
     gemini_file_expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Pipeline execution state
-    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | fetching_stream | watching | aggregating | synthesizing | ready | failed | cancelled
+    status: Mapped[str] = mapped_column(String(32), default="draft")  # draft | queued | fetching_stream | watching | aggregating | synthesizing | ready | failed | cancelled | interrupted
     progress_pct: Mapped[int] = mapped_column(Integer, default=0)
     status_message: Mapped[str] = mapped_column(Text, default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
@@ -317,7 +317,7 @@ class LiveGameSession(Base):
     auto_upload_drive: Mapped[bool] = mapped_column(Boolean, default=True)
 
     # Live state machine & telemetry
-    status: Mapped[str] = mapped_column(String(32), default="queued")  # queued | watching | finalizing | completed | stopped | failed
+    status: Mapped[str] = mapped_column(String(32), default="queued")  # queued | watching | finalizing | completed | stopped | failed | interrupted
     phase: Mapped[str] = mapped_column(String(32), default="WAITING_FOR_STREAM")
     current_period: Mapped[int] = mapped_column(Integer, default=1)
     our_score: Mapped[int] = mapped_column(Integer, default=0)

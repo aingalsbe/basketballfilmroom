@@ -419,6 +419,33 @@ def get_live_game(game_id: str, db: Session = Depends(get_db)):
     return game
 
 
+@router.post("/{game_id}/retry", response_model=LiveGameDetailOut)
+def retry_interrupted_live_game(
+    game_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Restart a live watcher that was interrupted by a restart, or that failed/stopped."""
+    game = db.get(LiveGameSession, game_id)
+    if not game:
+        raise HTTPException(status_code=404, detail="Live game session not found.")
+    if game_id in _ACTIVE_WATCHER_IDS:
+        return game
+    if game.status not in ("interrupted", "failed", "stopped"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Live game is '{game.status}' and cannot be retried.",
+        )
+    game.status = "queued"
+    game.phase = "WAITING_FOR_STREAM"
+    game.status_message = "Retrying Live Game Watcher after interruption…"
+    game.error_message = ""
+    db.commit()
+    db.refresh(game)
+    background_tasks.add_task(_run_live_game_worker, game.id)
+    return game
+
+
 @router.post("/{game_id}/start-now", response_model=LiveGameDetailOut)
 def start_scheduled_live_game_now(
     game_id: str,

@@ -13,6 +13,7 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from app.config import settings
+from app.services.pricing import cost_from_usage_metadata, extract_usage_metadata
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -173,6 +174,51 @@ class GeminiClient:
         self.api_key = (api_key if api_key is not None else settings.gemini_api_key).strip()
         self._use_vertex_override = use_vertex_ai
         self._client = None
+        self.usage_calls = 0
+        self.total_prompt_tokens = 0
+        self.total_output_tokens = 0
+        self.total_thinking_tokens = 0
+        self.total_cost_usd = 0.0
+        self.last_call_cost_usd = 0.0
+        self.last_call_had_usage = False
+
+    def _record_usage(self, response, model: str) -> None:
+        usage = extract_usage_metadata(response)
+        self.last_call_had_usage = bool(usage)
+        if not usage:
+            self.last_call_cost_usd = 0.0
+            return
+        prompt = int(usage.get("prompt_token_count") or 0)
+        output = int(usage.get("candidates_token_count") or 0)
+        thinking = int(usage.get("thoughts_token_count") or 0)
+        cost = cost_from_usage_metadata(model, usage)
+        self.usage_calls += 1
+        self.total_prompt_tokens += prompt
+        self.total_output_tokens += output
+        self.total_thinking_tokens += thinking
+        self.last_call_cost_usd = cost
+        self.total_cost_usd += cost
+        logger.info(
+            "Gemini usage model=%s prompt_tokens=%d output_tokens=%d thinking_tokens=%d cost_usd=%.6f",
+            model,
+            prompt,
+            output,
+            thinking,
+            cost,
+        )
+
+    def log_job_usage(self, job_kind: str, job_id: str) -> None:
+        logger.info(
+            "Job %s %s Gemini cost $%.4f across %d call(s) "
+            "(prompt_tokens=%d output_tokens=%d thinking_tokens=%d)",
+            job_kind,
+            job_id,
+            self.total_cost_usd,
+            self.usage_calls,
+            self.total_prompt_tokens,
+            self.total_output_tokens,
+            self.total_thinking_tokens,
+        )
 
     @property
     def is_vertex_ai(self) -> bool:
@@ -414,6 +460,7 @@ class GeminiClient:
                     contents=contents,
                     config=types.GenerateContentConfig(**cfg),
                 )
+                self._record_usage(response, target_model)
             except Exception as exc:
                 if "400" in str(exc) or "INVALID_ARGUMENT" in str(exc):
                     logger.warning(
@@ -446,6 +493,7 @@ class GeminiClient:
                         contents=contents,
                         config=types.GenerateContentConfig(**minimal_cfg),
                     )
+                    self._record_usage(response, target_model)
                 else:
                     raise
 
@@ -518,6 +566,7 @@ class GeminiClient:
                 contents=prompt,
                 config=types.GenerateContentConfig(**cfg),
             )
+            self._record_usage(response, target_model)
             try:
                 return _parse_structured_response(response, response_schema, label)
             except GeminiMalformedOutputError:
@@ -563,6 +612,7 @@ class GeminiClient:
                 contents=contents,
                 config=types.GenerateContentConfig(**cfg),
             )
+            self._record_usage(response, target_model)
             try:
                 return _parse_structured_response(response, response_schema, label)
             except GeminiMalformedOutputError:

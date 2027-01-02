@@ -430,6 +430,7 @@ export function OpponentScoutView({
     }
 
     const isRunning = RUNNING_STATUSES.includes(detail.status);
+    const isInterrupted = detail.status === 'interrupted';
     const report = detail.report_json;
     const teamA = report?.team_a;
     const teamB = report?.team_b;
@@ -594,7 +595,7 @@ export function OpponentScoutView({
                 <SlidersHorizontal size={15} /> Edit Focuses
               </button>
               <button type="button" className="btn btn-secondary" onClick={handleRerun} disabled={isRunning}>
-                <RefreshCw size={15} /> Re-Run
+                <RefreshCw size={15} /> {isInterrupted ? 'Retry' : 'Re-Run'}
               </button>
               {exportMenuItems.length > 0 && (
                 <ExportMenu label="Export" icon={<Download size={15} />} items={exportMenuItems} disabled={isRunning} />
@@ -677,6 +678,18 @@ export function OpponentScoutView({
           </section>
         )}
 
+        {isInterrupted && (
+          <div className="callout callout-warn" style={{ marginBottom: 16 }}>
+            <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>Opponent Scout Interrupted</strong>
+              <div style={{ marginTop: 2, fontSize: 13 }}>
+                {detail.status_message || 'This scout stopped because the server restarted.'} Click <strong>Retry</strong> to run it again.
+              </div>
+            </div>
+          </div>
+        )}
+
         {detail.status === 'cancelled' && (
           <div className="callout callout-warn" style={{ marginBottom: 16 }}>
             <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -689,7 +702,7 @@ export function OpponentScoutView({
           </div>
         )}
 
-        {(detailError || detail.status === 'failed' || detail.error_message) && (
+        {(detailError || detail.status === 'failed' || (!isInterrupted && detail.error_message)) && (
           <div className="callout callout-danger" style={{ marginBottom: 16 }}>
             <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
             <div>

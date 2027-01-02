@@ -38,6 +38,13 @@ from app.services.live_stream_capture import (
     slice_vod_chunk,
 )
 from app.services.media_prep import probe_video_metadata
+from app.services.pricing import (
+    ESTIMATE_LIVE_TIER_A_OUTPUT_TOKENS,
+    ESTIMATE_LIVE_TIER_A_PROMPT_TOKENS,
+    ESTIMATE_LIVE_TIER_B_OUTPUT_TOKENS,
+    ESTIMATE_LIVE_TIER_B_PROMPT_TOKENS,
+    estimate_video_call_usd,
+)
 from app.services.opponent_scout_profiles import normalize_jersey_number
 
 logger = logging.getLogger(__name__)
@@ -497,6 +504,27 @@ class LiveGameWatcherEngine:
     def __init__(self, gemini: GeminiClient | None = None) -> None:
         self.gemini = gemini or GeminiClient()
 
+    def _chunk_call_cost(
+        self,
+        *,
+        model: str,
+        duration_sec: float,
+        fps: float,
+        resolution: str,
+        prompt_tokens: int,
+        output_tokens: int,
+    ) -> float:
+        if getattr(self.gemini, "last_call_had_usage", False):
+            return float(getattr(self.gemini, "last_call_cost_usd", 0.0) or 0.0)
+        return estimate_video_call_usd(
+            model=model,
+            duration_sec=duration_sec,
+            fps=fps,
+            resolution=resolution,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+        )
+
     def _build_canonical_events_from_chunk(
         self,
         *,
@@ -639,7 +667,14 @@ class LiveGameWatcherEngine:
                 media_resolution="LOW",
                 thinking_level="LOW",
             )
-            added_cost += 0.0018
+            added_cost += self._chunk_call_cost(
+                model=settings.gemini_lite_model,
+                duration_sec=chunk.duration_sec,
+                fps=1.0,
+                resolution="LOW",
+                prompt_tokens=ESTIMATE_LIVE_TIER_A_PROMPT_TOKENS,
+                output_tokens=ESTIMATE_LIVE_TIER_A_OUTPUT_TOKENS,
+            )
             just_went_live = sm.process_state_check(check, chunk.started_at_utc, chunk.duration_sec)
             if just_went_live:
                 should_run_tier_b = True
@@ -668,7 +703,14 @@ class LiveGameWatcherEngine:
                 media_resolution=settings.gemini_video_resolution,
                 thinking_level=settings.gemini_watcher_thinking,
             )
-            added_cost += 0.022
+            added_cost += self._chunk_call_cost(
+                model=settings.gemini_flash_model,
+                duration_sec=chunk.duration_sec,
+                fps=settings.gemini_video_fps,
+                resolution=settings.gemini_video_resolution,
+                prompt_tokens=ESTIMATE_LIVE_TIER_B_PROMPT_TOKENS,
+                output_tokens=ESTIMATE_LIVE_TIER_B_OUTPUT_TOKENS,
+            )
             new_events, active_lineup = self._build_canonical_events_from_chunk(
                 out=stat_out,
                 chunk=chunk,
@@ -817,6 +859,7 @@ class LiveGameWatcherEngine:
 
         # ---- Demo Mode when Gemini API / Vertex AI is not configured ----
         if not self.gemini.is_live:
+            self.gemini.log_job_usage("live_game", game_id)
             return await self._run_demo_session(
                 sm=sm,
                 our_team_name=our_team_name,
@@ -1015,6 +1058,9 @@ class LiveGameWatcherEngine:
                 sm.status_message = "Finished video — finalizing BoxScore & PlayByPlay XLSX…"
 
         # ---- Finalization: Export XLSX & Auto-Upload to My Drive -> Basketball -> Game Statistics ----
+        if getattr(self.gemini, "usage_calls", 0):
+            estimated_cost = float(self.gemini.total_cost_usd)
+        self.gemini.log_job_usage("live_game", game_id)
         if sm.phase == "STOPPED":
             return _sync_db(status="stopped")
 
