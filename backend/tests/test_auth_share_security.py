@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 
 import jwt
 import pytest
@@ -20,8 +21,8 @@ from app.config import settings
 from app.db import SessionLocal, init_db
 from app.main import _ShareTokenLogFilter, app
 from app.models import AppSetting, FilmSession, LiveGameSession, OpponentScout, Player, ShareLink
-from app.routers.share import hash_share_token
-from app.secure_files import chmod_existing_secret_files, restrict_secret_file
+from app.routers.share import hash_share_token, reset_share_rate_limit
+from app.secure_files import chmod_existing_secret_files, restrict_secret_file, write_secret_text
 
 TEAM_DOMAIN = "courtiq-test.cloudflareaccess.com"
 AUD = "test-aud-tag"
@@ -169,7 +170,7 @@ def _seed_scout_and_game():
                 },
                 "team_b": {"team_name": "Waverly", "points": 47, "player_box_score": []},
                 "scouting_brief": {
-                    "executive_summary": "Waverly scores in transition.",
+                    "executive_summary": "Waverly scores in transition. Film: https://cdn.example.com/secret.m3u8 and gs://bucket/game.mp4 stored at /app/data/storage/game.mp4",
                     "team_a_tendencies": ["Horns entries"],
                     "team_b_tendencies": ["Press after makes"],
                     "game_plan_keys": ["Deny #13 the left wing"],
@@ -286,6 +287,8 @@ def test_redacted_share_output_hides_sensitive_fields(locked_auth, client, rsa_k
         "drive.google.com",
         "hudl.com",
         "cdn.example.com",
+        "gs://bucket/game.mp4",
+        "/app/data/storage/game.mp4",
         "internal prompt",
     ):
         assert forbidden not in blob
@@ -348,13 +351,16 @@ def test_share_token_is_not_logged(locked_auth, client, rsa_keys, caplog):
         level=logging.INFO,
         pathname=__file__,
         lineno=1,
-        msg=f'GET /api/share/{token} HTTP/1.1',
-        args=(),
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:1234", "GET", f"/api/share/{token}", "1.1", 200),
         exc_info=None,
     )
     _ShareTokenLogFilter().filter(record)
-    assert token not in record.getMessage()
-    assert "/api/share/[redacted]" in record.getMessage()
+    rendered = record.getMessage()
+    assert token not in rendered
+    assert "/api/share/[redacted]" in rendered
+    assert rendered == '127.0.0.1:1234 - "GET /api/share/[redacted] HTTP/1.1" 200'
+    assert isinstance(record.args, tuple) and len(record.args) == 5
 
     with SessionLocal() as db:
         stored = db.query(ShareLink).filter(ShareLink.id == created["id"]).one()
@@ -442,6 +448,14 @@ def test_oauth_callback_generic_error_on_token_exchange(client, monkeypatch, tmp
     assert res.status_code == 400
     assert "raw-google-secret-error" not in res.text
     assert "RuntimeError" not in res.text
+    with SessionLocal() as db:
+        assert db.get(AppSetting, "oauth_pkce:good-state") is None
+    replay = client.get(
+        "/api/settings/google/callback",
+        params={"code": "abc", "state": "good-state"},
+        follow_redirects=False,
+    )
+    assert replay.status_code == 400
 
 
 def test_youtube_cookies_require_netscape_header_and_size_cap(client, monkeypatch, tmp_path):
@@ -468,6 +482,12 @@ def test_youtube_cookies_require_netscape_header_and_size_cap(client, monkeypatc
     assert ok.status_code == 200
     assert cookies_file.exists()
     assert oct(cookies_file.stat().st_mode & 0o777) == "0o600"
+
+    curl_ok = client.post(
+        "/api/settings/youtube-cookies",
+        json={"cookies_txt": "# HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"},
+    )
+    assert curl_ok.status_code == 200
 
 
 def test_startup_chmod_fixes_existing_secret_files(monkeypatch, tmp_path):
@@ -521,3 +541,164 @@ def test_film_session_game_share_omits_coach_email(locked_auth, client, rsa_keys
     assert "coach@example.com" not in blob
     assert "drive.google.com" not in blob
     assert "visual_notes" not in blob
+
+
+def _assert_share_headers(response) -> None:
+    assert response.headers.get("X-Robots-Tag") == "noindex"
+    assert response.headers.get("Referrer-Policy") == "no-referrer"
+    assert response.headers.get("Cache-Control") == "no-store"
+
+
+def test_share_error_responses_keep_security_headers(locked_auth, client, rsa_keys, monkeypatch):
+    reset_share_rate_limit()
+    missing = client.get("/api/share/this-token-does-not-exist")
+    assert missing.status_code == 404
+    _assert_share_headers(missing)
+
+    scout_id, _game_id = _seed_scout_and_game()
+    created = client.post(
+        "/api/share-links",
+        json={"kind": "scout", "target_id": scout_id},
+        headers=_auth_header(rsa_keys),
+    ).json()
+    token = created["url"].rstrip("/").split("/")[-1]
+    monkeypatch.setattr(settings, "share_rate_limit_per_minute", 2)
+    headers = {"X-Real-IP": "203.0.113.10", "X-Forwarded-For": "198.51.100.1"}
+    assert client.get(f"/api/share/{token}", headers=headers).status_code == 200
+    headers["X-Forwarded-For"] = "198.51.100.2"
+    assert client.get(f"/api/share/{token}", headers=headers).status_code == 200
+    limited = client.get(f"/api/share/{token}", headers=headers)
+    assert limited.status_code == 429
+    _assert_share_headers(limited)
+    reset_share_rate_limit()
+
+
+def test_share_rate_limit_ignores_spoofed_forwarded_for(locked_auth, client, rsa_keys, monkeypatch):
+    reset_share_rate_limit()
+    scout_id, _game_id = _seed_scout_and_game()
+    created = client.post(
+        "/api/share-links",
+        json={"kind": "scout", "target_id": scout_id},
+        headers=_auth_header(rsa_keys),
+    ).json()
+    token = created["url"].rstrip("/").split("/")[-1]
+    monkeypatch.setattr(settings, "share_rate_limit_per_minute", 2)
+    for idx in range(2):
+        res = client.get(
+            f"/api/share/{token}",
+            headers={"X-Real-IP": "203.0.113.20", "X-Forwarded-For": f"198.51.100.{idx}"},
+        )
+        assert res.status_code == 200
+    blocked = client.get(
+        f"/api/share/{token}",
+        headers={"X-Real-IP": "203.0.113.20", "X-Forwarded-For": "198.51.100.99"},
+    )
+    assert blocked.status_code == 429
+    reset_share_rate_limit()
+
+
+def test_unknown_kid_refetches_jwks_once(locked_auth, client, rsa_keys, monkeypatch):
+    private_key, jwks = rsa_keys
+    fetches = {"count": 0}
+
+    def _fetch(_url):
+        fetches["count"] += 1
+        return jwks
+
+    monkeypatch.setattr("app.auth.fetch_access_certs", _fetch)
+    reset_certs_cache()
+    token = _make_token(private_key)
+    assert client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": token}).status_code == 200
+    assert fetches["count"] == 1
+
+    rotated_private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rotated_jwk = json.loads(RSAAlgorithm.to_jwk(rotated_private.public_key()))
+    rotated_jwk.update({"kid": "rotated-kid", "use": "sig", "alg": "RS256"})
+    rotated_jwks = {"keys": [jwks["keys"][0], rotated_jwk]}
+
+    def _fetch_rotated(_url):
+        fetches["count"] += 1
+        return rotated_jwks
+
+    monkeypatch.setattr("app.auth.fetch_access_certs", _fetch_rotated)
+    rotated_token = _make_token(rotated_private, kid="rotated-kid")
+    assert client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": rotated_token}).status_code == 200
+    assert fetches["count"] == 2
+
+    unknown = _make_token(rotated_private, kid="still-unknown")
+    assert client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": unknown}).status_code == 401
+    assert fetches["count"] == 2
+
+
+def test_jwks_fetch_failure_backs_off(locked_auth, client, rsa_keys, monkeypatch):
+    fetches = {"count": 0}
+
+    def _fail(_url):
+        fetches["count"] += 1
+        raise RuntimeError("certs unavailable")
+
+    monkeypatch.setattr("app.auth.fetch_access_certs", _fail)
+    reset_certs_cache()
+    token = _make_token(rsa_keys[0])
+    assert client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": token}).status_code == 401
+    assert client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": token}).status_code == 401
+    assert fetches["count"] == 1
+
+
+def test_share_link_stores_target_type_and_avoids_id_collision(locked_auth, client, rsa_keys):
+    _scout_id, game_id = _seed_scout_and_game()
+    created = client.post(
+        "/api/share-links",
+        json={"kind": "game", "target_id": game_id},
+        headers=_auth_header(rsa_keys),
+    )
+    assert created.status_code == 201
+    with SessionLocal() as db:
+        row = db.get(ShareLink, created.json()["id"])
+        assert row is not None
+        assert row.target_type == "live_game"
+        db.add(
+            FilmSession(
+                id=game_id,
+                session_type="game",
+                title="Colliding film session",
+                session_date="2026-12-11",
+                opponent="Waverly",
+                coach_email="coach@example.com",
+            )
+        )
+        db.commit()
+    token = created.json()["url"].rstrip("/").split("/")[-1]
+    view = client.get(f"/api/share/{token}")
+    assert view.status_code == 200
+    assert view.json()["title"] == "MCA vs Waverly"
+    assert "Colliding film session" not in json.dumps(view.json())
+
+
+def test_api_docs_follow_auth_mode_and_flag(monkeypatch):
+    monkeypatch.setattr(settings, "auth_mode", "dev")
+    monkeypatch.setattr(settings, "enable_api_docs", False)
+    assert settings.api_docs_enabled is True
+    monkeypatch.setattr(settings, "auth_mode", "")
+    monkeypatch.setattr(settings, "enable_api_docs", False)
+    assert settings.api_docs_enabled is False
+    monkeypatch.setattr(settings, "enable_api_docs", True)
+    assert settings.api_docs_enabled is True
+    assert app.docs_url == "/docs"
+
+
+def test_write_secret_text_creates_owner_only_file(tmp_path):
+    path = tmp_path / "google_token.json"
+    write_secret_text(path, '{"ok": true}')
+    assert path.read_text(encoding="utf-8") == '{"ok": true}'
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_nginx_masks_share_tokens_in_referer_and_sets_policy():
+    text = Path("/workspace/frontend/nginx.conf").read_text(encoding="utf-8")
+    assert 'add_header Referrer-Policy "no-referrer" always;' in text
+    assert "map $http_referer $safe_http_referer" in text
+    log_format = text.split("log_format redacted", 1)[1].split("server {", 1)[0]
+    assert "$safe_http_referer" in log_format
+    assert "$http_referer" not in log_format
+    assert "$safe_request_uri" in log_format

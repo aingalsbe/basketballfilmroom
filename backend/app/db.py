@@ -256,6 +256,9 @@ def _run_lightweight_migrations() -> None:
         "live_game_sessions": [
             ("scheduled_start_at", "DATETIME"),
         ],
+        "share_links": [
+            ("target_type", "VARCHAR(24) DEFAULT ''"),
+        ],
     }
 
     with engine.begin() as conn:

@@ -27,6 +27,7 @@ public_router = APIRouter(prefix="/api/share", tags=["share-public"])
 
 _NOT_FOUND = HTTPException(status_code=404, detail="Not found")
 _RATE_HITS: dict[str, deque[float]] = defaultdict(deque)
+_RATE_MAP_MAX = 4096
 
 
 class ShareLinkCreate(BaseModel):
@@ -66,19 +67,36 @@ def _as_aware(value: dt.datetime | None) -> dt.datetime | None:
     return value
 
 
+def reset_share_rate_limit() -> None:
+    _RATE_HITS.clear()
+
+
 def _client_ip(request: Request) -> str:
-    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    if real_ip:
+        return real_ip
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
+
+
+def _evict_rate_map(now: float) -> None:
+    stale = [ip for ip, hits in _RATE_HITS.items() if not hits or hits[-1] < now - 60.0]
+    for ip in stale:
+        _RATE_HITS.pop(ip, None)
+    overflow = len(_RATE_HITS) - _RATE_MAP_MAX
+    if overflow <= 0:
+        return
+    oldest = sorted(_RATE_HITS.items(), key=lambda item: item[1][-1] if item[1] else 0.0)
+    for ip, _hits in oldest[:overflow]:
+        _RATE_HITS.pop(ip, None)
 
 
 def _enforce_rate_limit(request: Request) -> None:
     limit = max(1, int(settings.share_rate_limit_per_minute or 30))
     now = time.time()
     window_start = now - 60.0
+    _evict_rate_map(now)
     hits = _RATE_HITS[_client_ip(request)]
     while hits and hits[0] < window_start:
         hits.popleft()
@@ -93,13 +111,19 @@ def _share_headers(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
-def _target_exists(db: Session, kind: str, target_id: str) -> bool:
+def _resolve_target_type(db: Session, kind: str, target_id: str) -> str | None:
     if kind == "scout":
-        return db.get(OpponentScout, target_id) is not None
-    if db.get(LiveGameSession, target_id) is not None:
-        return True
+        return "scout" if db.get(OpponentScout, target_id) is not None else None
+    live = db.get(LiveGameSession, target_id)
     session = db.get(FilmSession, target_id)
-    return session is not None and session.session_type == "game"
+    film_ok = session is not None and session.session_type == "game"
+    if live is not None and film_ok:
+        return None
+    if live is not None:
+        return "live_game"
+    if film_ok:
+        return "film_session"
+    return None
 
 
 def _public_url(token: str) -> str:
@@ -126,7 +150,8 @@ def create_share_link(
     db: Session = Depends(get_db),
     user: AuthUser = Depends(require_user),
 ):
-    if not _target_exists(db, payload.kind, payload.target_id):
+    target_type = _resolve_target_type(db, payload.kind, payload.target_id)
+    if not target_type:
         raise HTTPException(status_code=404, detail="Share target not found")
     token = secrets.token_urlsafe(32)
     expires_at = None
@@ -136,6 +161,7 @@ def create_share_link(
     row = ShareLink(
         token_hash=hash_share_token(token),
         kind=payload.kind,
+        target_type=target_type,
         target_id=payload.target_id,
         created_by=user.email,
         expires_at=expires_at,
@@ -174,6 +200,38 @@ def revoke_share_link(link_id: str, db: Session = Depends(get_db)):
     return Response(status_code=204)
 
 
+def _render_share_payload(db: Session, row: ShareLink) -> dict[str, Any]:
+    target_type = (row.target_type or "").strip()
+    if row.kind == "scout" or target_type == "scout":
+        scout = db.get(OpponentScout, row.target_id)
+        if scout is None:
+            raise _NOT_FOUND
+        return redact_scout_view(scout)
+
+    if target_type == "live_game":
+        live = db.get(LiveGameSession, row.target_id)
+        if live is None:
+            raise _NOT_FOUND
+        return redact_live_game_view(live)
+
+    if target_type == "film_session":
+        session = db.get(FilmSession, row.target_id)
+        if session is None or session.session_type != "game":
+            raise _NOT_FOUND
+        return redact_film_session_view(session, db.query(Player).all())
+
+    # Legacy rows created before target_type existed: keep the previous lookup order.
+    if row.kind == "game":
+        live = db.get(LiveGameSession, row.target_id)
+        if live is not None:
+            return redact_live_game_view(live)
+        session = db.get(FilmSession, row.target_id)
+        if session is None or session.session_type != "game":
+            raise _NOT_FOUND
+        return redact_film_session_view(session, db.query(Player).all())
+    raise _NOT_FOUND
+
+
 def _load_active_link(db: Session, token: str) -> ShareLink:
     if not token or len(token) > 128:
         raise _NOT_FOUND
@@ -191,24 +249,7 @@ def get_shared_view(token: str, request: Request, response: Response, db: Sessio
     _share_headers(response)
     _enforce_rate_limit(request)
     row = _load_active_link(db, token)
-    payload: dict[str, Any]
-    if row.kind == "scout":
-        scout = db.get(OpponentScout, row.target_id)
-        if scout is None:
-            raise _NOT_FOUND
-        payload = redact_scout_view(scout)
-    elif row.kind == "game":
-        live = db.get(LiveGameSession, row.target_id)
-        if live is not None:
-            payload = redact_live_game_view(live)
-        else:
-            session = db.get(FilmSession, row.target_id)
-            if session is None or session.session_type != "game":
-                raise _NOT_FOUND
-            roster = db.query(Player).all()
-            payload = redact_film_session_view(session, roster)
-    else:
-        raise _NOT_FOUND
+    payload = _render_share_payload(db, row)
     row.view_count = int(row.view_count or 0) + 1
     db.commit()
     return payload

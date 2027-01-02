@@ -19,8 +19,15 @@ def restrict_secret_file(path: str | Path) -> None:
 def write_secret_text(path: str | Path, contents: str) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(contents, encoding="utf-8")
-    restrict_secret_file(target)
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, SECRET_FILE_MODE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(contents)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    os.chmod(target, SECRET_FILE_MODE)
 
 
 def chmod_existing_secret_files() -> None:

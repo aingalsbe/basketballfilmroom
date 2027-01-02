@@ -208,10 +208,10 @@ def google_oauth_callback(
         os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
 
     verifier_row, code_verifier = _load_oauth_state(db, state)
+    if verifier_row:
+        db.delete(verifier_row)
+        db.commit()
     if not state or not code_verifier:
-        if verifier_row:
-            db.delete(verifier_row)
-            db.commit()
         raise HTTPException(status_code=400, detail=_OAUTH_GENERIC_ERROR)
 
     try:
@@ -224,10 +224,6 @@ def google_oauth_callback(
         )
         flow.fetch_token(code=code)
         write_secret_text(settings.google_token_file, flow.credentials.to_json())
-
-        if verifier_row:
-            db.delete(verifier_row)
-            db.commit()
     except HTTPException:
         raise
     except Exception:
@@ -249,10 +245,10 @@ def save_youtube_cookies(payload: YouTubeCookiesPayload):
         raise HTTPException(status_code=400, detail="Cookies file is too large.")
 
     first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
-    if first_line != "# Netscape HTTP Cookie File":
+    if first_line not in {"# Netscape HTTP Cookie File", "# HTTP Cookie File"}:
         raise HTTPException(
             status_code=400,
-            detail="Invalid cookies.txt format. The file must start with the Netscape HTTP Cookie File header.",
+            detail="Invalid cookies.txt format. The file must start with a Netscape or HTTP Cookie File header.",
         )
 
     cookie_lines = [

@@ -365,6 +365,7 @@ class ShareLink(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)  # scout | game
+    target_type: Mapped[str] = mapped_column(String(24), default="")  # scout | live_game | film_session
     target_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     created_by: Mapped[str] = mapped_column(String(160), default="")
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

@@ -14,6 +14,8 @@ _SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?://|gs://)[^\s\"'<>]+", re.IGNORECASE)
+_DATA_PATH_RE = re.compile(r"/app/data[^\s\"'<>]*")
 _DROP_KEYS = {
     "id",
     "scout_id",
@@ -40,7 +42,9 @@ def _scrub(value: Any) -> Any:
     if isinstance(value, list):
         return [_scrub(item) for item in value]
     if isinstance(value, str):
-        return _EMAIL_RE.sub("[redacted]", value)
+        scrubbed = _EMAIL_RE.sub("[redacted]", value)
+        scrubbed = _URL_RE.sub("[redacted]", scrubbed)
+        return _DATA_PATH_RE.sub("[redacted]", scrubbed)
     return value
 
 

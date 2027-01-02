@@ -81,6 +81,7 @@ class Settings(BaseSettings):
     oauth_state_ttl_seconds: int = 600
     youtube_cookies_max_bytes: int = 262144
     share_rate_limit_per_minute: int = 30
+    enable_api_docs: bool = False
 
     # Swarm / Media Tuning
     practice_window_seconds: int = 150  # 2.5 min chunks for practice drills
@@ -103,6 +104,10 @@ class Settings(BaseSettings):
     @property
     def auth_dev_bypass(self) -> bool:
         return self.auth_mode.strip().lower() == "dev"
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        return self.auth_dev_bypass or bool(self.enable_api_docs)
 
     @property
     def allowed_email_set(self) -> set[str]:
