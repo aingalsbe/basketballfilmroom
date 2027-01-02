@@ -259,6 +259,9 @@ class OpponentScout(Base):
     status_message: Mapped[str] = mapped_column(Text, default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
     execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
+    estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_incomplete: Mapped[bool] = mapped_column(Boolean, default=False)
+    has_billed_cost: Mapped[bool] = mapped_column(Boolean, default=False)
 
     # Checkpointed play-by-play events, Stage 1.5/2 observations checkpoint & computed two-team report
     events_json: Mapped[list | None] = mapped_column(JSON, nullable=True)

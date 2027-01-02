@@ -269,6 +269,9 @@ def _run_lightweight_migrations() -> None:
             ("team_a_roster_text", "TEXT DEFAULT ''"),
             ("team_b_roster_text", "TEXT DEFAULT ''"),
             ("checkpoint_json", "JSON"),
+            ("estimated_cost_usd", "FLOAT DEFAULT 0"),
+            ("cost_incomplete", "BOOLEAN DEFAULT 0"),
+            ("has_billed_cost", "BOOLEAN DEFAULT 0"),
         ],
         "live_game_sessions": [
             ("scheduled_start_at", "DATETIME"),

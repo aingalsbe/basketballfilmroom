@@ -84,7 +84,7 @@ def cache_write_rate(model: str | None, as_of: dt.date | None = None) -> float |
     if price.cache_write_per_million is not None:
         return price.cache_write_per_million
     key = normalize_model_name(model)
-    day = as_of or dt.date.today()
+    day = as_of or dt.datetime.now(dt.timezone.utc).date()
     if key.startswith("gemini-4-") and day >= CACHE_WRITE_SURCHARGE_START:
         return price.input_per_million * GEMINI4_CACHE_WRITE_MULTIPLIER
     return price.input_per_million
@@ -145,11 +145,19 @@ def extract_usage_metadata(response: Any) -> dict[str, int]:
     candidates = _as_int(getter("candidates_token_count", 0))
     thoughts = _as_int(getter("thoughts_token_count", 0))
     cached = _as_int(getter("cached_content_token_count", 0))
-    cache_write = _as_int(
-        getter("cache_write_token_count", 0)
-        or getter("cache_creation_token_count", 0)
-        or getter("cached_content_write_token_count", 0)
-    )
+    raw_write = None
+    if isinstance(meta, dict):
+        for key in ("cache_write_token_count", "cache_creation_token_count", "cached_content_write_token_count"):
+            if key in meta and meta.get(key) is not None:
+                raw_write = meta.get(key)
+                break
+    else:
+        for key in ("cache_write_token_count", "cache_creation_token_count", "cached_content_write_token_count"):
+            if hasattr(meta, key) and getattr(meta, key) is not None:
+                raw_write = getattr(meta, key)
+                break
+    cache_write = _as_int(raw_write)
+    cache_write_reported = raw_write is not None
     total = _as_int(getter("total_token_count", 0))
     if prompt == 0 and candidates == 0 and thoughts == 0 and total == 0 and cached == 0 and cache_write == 0:
         return {}
@@ -159,8 +167,25 @@ def extract_usage_metadata(response: Any) -> dict[str, int]:
         "thoughts_token_count": thoughts,
         "cached_content_token_count": cached,
         "cache_write_token_count": cache_write,
+        "cache_write_reported": cache_write_reported,
         "total_token_count": total or (prompt + candidates + thoughts),
     }
+
+
+def cache_write_tokens_reported(usage: dict[str, int] | None) -> bool:
+    return bool(usage) and "cache_write_token_count" in usage and usage.get("cache_write_token_count") is not None
+
+
+def gemini4_cache_write_unreported(model: str | None, usage: dict[str, int] | None, as_of: dt.date | None = None) -> bool:
+    """True when Gemini 4 cache-write tokens are not exposed, so the surcharge cannot be applied."""
+    key = normalize_model_name(model)
+    day = as_of or dt.datetime.now(dt.timezone.utc).date()
+    if not key.startswith("gemini-4-") or day < CACHE_WRITE_SURCHARGE_START:
+        return False
+    if not usage:
+        return True
+    # The installed SDK reports cached reads only. Write counts are absent, not zero.
+    return int(usage.get("cache_write_token_count") or 0) == 0 and not usage.get("cache_write_reported")
 
 
 def cost_from_usage_metadata(
@@ -168,7 +193,12 @@ def cost_from_usage_metadata(
     usage: dict[str, int] | None,
     as_of: dt.date | None = None,
 ) -> float:
-    """Bill a single Gemini call from usage_metadata. Thinking tokens use the output rate."""
+    """Bill a single Gemini call from usage_metadata. Thinking tokens use the output rate.
+
+    prompt_token_count already includes cached reads, so cached tokens are subtracted
+    and billed at the cached-read rate. Cache-write tokens are billed only when the
+    API reports them separately; they are not inferred from prompt tokens.
+    """
     if not usage:
         return 0.0
     price = price_for_model(model)

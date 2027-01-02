@@ -568,6 +568,8 @@ class CostEstimateResponse(BaseModel):
     estimated_total_usd: float
     window_count: int
     notes: str
+    cost_incomplete: bool = False
+    unknown_models: list[str] = []
 
 
 # ---------------------------------------------------------------------------
@@ -1077,6 +1079,8 @@ class OpponentScoutDetailOut(BaseModel):
     status_message: str
     error_message: str
     execution_mode: str
+    estimated_cost_usd: float = 0.0
+    cost_incomplete: bool = False
     events_json: list[dict] | None = None
     report_json: dict | None = None
     drive_folder_url: str

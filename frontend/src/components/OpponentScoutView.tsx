@@ -267,10 +267,16 @@ export function OpponentScoutView({
   async function handleRerun() {
     if (!detail) return;
     setDetailError('');
-    await api.runOpponentScout(detail.id);
-    setConfirmRetry(false);
-    pushToast(detail.status === 'interrupted' ? 'Retrying Opponent Scout…' : 'Re-running Opponent Scout…', 'info');
-    await refreshDetail(detail.id);
+    try {
+      await api.runOpponentScout(detail.id);
+      setConfirmRetry(false);
+      pushToast(detail.status === 'interrupted' ? 'Retrying Opponent Scout…' : 'Re-running Opponent Scout…', 'info');
+      await refreshDetail(detail.id);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not start Opponent Scout.';
+      setDetailError(msg);
+      pushToast(msg, 'error');
+    }
   }
 
   async function handleCancelScout() {
@@ -578,6 +584,7 @@ export function OpponentScoutView({
             <div>
               <div className="meta-row" style={{ marginBottom: 4 }}>
                 <span className="tag tag-accent">OPPONENT SCOUT</span>
+                <span className="tag">AI cost ${(detail.estimated_cost_usd || 0).toFixed(2)}{detail.cost_incomplete ? ' incomplete' : ''}</span>
                 {detail.game_date && <span className="tag mono">{detail.game_date}</span>}
                 {detail.duration_sec > 0 && <span className="tag mono">{fmtDuration(detail.duration_sec)}</span>}
                 {teamA && teamB && (

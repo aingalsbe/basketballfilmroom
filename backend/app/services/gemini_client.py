@@ -14,7 +14,12 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from app.config import settings
-from app.services.pricing import cost_from_usage_metadata, extract_usage_metadata, price_for_model
+from app.services.pricing import (
+    cost_from_usage_metadata,
+    extract_usage_metadata,
+    gemini4_cache_write_unreported,
+    price_for_model,
+)
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -178,6 +183,7 @@ class GeminiClient:
         self.usage_calls = 0
         self.unmetered_calls = 0
         self.unknown_model_calls = 0
+        self.cache_write_unreported_calls = 0
         self.total_prompt_tokens = 0
         self.total_output_tokens = 0
         self.total_thinking_tokens = 0
@@ -188,7 +194,7 @@ class GeminiClient:
 
     @property
     def cost_incomplete(self) -> bool:
-        return self.unmetered_calls > 0 or self.unknown_model_calls > 0
+        return self.unmetered_calls > 0 or self.unknown_model_calls > 0 or self.cache_write_unreported_calls > 0
 
     def _record_usage(self, response, model: str) -> None:
         usage = extract_usage_metadata(response)
@@ -197,6 +203,8 @@ class GeminiClient:
             self.last_call_had_usage = bool(usage)
             if unknown:
                 self.unknown_model_calls += 1
+            if usage and gemini4_cache_write_unreported(model, usage):
+                self.cache_write_unreported_calls += 1
             if not usage:
                 self.unmetered_calls += 1
                 self.last_call_cost_usd = 0.0

@@ -809,6 +809,17 @@ class LiveGameWatcherEngine:
         sm.halftime_chunks_seen = int(checkpoint.get("halftime_chunks_seen") or 0)
         sm.final_confirm_chunks = int(checkpoint.get("final_confirm_chunks") or 0)
         sm.quarter_elapsed_sec = int(checkpoint.get("quarter_elapsed_sec") or 0)
+        saved_phase = resume_phase if resume_phase and resume_phase != "INTERRUPTED" else ""
+        vod_cursor_sec = float(checkpoint.get("vod_cursor_sec") or 0.0)
+        vod_chunk_index = int(checkpoint.get("vod_chunk_index") or 0)
+        live_timeline_offset_sec = float(checkpoint.get("live_timeline_offset_sec") or 0.0)
+        if not live_timeline_offset_sec and events:
+            live_timeline_offset_sec = max(float(ev.get("stream_sec") or 0.0) for ev in events)
+        if not vod_cursor_sec and events and not is_live_stream:
+            step = float(max(20, settings.live_chunk_seconds))
+            last_event_sec = max(float(ev.get("stream_sec") or 0.0) for ev in events)
+            vod_cursor_sec = (int(last_event_sec // step) + 1) * step
+            vod_chunk_index = max(vod_chunk_index, int(vod_cursor_sec // step))
         if events or sm.chunks_processed:
             sm.status_message = "Resuming from saved plays after interruption…"
 
@@ -843,6 +854,10 @@ class LiveGameWatcherEngine:
                     "halftime_chunks_seen": sm.halftime_chunks_seen,
                     "final_confirm_chunks": sm.final_confirm_chunks,
                     "quarter_elapsed_sec": sm.quarter_elapsed_sec,
+                    "vod_cursor_sec": vod_cursor_sec,
+                    "vod_chunk_index": vod_chunk_index,
+                    "live_timeline_offset_sec": live_timeline_offset_sec,
+                    "saved_phase": sm.phase,
                 },
                 "tip_off_at": sm.tip_off_at,
                 "ended_at": sm.ended_at,
@@ -979,6 +994,8 @@ class LiveGameWatcherEngine:
                     chunks_dir=chunks_dir,
                     chunk_seconds=settings.live_chunk_seconds,
                     resolve_url_fn=_refresh_url,
+                    timeline_offset_sec=live_timeline_offset_sec,
+                    start_index=int(sm.chunks_processed or sm.live_chunks_charted or 0),
                 )
                 try:
                     async for chunk in segmenter.iter_chunks(should_stop=_apply_pending_overrides):
@@ -1004,6 +1021,10 @@ class LiveGameWatcherEngine:
                                 timezone_name=timezone_name,
                             )
                             estimated_cost += cost
+                            live_timeline_offset_sec = max(
+                                live_timeline_offset_sec,
+                                float(chunk.stream_offset_sec) + float(chunk.duration_sec),
+                            )
                         except Exception as exc:
                             logger.warning("Chunk %d analysis failed (continuing stream): %s", chunk.index, exc)
                             sm.status_message = f"Temporary AI hiccup on chunk {chunk.index + 1} — continuing stream…"
@@ -1025,6 +1046,7 @@ class LiveGameWatcherEngine:
                     sm.status_message = "Broadcast stream ended — finalizing BoxScore & PlayByPlay XLSX…"
         else:
             # Recorded VOD mode (YouTube video or archived Hudl broadcast) through the exact same state machine!
+            resume_vod = bool(vod_cursor_sec or vod_chunk_index or events)
             sm.phase = "DOWNLOADING_VOD"
             sm.status_message = "Downloading recorded video for automated Tip-Off → Final analysis…"
             _sync_db(status="watching")
@@ -1047,12 +1069,15 @@ class LiveGameWatcherEngine:
 
             step_sec = float(max(20, settings.live_chunk_seconds))
             overlap_sec = 4.0
-            resume_chunks = int(sm.chunks_processed or 0)
-            cursor = min(total_dur, resume_chunks * step_sec)
-            chunk_idx = resume_chunks
-            if resume_chunks:
+            cursor = min(total_dur, max(0.0, vod_cursor_sec))
+            chunk_idx = max(0, vod_chunk_index)
+            if resume_vod:
+                if saved_phase and saved_phase not in {"DOWNLOADING_VOD", "INTERRUPTED", ""}:
+                    sm.phase = saved_phase
+                elif sm.live_chunks_charted or events:
+                    sm.phase = "LIVE_Q1" if sm.current_period <= 1 else sm.phase
                 sm.status_message = (
-                    f"Video ready ({round(total_dur / 60.0, 1)} min) — resuming from saved chunk {resume_chunks}…"
+                    f"Video ready ({round(total_dur / 60.0, 1)} min) — resuming from {cursor:.0f}s / chunk {chunk_idx}…"
                 )
             else:
                 sm.phase = "PRE_GAME_WARMUP"
@@ -1101,6 +1126,8 @@ class LiveGameWatcherEngine:
                     )
                     estimated_cost += cost
                     consecutive_failures = 0
+                    vod_cursor_sec = cursor + step_sec
+                    vod_chunk_index = chunk_idx + 1
                 except Exception as exc:
                     consecutive_failures += 1
                     logger.warning("VOD chunk %d failed (continuing): %s", chunk_idx, exc)

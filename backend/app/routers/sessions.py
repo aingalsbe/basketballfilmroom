@@ -587,6 +587,9 @@ async def _execute_swarm_job_inner(session_id: str) -> None:
                 ]
             )
 
+            swarm_holder: dict[str, BasketballFilmSwarm | None] = {"swarm": None}
+            cost_baseline = float(session.estimated_cost_usd or 0.0) if session.has_billed_cost else 0.0
+
             def _on_progress(stage: str, pct: int, msg: str) -> None:
                 with SessionLocal() as p_db:
                     s_row = p_db.get(FilmSession, session_id)
@@ -595,6 +598,11 @@ async def _execute_swarm_job_inner(session_id: str) -> None:
                         s_row.status = "synthesizing" if stage == "ready" else stage
                         s_row.progress_pct = 99 if stage == "ready" else pct
                         s_row.status_message = msg
+                        active = swarm_holder["swarm"]
+                        if active is not None and (active.gemini.usage_calls or active.gemini.cost_incomplete):
+                            s_row.estimated_cost_usd = round(cost_baseline + float(active.gemini.total_cost_usd or 0.0), 4)
+                            s_row.cost_incomplete = bool(s_row.cost_incomplete or active.gemini.cost_incomplete)
+                            s_row.has_billed_cost = True
                         p_db.commit()
 
             app_cfg = _load_app_settings(db)
@@ -641,6 +649,7 @@ async def _execute_swarm_job_inner(session_id: str) -> None:
                     cached_verified = None
 
             swarm = BasketballFilmSwarm()
+            swarm_holder["swarm"] = swarm
             work_dir = settings.storage_path / "sessions" / session_id / "work"
             video_path = Path(session.video_path) if session.video_path else None
 
@@ -688,9 +697,8 @@ async def _execute_swarm_job_inner(session_id: str) -> None:
                 on_progress=_on_progress,
             )
             swarm.gemini.log_job_usage("film_session", session_id)
-            prior_cost = float(session.estimated_cost_usd or 0.0) if session.has_billed_cost else 0.0
             if swarm.gemini.usage_calls or swarm.gemini.cost_incomplete:
-                session.estimated_cost_usd = round(prior_cost + float(swarm.gemini.total_cost_usd or 0.0), 4)
+                session.estimated_cost_usd = round(cost_baseline + float(swarm.gemini.total_cost_usd or 0.0), 4)
                 session.cost_incomplete = bool(session.cost_incomplete or swarm.gemini.cost_incomplete)
                 session.has_billed_cost = True
 
@@ -764,8 +772,12 @@ async def _execute_swarm_job_inner(session_id: str) -> None:
             logger.exception("Swarm pipeline failed for session %s", session_id)
             if "swarm" in locals():
                 swarm.gemini.log_job_usage("film_session", session_id)
-                prior_cost = float(session.estimated_cost_usd or 0.0) if session.has_billed_cost else 0.0
-                session.estimated_cost_usd = round(prior_cost + float(swarm.gemini.total_cost_usd or 0.0), 4)
+                baseline = float(session.estimated_cost_usd or 0.0) if session.has_billed_cost else 0.0
+                # If progress already persisted this attempt, baseline may already include it.
+                # Recompute from the attempt start when the holder is available.
+                if "cost_baseline" in locals():
+                    baseline = cost_baseline
+                session.estimated_cost_usd = round(baseline + float(swarm.gemini.total_cost_usd or 0.0), 4)
                 session.cost_incomplete = bool(session.cost_incomplete or swarm.gemini.cost_incomplete)
                 session.has_billed_cost = True
             session.status = "failed"

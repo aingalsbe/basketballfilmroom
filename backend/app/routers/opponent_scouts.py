@@ -614,6 +614,9 @@ async def _execute_opponent_scout_job_inner(scout_id: str) -> None:
         if not scout:
             return
 
+        pipeline_holder: dict[str, object] = {"pipeline": None}
+        cost_baseline = float(scout.estimated_cost_usd or 0.0) if scout.has_billed_cost else 0.0
+
         def _on_progress(stage: str, pct: int, msg: str) -> None:
             if _is_scout_cancelled(scout_id):
                 return
@@ -623,6 +626,12 @@ async def _execute_opponent_scout_job_inner(scout_id: str) -> None:
                     row.status = "synthesizing" if stage == "ready" else stage
                     row.progress_pct = 99 if stage == "ready" else pct
                     row.status_message = msg
+                    active = pipeline_holder["pipeline"]
+                    gemini = getattr(active, "gemini", None)
+                    if gemini is not None and (gemini.usage_calls or gemini.cost_incomplete):
+                        row.estimated_cost_usd = round(cost_baseline + float(gemini.total_cost_usd or 0.0), 4)
+                        row.cost_incomplete = bool(row.cost_incomplete or gemini.cost_incomplete)
+                        row.has_billed_cost = True
                     p_db.commit()
 
         try:
@@ -765,6 +774,7 @@ async def _execute_opponent_scout_job_inner(scout_id: str) -> None:
             cached_checkpoint = scout.checkpoint_json if isinstance(scout.checkpoint_json, dict) else None
 
             pipeline = OpponentScoutPipeline()
+            pipeline_holder["pipeline"] = pipeline
             work_dir = settings.storage_path / "opponent_scouts" / scout_id / "work"
             video_path = Path(scout.video_path) if scout.video_path else None
 
@@ -803,6 +813,10 @@ async def _execute_opponent_scout_job_inner(scout_id: str) -> None:
                 on_progress=_on_progress,
             )
             pipeline.gemini.log_job_usage("opponent_scout", scout_id)
+            if pipeline.gemini.usage_calls or pipeline.gemini.cost_incomplete:
+                scout.estimated_cost_usd = round(cost_baseline + float(pipeline.gemini.total_cost_usd or 0.0), 4)
+                scout.cost_incomplete = bool(scout.cost_incomplete or pipeline.gemini.cost_incomplete)
+                scout.has_billed_cost = True
             if pipeline.gemini.cost_incomplete:
                 logger.warning("Opponent scout %s finished with incomplete Gemini cost metadata", scout_id)
 
@@ -854,6 +868,11 @@ async def _execute_opponent_scout_job_inner(scout_id: str) -> None:
             logger.exception("Opponent Scout pipeline failed for %s", scout_id)
             if "pipeline" in locals():
                 pipeline.gemini.log_job_usage("opponent_scout", scout_id)
+                if pipeline.gemini.usage_calls or pipeline.gemini.cost_incomplete:
+                    baseline = cost_baseline if "cost_baseline" in locals() else 0.0
+                    scout.estimated_cost_usd = round(baseline + float(pipeline.gemini.total_cost_usd or 0.0), 4)
+                    scout.cost_incomplete = bool(scout.cost_incomplete or pipeline.gemini.cost_incomplete)
+                    scout.has_billed_cost = True
             scout.status = "failed"
             scout.error_message = f"{type(exc).__name__}: {exc}"
             scout.status_message = "Opponent Scout failed."
@@ -876,10 +895,10 @@ def run_opponent_scout(
     scout = db.get(OpponentScout, scout_id)
     if not scout:
         raise HTTPException(status_code=404, detail="Opponent Scout not found.")
-    _CANCELLED_SCOUT_IDS.discard(scout_id)
     if scout_id in _ACTIVE_SCOUT_IDS or not claim_scout_run(db, scout_id):
         db.refresh(scout)
         raise HTTPException(status_code=409, detail=f"Opponent Scout is '{scout.status}' and cannot be started again yet.")
+    _CANCELLED_SCOUT_IDS.discard(scout_id)
     db.refresh(scout)
     background_tasks.add_task(_run_scout_sync_wrapper, scout_id)
     return _to_scout_detail(scout)

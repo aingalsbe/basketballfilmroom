@@ -163,10 +163,16 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
 
   async function handleRerun() {
     if (!session) return;
-    await api.runSessionSwarm(session.id);
-    setConfirmRetry(false);
-    pushToast(session.status === 'interrupted' ? 'Retrying Film Swarm analysis…' : 'Re-running Film Swarm analysis…', 'info');
-    await refreshSession();
+    try {
+      await api.runSessionSwarm(session.id);
+      setConfirmRetry(false);
+      pushToast(session.status === 'interrupted' ? 'Retrying Film Swarm analysis…' : 'Re-running Film Swarm analysis…', 'info');
+      await refreshSession();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Could not start Swarm analysis.';
+      setError(msg);
+      pushToast(msg, 'error');
+    }
   }
 
   async function handleConfirmDeleteVideo() {
@@ -230,6 +236,7 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
             <span className="tag tag-accent">{session.session_type.toUpperCase()}</span>
             <span className="tag mono">{session.session_date}</span>
             <span className="tag">{session.execution_mode === 'live' ? 'Live Gemini' : 'Demo Mode'}</span>
+            <span className="tag">AI cost ${session.estimated_cost_usd.toFixed(2)}{session.cost_incomplete ? ' incomplete' : ''}</span>
             {session.video_filename && <span className="tag">{session.video_filename}</span>}
           </div>
           <h1>{session.title}</h1>

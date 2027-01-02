@@ -14,6 +14,7 @@ from app.services.pricing import (
     ESTIMATE_PROMPT_TOKENS_PER_WINDOW,
     cost_usd,
     estimate_video_call_usd,
+    price_for_model,
     video_tokens_per_sec,
 )
 
@@ -328,15 +329,25 @@ def estimate_tier1_cost(
     pro_output_tokens = scout_calls * 950  # Clipboard concise outputs
     pro_usd = cost_usd(settings.gemini_pro_model, pro_input_tokens, pro_output_tokens)
 
+    unknown_models = [
+        name
+        for name in (settings.gemini_flash_model, settings.gemini_pro_model, settings.gemini_lite_model)
+        if price_for_model(name) is None
+    ]
     total_usd = round(flash_usd + pro_usd, 2)
+    notes = (
+        f"Tier 1 VLM estimate ({window_count} windows via {settings.gemini_flash_model} + "
+        f"{scout_calls} batched grading passes; $0 GPU idle)."
+    )
+    if unknown_models:
+        notes += " Unknown model price: " + ", ".join(unknown_models) + ". Estimate is incomplete."
     return {
         "active_minutes": round(effective_minutes, 1),
         "estimated_flash_usd": round(flash_usd, 2),
         "estimated_pro_usd": round(pro_usd, 2),
         "estimated_total_usd": total_usd,
         "window_count": window_count,
-        "notes": (
-            f"Tier 1 VLM estimate ({window_count} windows via {settings.gemini_flash_model} + "
-            f"{scout_calls} batched grading passes; $0 GPU idle)."
-        ),
+        "cost_incomplete": bool(unknown_models),
+        "unknown_models": unknown_models,
+        "notes": notes,
     }

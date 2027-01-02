@@ -666,7 +666,7 @@ export function LiveGameView({
               <span>Live play chunks: <strong>{detail.live_chunks_charted}</strong></span>
               <span>Warmup/Halftime ignored: <strong>{detail.ignored_warmup_chunks}</strong></span>
               <span>Events logged: <strong>{events.length}</strong></span>
-              <span>Est. AI cost: <strong>${detail.estimated_cost_usd.toFixed(2)}</strong></span>
+              <span>Est. AI cost: <strong>${detail.estimated_cost_usd.toFixed(2)}</strong>{detail.cost_incomplete ? ' (incomplete)' : ''}</span>
             </div>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

@@ -592,11 +592,15 @@ class LiveStreamSegmenter:
         chunks_dir: Path,
         chunk_seconds: int = 30,
         resolve_url_fn: Callable[[], str] | None = None,
+        timeline_offset_sec: float = 0.0,
+        start_index: int = 0,
     ) -> None:
         self.stream_url = stream_url
         self.chunks_dir = chunks_dir
         self.chunk_seconds = max(15, int(chunk_seconds or 30))
         self.resolve_url_fn = resolve_url_fn
+        self.timeline_offset_sec = max(0.0, float(timeline_offset_sec or 0.0))
+        self.start_index = max(0, int(start_index or 0))
         self._proc: subprocess.Popen | None = None
         self._stopped = False
 
@@ -647,9 +651,9 @@ class LiveStreamSegmenter:
         should_stop: Callable[[], bool] | None = None,
     ) -> AsyncIterator[CapturedChunk]:
         """Yield finalized rolling MP4 chunks asynchronously until stream ends or stop() is called."""
-        next_idx = 0
+        next_idx = self.start_index
         reconnects = 0
-        cumulative_sec = 0.0
+        cumulative_sec = self.timeline_offset_sec
         current_url = self.stream_url
 
         while not self._stopped and not (should_stop and should_stop()):

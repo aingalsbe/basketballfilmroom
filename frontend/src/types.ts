@@ -221,6 +221,7 @@ export interface SessionListItem {
   progress_pct: number;
   execution_mode: string;
   estimated_cost_usd: number;
+  cost_incomplete?: boolean;
   overall_team_grade: string;
   drive_folder_url: string;
   created_at: string;
@@ -245,6 +246,7 @@ export interface SessionDetail {
   error_message: string;
   execution_mode: string;
   estimated_cost_usd: number;
+  cost_incomplete?: boolean;
   official_stats_json: Record<string, unknown> | null;
   team_summary_json: TeamSummary | null;
   drive_folder_id: string;
@@ -664,6 +666,8 @@ export interface OpponentScoutDetail {
   status_message: string;
   error_message: string;
   execution_mode: string;
+  estimated_cost_usd?: number;
+  cost_incomplete?: boolean;
   events_json: OpponentScoutEvent[] | null;
   report_json: OpponentScoutReport | null;
   drive_folder_url: string;
@@ -891,6 +895,7 @@ export interface LiveGameDetail {
   live_chunks_charted: number;
   ignored_warmup_chunks: number;
   estimated_cost_usd: number;
+  cost_incomplete?: boolean;
   execution_mode: string;
   tip_off_at: string | null;
   ended_at: string | null;
