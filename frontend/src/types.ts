@@ -888,5 +888,60 @@ export interface LiveGameDetail {
   updated_at: string;
 }
 
+export interface ShareLink {
+  id: string;
+  kind: 'scout' | 'game';
+  target_id: string;
+  created_by: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  view_count: number;
+}
+
+export interface ShareLinkCreated extends ShareLink {
+  url: string;
+}
+
+export interface SharedPlayerLine {
+  jersey_number: string;
+  player_name: string;
+  points?: number;
+  stats?: Record<string, number | null | undefined>;
+  [key: string]: unknown;
+}
+
+export interface SharedView {
+  kind: 'scout' | 'game';
+  title?: string;
+  game_date?: string;
+  team_a_name?: string;
+  team_b_name?: string;
+  schema_version?: string;
+  game?: {
+    date?: string;
+    quarter_length_min?: number;
+    final_score?: { our_team?: number | null; opponent?: number | null };
+  };
+  teams?: {
+    our_team?: { name?: string; players?: SharedPlayerLine[]; totals?: Record<string, unknown> };
+    opponent?: { name?: string; players?: SharedPlayerLine[]; totals?: Record<string, unknown> };
+  };
+  team_a?: Record<string, unknown>;
+  team_b?: Record<string, unknown>;
+  quarter_scores?: Array<{ period?: string; team_a_points?: number; team_b_points?: number }>;
+  report_sections?: {
+    executive_summary?: string;
+    tendencies?: { team_a?: string[]; team_b?: string[] };
+    sets?: Array<{ focus_title?: string; summary?: string; team_a_notes?: string[]; team_b_notes?: string[] }>;
+    who_to_key_on?: string[];
+    perimeter_threats?: string[];
+    top_scorers?: { team_a?: SharedPlayerLine[]; team_b?: SharedPlayerLine[] };
+    shot_locations?: Record<string, unknown>;
+    press_zone?: Record<string, unknown>;
+  };
+  summary?: { overall_team_grade?: string; headline?: string };
+}
+
 
 

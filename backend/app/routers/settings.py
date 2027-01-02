@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
@@ -12,8 +13,12 @@ from app.config import settings
 from app.db import get_db
 from app.models import AppSetting
 from app.schemas import CostEstimateRequest, CostEstimateResponse
+from app.secure_files import write_secret_text
 from app.services.google_workspace import GOOGLE_SCOPES, GoogleWorkspacePublisher
 from app.services.media_prep import estimate_tier1_cost
+
+logger = logging.getLogger(__name__)
+_OAUTH_GENERIC_ERROR = "Google Workspace connection failed. Please retry Connect Google Workspace from Settings."
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -150,16 +155,42 @@ def get_google_auth_url(db: Session = Depends(get_db)):
     )
 
     # Persist PKCE code_verifier keyed by OAuth state so /google/callback can exchange the code cleanly
+    import json
+    import time
+
     state_key = f"oauth_pkce:{state}"
     existing = db.get(AppSetting, state_key)
-    verifier = flow.code_verifier or ""
+    stored = json.dumps({"code_verifier": flow.code_verifier or "", "created_at": time.time()})
     if existing:
-        existing.value = verifier
+        existing.value = stored
     else:
-        db.add(AppSetting(key=state_key, value=verifier))
+        db.add(AppSetting(key=state_key, value=stored))
     db.commit()
 
     return {"auth_url": auth_url}
+
+
+def _load_oauth_state(db: Session, state: str) -> tuple[AppSetting | None, str | None]:
+    import json
+    import time
+
+    if not state:
+        return None, None
+    row = db.get(AppSetting, f"oauth_pkce:{state}")
+    if not row:
+        return None, None
+    try:
+        payload = json.loads(row.value)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return row, None
+    if not isinstance(payload, dict):
+        return row, None
+    created_at = float(payload.get("created_at") or 0)
+    ttl = max(60, int(settings.oauth_state_ttl_seconds or 600))
+    if created_at <= 0 or (time.time() - created_at) > ttl:
+        return row, None
+    verifier = str(payload.get("code_verifier") or "")
+    return row, verifier or None
 
 
 @router.get("/google/callback")
@@ -168,7 +199,6 @@ def google_oauth_callback(
     state: str = Query(default=""),
     db: Session = Depends(get_db),
 ):
-    import logging
     import os
     from google_auth_oauthlib.flow import Flow
 
@@ -177,9 +207,12 @@ def google_oauth_callback(
     if settings.google_redirect_uri.startswith("http://localhost") or settings.google_redirect_uri.startswith("http://127.0.0.1"):
         os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
 
-    state_key = f"oauth_pkce:{state}" if state else ""
-    verifier_row = db.get(AppSetting, state_key) if state_key else None
-    code_verifier = verifier_row.value if verifier_row else None
+    verifier_row, code_verifier = _load_oauth_state(db, state)
+    if not state or not code_verifier:
+        if verifier_row:
+            db.delete(verifier_row)
+            db.commit()
+        raise HTTPException(status_code=400, detail=_OAUTH_GENERIC_ERROR)
 
     try:
         flow = Flow.from_client_config(
@@ -190,19 +223,16 @@ def google_oauth_callback(
             autogenerate_code_verifier=False,
         )
         flow.fetch_token(code=code)
-        token_path = Path(settings.google_token_file)
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(flow.credentials.to_json(), encoding="utf-8")
+        write_secret_text(settings.google_token_file, flow.credentials.to_json())
 
         if verifier_row:
             db.delete(verifier_row)
             db.commit()
-    except Exception as exc:
-        logging.getLogger(__name__).exception("Google OAuth token exchange failed")
-        raise HTTPException(
-            status_code=400,
-            detail=f"Google OAuth callback failed ({type(exc).__name__}: {exc}). Please retry Connect Google Workspace from Settings.",
-        ) from exc
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Google OAuth token exchange failed")
+        raise HTTPException(status_code=400, detail=_OAUTH_GENERIC_ERROR) from None
 
     target = settings.frontend_url.rstrip("/")
     return RedirectResponse(url=f"{target}/?google=connected")
@@ -213,6 +243,17 @@ def save_youtube_cookies(payload: YouTubeCookiesPayload):
     raw = (payload.cookies_txt or "").replace("\r\n", "\n").strip()
     if not raw:
         raise HTTPException(status_code=400, detail="Paste or upload a non-empty Netscape cookies.txt file.")
+
+    max_bytes = max(1024, int(settings.youtube_cookies_max_bytes or 262144))
+    if len(raw.encode("utf-8")) > max_bytes:
+        raise HTTPException(status_code=400, detail="Cookies file is too large.")
+
+    first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    if first_line != "# Netscape HTTP Cookie File":
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid cookies.txt format. The file must start with the Netscape HTTP Cookie File header.",
+        )
 
     cookie_lines = [
         ln.strip()
@@ -226,9 +267,7 @@ def save_youtube_cookies(payload: YouTubeCookiesPayload):
         )
 
     cookie_path = Path((settings.youtube_cookies_file or "./data/youtube_cookies.txt").strip())
-    cookie_path.parent.mkdir(parents=True, exist_ok=True)
-    header = "" if raw.startswith("# Netscape HTTP Cookie File") else "# Netscape HTTP Cookie File\n"
-    cookie_path.write_text(f"{header}{raw}\n", encoding="utf-8")
+    write_secret_text(cookie_path, f"{raw}\n")
     return {
         "youtube_cookies_configured": True,
         "youtube_cookies_count": len(cookie_lines),

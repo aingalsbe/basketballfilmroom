@@ -20,6 +20,7 @@ dependencies = [
     "google-cloud-storage>=2.18.0",
     "openpyxl>=3.1.5",
     "yt-dlp[default]>=2025.1.0",
+    "PyJWT[crypto]>=2.9.0",
 ]
 
 [project.optional-dependencies]

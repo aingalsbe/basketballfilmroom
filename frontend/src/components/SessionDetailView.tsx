@@ -12,6 +12,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { SharePanel } from './SharePanel';
 import { api } from '../api/client';
 import { gradeClass, toMetricPairs } from '../types';
 import type { AppSettings, ReportCard, SessionDetail } from '../types';
@@ -249,6 +250,7 @@ export function SessionDetailView({ sessionId, settings, onBack }: Props) {
           >
             <FolderUp size={15} /> {publishing ? 'Publishing…' : 'Publish Google Docs & Email Coach'}
           </button>
+          {session.session_type === 'game' && <SharePanel kind="game" targetId={session.id} disabled={isRunning} />}
         </div>
       </div>
 

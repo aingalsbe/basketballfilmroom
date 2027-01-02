@@ -19,6 +19,7 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
+import { SharePanel } from './SharePanel';
 import { api } from '../api/client';
 import type {
   AppSettings,
@@ -609,6 +610,7 @@ export function OpponentScoutView({
                   <FolderUp size={15} /> {publishing ? 'Publishing…' : 'Publish Google Doc'}
                 </button>
               )}
+              {report && <SharePanel kind="scout" targetId={detail.id} disabled={isRunning} />}
             </div>
           </div>
         </div>

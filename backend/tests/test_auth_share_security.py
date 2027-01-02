@@ -1,0 +1,523 @@
+"""Auth, share-link, OAuth state, and credential-file security tests."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import time
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+from fastapi.testclient import TestClient
+from jwt.algorithms import RSAAlgorithm
+
+from app.auth import reset_certs_cache
+from app.config import settings
+from app.db import SessionLocal, init_db
+from app.main import _ShareTokenLogFilter, app
+from app.models import AppSetting, FilmSession, LiveGameSession, OpponentScout, Player, ShareLink
+from app.routers.share import hash_share_token
+from app.secure_files import chmod_existing_secret_files, restrict_secret_file
+
+TEAM_DOMAIN = "courtiq-test.cloudflareaccess.com"
+AUD = "test-aud-tag"
+ALLOWED = "coach@example.com"
+KID = "test-kid-1"
+
+
+@pytest.fixture(scope="module")
+def rsa_keys():
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+    jwk = json.loads(RSAAlgorithm.to_jwk(public_key))
+    jwk.update({"kid": KID, "use": "sig", "alg": "RS256"})
+    return private_key, {"keys": [jwk]}
+
+
+def _make_token(private_key, *, email: str = ALLOWED, exp_delta: int = 3600, aud: str = AUD, kid: str = KID) -> str:
+    now = int(time.time())
+    payload = {
+        "email": email,
+        "aud": aud,
+        "iss": f"https://{TEAM_DOMAIN}",
+        "iat": now,
+        "exp": now + exp_delta,
+        "sub": "user-1",
+    }
+    pem = private_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    return jwt.encode(payload, pem, algorithm="RS256", headers={"kid": kid})
+
+
+@pytest.fixture
+def locked_auth(monkeypatch, rsa_keys):
+    _private, jwks = rsa_keys
+    monkeypatch.setattr(settings, "auth_mode", "")
+    monkeypatch.setattr(settings, "cf_access_team_domain", TEAM_DOMAIN)
+    monkeypatch.setattr(settings, "cf_access_aud", AUD)
+    monkeypatch.setattr(settings, "courtiq_allowed_emails", ALLOWED)
+    reset_certs_cache()
+    monkeypatch.setattr("app.auth.fetch_access_certs", lambda _url: jwks)
+    yield
+    reset_certs_cache()
+
+
+@pytest.fixture
+def client():
+    init_db()
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+PROTECTED_SAMPLES = [
+    ("GET", "/api/roster"),
+    ("GET", "/api/drills"),
+    ("GET", "/api/playbook"),
+    ("POST", "/api/stats/parse-csv"),
+    ("GET", "/api/sessions"),
+    ("GET", "/api/opponent-scouts"),
+    ("GET", "/api/live-games"),
+    ("GET", "/api/settings"),
+    ("GET", "/api/share-links"),
+]
+
+
+def test_health_stays_open_without_auth(locked_auth, client):
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+    assert "email" not in res.json()
+
+
+@pytest.mark.parametrize("method,path", PROTECTED_SAMPLES)
+def test_unauthenticated_routes_return_401(locked_auth, client, method, path):
+    res = client.request(method, path)
+    assert res.status_code == 401
+
+
+def test_bad_jwt_returns_401(locked_auth, client):
+    res = client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": "not-a-jwt"})
+    assert res.status_code == 401
+
+
+def test_expired_jwt_returns_401(locked_auth, client, rsa_keys):
+    private_key, _jwks = rsa_keys
+    token = _make_token(private_key, exp_delta=-30)
+    res = client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": token})
+    assert res.status_code == 401
+
+
+def test_non_allow_listed_email_returns_403(locked_auth, client, rsa_keys):
+    private_key, _jwks = rsa_keys
+    token = _make_token(private_key, email="intruder@example.com")
+    res = client.get("/api/settings", headers={"Cf-Access-Jwt-Assertion": token})
+    assert res.status_code == 403
+
+
+def test_allow_list_is_case_insensitive_exact_match(locked_auth, client, rsa_keys):
+    private_key, _jwks = rsa_keys
+    token = _make_token(private_key, email="Coach@Example.COM")
+    res = client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": token})
+    assert res.status_code == 200
+
+    substring = _make_token(private_key, email="coach@example.com.evil")
+    denied = client.get("/api/roster", headers={"Cf-Access-Jwt-Assertion": substring})
+    assert denied.status_code == 403
+
+
+def test_auth_mode_dev_bypass_only_when_explicit(client, monkeypatch):
+    monkeypatch.setattr(settings, "auth_mode", "dev")
+    assert client.get("/api/roster").status_code == 200
+    monkeypatch.setattr(settings, "auth_mode", "")
+    monkeypatch.setattr(settings, "cf_access_team_domain", "")
+    monkeypatch.setattr(settings, "cf_access_aud", "")
+    assert client.get("/api/roster").status_code == 401
+
+
+def _seed_scout_and_game():
+    init_db()
+    with SessionLocal() as db:
+        scout = OpponentScout(
+            title="Scout vs Waverly",
+            game_date="2026-12-11",
+            team_a_name="MCA",
+            team_b_name="Waverly",
+            hudl_url="https://www.hudl.com/video/secret",
+            resolved_stream_url="https://cdn.example.com/secret.m3u8",
+            drive_folder_url="https://drive.google.com/secret",
+            google_doc_url="https://docs.google.com/secret",
+            report_json={
+                "team_a": {
+                    "team_name": "MCA",
+                    "points": 54,
+                    "player_box_score": [
+                        {
+                            "jersey_number": "13",
+                            "player_name": "Ben Baumler",
+                            "points": 12,
+                            "visual_notes": "black headband",
+                            "player_email": "ben@example.com",
+                        }
+                    ],
+                    "top_scorers": [{"jersey_number": "13", "player_name": "Ben Baumler", "points": 12}],
+                    "defenses_run": [{"scheme_name": "2-3 Zone", "occurrences": 4, "estimated_share_pct": 40}],
+                    "rim_paint_made": 8,
+                    "rim_paint_attempted": 14,
+                },
+                "team_b": {"team_name": "Waverly", "points": 47, "player_box_score": []},
+                "scouting_brief": {
+                    "executive_summary": "Waverly scores in transition.",
+                    "team_a_tendencies": ["Horns entries"],
+                    "team_b_tendencies": ["Press after makes"],
+                    "game_plan_keys": ["Deny #13 the left wing"],
+                    "focus_findings": [{"focus_key": "offensive_sets", "focus_title": "Sets", "summary": "Horns"}],
+                    "perimeter_threat_notes": ["#13 corner 3"],
+                },
+                "custom_focus_notes": "internal prompt notes",
+            },
+        )
+        db.add(scout)
+        game = LiveGameSession(
+            title="MCA vs Waverly",
+            game_date="2026-12-11",
+            our_team_name="MCA",
+            opponent_name="Waverly",
+            stream_url="https://youtube.com/secret",
+            drive_folder_url="https://drive.google.com/game-secret",
+            box_score_json={
+                "our_score": 54,
+                "opponent_score": 47,
+                "our_players": [
+                    {
+                        "Playername": "#13 Ben Baumler",
+                        "PTS": "12",
+                        "FGM": "5",
+                        "FGA": "9",
+                        "3FGM": "2",
+                        "3FGA": "4",
+                        "2FGM": "3",
+                        "2FGA": "5",
+                        "FTM": "0",
+                        "FTA": "0",
+                        "TReb": "3",
+                        "AST": "2",
+                        "STL": "1",
+                        "TO": "1",
+                        "visual_notes": "black headband",
+                        "player_email": "ben@example.com",
+                    }
+                ],
+                "our_totals": {"PTS": "54", "TReb": "30", "AST": "12", "TO": "11"},
+                "opponent_totals": {"PTS": "47", "TReb": "28", "AST": "9", "TO": "14"},
+                "settings": {"coach_email": "coach@example.com"},
+            },
+        )
+        db.add(game)
+        player = Player(
+            full_name="Ben Baumler",
+            game_jersey="13",
+            visual_notes="black headband",
+            player_email="ben@example.com",
+        )
+        db.add(player)
+        db.commit()
+        db.refresh(scout)
+        db.refresh(game)
+        return scout.id, game.id
+
+
+def _auth_header(rsa_keys):
+    private_key, _jwks = rsa_keys
+    return {"Cf-Access-Jwt-Assertion": _make_token(private_key)}
+
+
+def test_share_token_cannot_reach_other_routes(locked_auth, client, rsa_keys):
+    scout_id, _game_id = _seed_scout_and_game()
+    created = client.post(
+        "/api/share-links",
+        json={"kind": "scout", "target_id": scout_id, "expires_in_days": 30},
+        headers=_auth_header(rsa_keys),
+    )
+    assert created.status_code == 201
+    token = created.json()["url"].rstrip("/").split("/")[-1]
+
+    public = client.get(f"/api/share/{token}")
+    assert public.status_code == 200
+    assert public.headers.get("X-Robots-Tag") == "noindex"
+    assert public.headers.get("Referrer-Policy") == "no-referrer"
+
+    assert client.get("/api/roster").status_code == 401
+    assert client.get("/api/settings").status_code == 401
+    assert client.get(f"/api/opponent-scouts/{scout_id}").status_code == 401
+    assert client.get("/api/share-links").status_code == 401
+    assert client.post(f"/api/share/{token}").status_code in (401, 405)
+
+
+def test_redacted_share_output_hides_sensitive_fields(locked_auth, client, rsa_keys):
+    scout_id, game_id = _seed_scout_and_game()
+    headers = _auth_header(rsa_keys)
+    scout_link = client.post(
+        "/api/share-links",
+        json={"kind": "scout", "target_id": scout_id},
+        headers=headers,
+    ).json()
+    game_link = client.post(
+        "/api/share-links",
+        json={"kind": "game", "target_id": game_id},
+        headers=headers,
+    ).json()
+    scout_token = scout_link["url"].rstrip("/").split("/")[-1]
+    game_token = game_link["url"].rstrip("/").split("/")[-1]
+
+    scout_view = client.get(f"/api/share/{scout_token}")
+    game_view = client.get(f"/api/share/{game_token}")
+    assert scout_view.status_code == 200
+    assert game_view.status_code == 200
+    blob = json.dumps(scout_view.json()) + json.dumps(game_view.json())
+    for forbidden in (
+        "visual_notes",
+        "black headband",
+        "ben@example.com",
+        "coach@example.com",
+        "settings",
+        "drive.google.com",
+        "hudl.com",
+        "cdn.example.com",
+        "internal prompt",
+    ):
+        assert forbidden not in blob
+    assert "Ben Baumler" in blob
+    assert scout_view.json()["kind"] == "scout"
+    assert game_view.json()["kind"] == "game"
+    assert game_view.json()["teams"]["our_team"]["players"][0]["jersey_number"] == "13"
+
+
+def test_expired_and_revoked_share_links_return_404(locked_auth, client, rsa_keys):
+    scout_id, _game_id = _seed_scout_and_game()
+    headers = _auth_header(rsa_keys)
+    created = client.post(
+        "/api/share-links",
+        json={"kind": "scout", "target_id": scout_id, "expires_in_days": 30},
+        headers=headers,
+    ).json()
+    token = created["url"].rstrip("/").split("/")[-1]
+    link_id = created["id"]
+
+    with SessionLocal() as db:
+        row = db.get(ShareLink, link_id)
+        row.expires_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
+        db.commit()
+    expired = client.get(f"/api/share/{token}")
+    unknown = client.get("/api/share/this-token-does-not-exist")
+    assert expired.status_code == 404
+    assert unknown.status_code == 404
+    assert expired.json() == unknown.json()
+
+    created2 = client.post(
+        "/api/share-links",
+        json={"kind": "scout", "target_id": scout_id},
+        headers=headers,
+    ).json()
+    token2 = created2["url"].rstrip("/").split("/")[-1]
+    revoked = client.delete(f"/api/share-links/{created2['id']}", headers=headers)
+    assert revoked.status_code == 204
+    revoked_view = client.get(f"/api/share/{token2}")
+    assert revoked_view.status_code == 404
+    assert revoked_view.json() == unknown.json()
+
+
+def test_share_token_is_not_logged(locked_auth, client, rsa_keys, caplog):
+    scout_id, _game_id = _seed_scout_and_game()
+    created = client.post(
+        "/api/share-links",
+        json={"kind": "scout", "target_id": scout_id},
+        headers=_auth_header(rsa_keys),
+    ).json()
+    token = created["url"].rstrip("/").split("/")[-1]
+    with caplog.at_level(logging.INFO):
+        res = client.get(f"/api/share/{token}")
+    assert res.status_code == 200
+    combined = " ".join(record.getMessage() for record in caplog.records)
+    assert token not in combined
+
+    record = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg=f'GET /api/share/{token} HTTP/1.1',
+        args=(),
+        exc_info=None,
+    )
+    _ShareTokenLogFilter().filter(record)
+    assert token not in record.getMessage()
+    assert "/api/share/[redacted]" in record.getMessage()
+
+    with SessionLocal() as db:
+        stored = db.query(ShareLink).filter(ShareLink.id == created["id"]).one()
+        assert stored.token_hash == hash_share_token(token)
+        assert token not in stored.token_hash
+
+
+def test_oauth_callback_rejects_missing_and_mismatched_state(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "google_client_id", "client-id")
+    monkeypatch.setattr(settings, "google_client_secret", "client-secret")
+    monkeypatch.setattr(settings, "google_token_file", str(tmp_path / "google_token.json"))
+
+    missing = client.get("/api/settings/google/callback", params={"code": "abc"}, follow_redirects=False)
+    assert missing.status_code == 400
+    assert missing.json()["detail"] == "Google Workspace connection failed. Please retry Connect Google Workspace from Settings."
+    assert "abc" not in missing.text
+
+    mismatched = client.get(
+        "/api/settings/google/callback",
+        params={"code": "abc", "state": "no-such-state"},
+        follow_redirects=False,
+    )
+    assert mismatched.status_code == 400
+    assert "no-such-state" not in mismatched.text
+
+
+def test_oauth_callback_rejects_expired_state(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "google_client_id", "client-id")
+    monkeypatch.setattr(settings, "google_client_secret", "client-secret")
+    monkeypatch.setattr(settings, "oauth_state_ttl_seconds", 600)
+    init_db()
+    with SessionLocal() as db:
+        existing = db.get(AppSetting, "oauth_pkce:expired-state")
+        if existing:
+            db.delete(existing)
+            db.commit()
+        db.add(
+            AppSetting(
+                key="oauth_pkce:expired-state",
+                value=json.dumps({"code_verifier": "verifier", "created_at": time.time() - 3600}),
+            )
+        )
+        db.commit()
+    res = client.get(
+        "/api/settings/google/callback",
+        params={"code": "abc", "state": "expired-state"},
+        follow_redirects=False,
+    )
+    assert res.status_code == 400
+    assert "verifier" not in res.text
+
+
+def test_oauth_callback_generic_error_on_token_exchange(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "google_client_id", "client-id")
+    monkeypatch.setattr(settings, "google_client_secret", "client-secret")
+    monkeypatch.setattr(settings, "google_token_file", str(tmp_path / "google_token.json"))
+    init_db()
+    with SessionLocal() as db:
+        existing = db.get(AppSetting, "oauth_pkce:good-state")
+        if existing:
+            db.delete(existing)
+            db.commit()
+        db.add(
+            AppSetting(
+                key="oauth_pkce:good-state",
+                value=json.dumps({"code_verifier": "verifier", "created_at": time.time()}),
+            )
+        )
+        db.commit()
+
+    class BoomFlow:
+        @classmethod
+        def from_client_config(cls, *args, **kwargs):
+            return cls()
+
+        def fetch_token(self, code):
+            raise RuntimeError("raw-google-secret-error")
+
+    monkeypatch.setattr("google_auth_oauthlib.flow.Flow", BoomFlow)
+    res = client.get(
+        "/api/settings/google/callback",
+        params={"code": "abc", "state": "good-state"},
+        follow_redirects=False,
+    )
+    assert res.status_code == 400
+    assert "raw-google-secret-error" not in res.text
+    assert "RuntimeError" not in res.text
+
+
+def test_youtube_cookies_require_netscape_header_and_size_cap(client, monkeypatch, tmp_path):
+    cookies_file = tmp_path / "youtube_cookies.txt"
+    monkeypatch.setattr(settings, "youtube_cookies_file", str(cookies_file))
+    monkeypatch.setattr(settings, "youtube_cookies_max_bytes", 2048)
+
+    missing_header = client.post(
+        "/api/settings/youtube-cookies",
+        json={"cookies_txt": ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"},
+    )
+    assert missing_header.status_code == 400
+
+    too_big = client.post(
+        "/api/settings/youtube-cookies",
+        json={"cookies_txt": "# Netscape HTTP Cookie File\n" + ("x" * 3000)},
+    )
+    assert too_big.status_code == 400
+
+    ok = client.post(
+        "/api/settings/youtube-cookies",
+        json={"cookies_txt": "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"},
+    )
+    assert ok.status_code == 200
+    assert cookies_file.exists()
+    assert oct(cookies_file.stat().st_mode & 0o777) == "0o600"
+
+
+def test_startup_chmod_fixes_existing_secret_files(monkeypatch, tmp_path):
+    token = tmp_path / "google_token.json"
+    cookies = tmp_path / "youtube_cookies.txt"
+    token.write_text("{}", encoding="utf-8")
+    cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    os.chmod(token, 0o644)
+    os.chmod(cookies, 0o644)
+    monkeypatch.setattr(settings, "google_token_file", str(token))
+    monkeypatch.setattr(settings, "youtube_cookies_file", str(cookies))
+    chmod_existing_secret_files()
+    restrict_secret_file(token)
+    assert oct(token.stat().st_mode & 0o777) == "0o600"
+    assert oct(cookies.stat().st_mode & 0o777) == "0o600"
+
+
+def test_film_session_game_share_omits_coach_email(locked_auth, client, rsa_keys):
+    init_db()
+    with SessionLocal() as db:
+        session = FilmSession(
+            session_type="game",
+            title="Game vs Waverly",
+            session_date="2026-12-11",
+            opponent="Waverly",
+            coach_email="coach@example.com",
+            drive_folder_url="https://drive.google.com/secret",
+            official_stats_json={
+                "games": [
+                    {
+                        "team_points": 54,
+                        "players": [{"player_name": "Ben Baumler", "player_num": "13", "points": 12}],
+                    }
+                ]
+            },
+        )
+        db.add(session)
+        db.commit()
+        db.refresh(session)
+        session_id = session.id
+    created = client.post(
+        "/api/share-links",
+        json={"kind": "game", "target_id": session_id},
+        headers=_auth_header(rsa_keys),
+    )
+    assert created.status_code == 201
+    token = created.json()["url"].rstrip("/").split("/")[-1]
+    view = client.get(f"/api/share/{token}")
+    assert view.status_code == 200
+    blob = json.dumps(view.json())
+    assert "coach@example.com" not in blob
+    assert "drive.google.com" not in blob
+    assert "visual_notes" not in blob

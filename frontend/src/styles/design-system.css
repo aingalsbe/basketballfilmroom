@@ -1333,3 +1333,55 @@ table.data-table.sticky-col th:first-child {
     border-bottom: 2px solid #1E3A8A !important;
   }
 }
+
+.share-panel-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.share-panel {
+  width: min(520px, 92vw);
+  text-align: left;
+}
+
+.share-link-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.share-link-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  font-size: 13px;
+}
+
+.share-shell {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 28px 20px 56px;
+}
+
+.share-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 20px;
+  font-weight: 700;
+  color: var(--hipfog-primary);
+}
+
+.share-hero {
+  margin-bottom: 18px;
+}
+
+.share-hero h1 {
+  margin: 8px 0 4px;
+}
