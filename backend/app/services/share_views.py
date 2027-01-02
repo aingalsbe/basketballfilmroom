@@ -13,15 +13,30 @@ _SENSITIVE_KEY_RE = re.compile(
     r"gemini_|estimated_cost|execution_mode|checkpoint)",
     re.IGNORECASE,
 )
-_EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
+_EMAIL_RE = re.compile(
+    r"(?<![A-Z0-9._%+-])[A-Z0-9._%+-]{1,64}@"
+    r"[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?"
+    r"(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?){0,8}"
+    r"\.[A-Z]{2,24}",
+    re.IGNORECASE,
+)
+_COMMON_TLD = (
+    "com|net|org|edu|gov|mil|int|io|co|us|uk|ca|au|de|fr|be|tv|me|info|app|dev|"
+    "ai|gg|fm|ly|to|cc|xyz|online|site|live|cloud|pro|biz|name|mobi|asia|eu|"
+    "nl|se|no|fi|dk|ch|at|es|it|pl|cz|ie|nz|za|in|jp|kr|cn|br|mx|ru|tr|il|ae|sg|hk|tw"
+)
 _URL_RE = re.compile(r"(?:https?://|gs://)[^\s\"'<>]+", re.IGNORECASE)
 _ENCODED_URL_RE = re.compile(r"(?:https?|gs)%3A%2F%2F[^\s\"'<>]+", re.IGNORECASE)
-_WWW_URL_RE = re.compile(r"(?<![A-Z0-9.-])www\.[A-Z0-9.-]+\.[A-Z]{2,}(?:/[^\s\"'<>]*)?", re.IGNORECASE)
+_WWW_URL_RE = re.compile(
+    rf"(?<![A-Z0-9.-])www\.(?:[A-Z0-9-]+\.)+(?:{_COMMON_TLD})(?:/[^\s\"'<>]*)?",
+    re.IGNORECASE,
+)
 _BARE_DOMAIN_PATH_RE = re.compile(
-    r"(?<![A-Z0-9.-])(?:[A-Z0-9-]+\.)+[A-Z]{2,}/[^\s\"'<>]*",
+    rf"(?<![A-Z0-9.-])(?:[A-Z0-9-]+\.)+(?:{_COMMON_TLD})/[^\s\"'<>]*",
     re.IGNORECASE,
 )
 _DATA_PATH_RE = re.compile(r"/app/data[^\s\"'<>]*")
+_TRAILING_PUNCT = ".,;:!?)]}'\""
 _DROP_KEYS = {
     "id",
     "scout_id",
@@ -48,13 +63,28 @@ def _scrub(value: Any) -> Any:
     if isinstance(value, list):
         return [_scrub(item) for item in value]
     if isinstance(value, str):
-        scrubbed = _EMAIL_RE.sub("[redacted]", value)
-        scrubbed = _URL_RE.sub("[redacted]", scrubbed)
-        scrubbed = _ENCODED_URL_RE.sub("[redacted]", scrubbed)
-        scrubbed = _WWW_URL_RE.sub("[redacted]", scrubbed)
-        scrubbed = _BARE_DOMAIN_PATH_RE.sub("[redacted]", scrubbed)
-        return _DATA_PATH_RE.sub("[redacted]", scrubbed)
+        return _scrub_text(value)
     return value
+
+
+def _redact_keep_punct(match: re.Match[str]) -> str:
+    text = match.group(0)
+    trail = ""
+    while text and text[-1] in _TRAILING_PUNCT:
+        trail = text[-1] + trail
+        text = text[:-1]
+    return f"[redacted]{trail}" if text else match.group(0)
+
+
+def _scrub_text(value: str) -> str:
+    scrubbed = value
+    if "@" in scrubbed:
+        scrubbed = _EMAIL_RE.sub("[redacted]", scrubbed)
+    scrubbed = _URL_RE.sub(_redact_keep_punct, scrubbed)
+    scrubbed = _ENCODED_URL_RE.sub(_redact_keep_punct, scrubbed)
+    scrubbed = _WWW_URL_RE.sub(_redact_keep_punct, scrubbed)
+    scrubbed = _BARE_DOMAIN_PATH_RE.sub(_redact_keep_punct, scrubbed)
+    return _DATA_PATH_RE.sub(_redact_keep_punct, scrubbed)
 
 
 def _player_line_from_scout(row: dict[str, Any]) -> dict[str, Any]:

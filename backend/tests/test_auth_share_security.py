@@ -736,6 +736,21 @@ def test_share_scrub_redacts_bare_and_encoded_links_but_keeps_prose():
         ):
             assert leaked not in scrubbed
 
+    assert _scrub("Watch youtu.be/abc123XYZ.") == "Watch [redacted]."
+    assert _scrub("Film vs.MCA/Heritage tonight.") == "Film vs.MCA/Heritage tonight."
+    assert _scrub("Contact coach@example.com.") == "Contact [redacted]."
+
+
+def test_share_scrub_email_regex_is_linear_on_long_text_without_at():
+    payload = ("MCA/Heritage transition " * 2500)[:50_000]
+    assert "@" not in payload
+    started = time.perf_counter()
+    scrubbed = _scrub(payload)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    assert scrubbed == payload
+    assert elapsed_ms < 100
+    assert _scrub("Email ben@example.com after the game.") == "Email [redacted] after the game."
+
 
 def test_share_rate_limit_map_cap_is_exact(monkeypatch):
     reset_share_rate_limit()
