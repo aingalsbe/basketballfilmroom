@@ -15,6 +15,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
+import { SharePanel } from './SharePanel';
 import { api } from '../api/client';
 import { ConfirmDialog } from './ui/ConfirmDialog';
 import { useToast } from './ui/toastContext';
@@ -526,6 +527,7 @@ export function LiveGameView({
             >
               <CloudUpload size={14} /> {uploadingDrive ? 'Uploading…' : 'Upload XLSX to Drive'}
             </button>
+            <SharePanel kind="game" targetId={detail.id} />
           </div>
         </div>
 

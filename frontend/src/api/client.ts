@@ -25,6 +25,9 @@ import type {
   SessionListItem,
   SessionType,
   VideoImportJobStatus,
+  ShareLink,
+  ShareLinkCreated,
+  SharedView,
 } from '../types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -651,4 +654,20 @@ export const api = {
     }>(`/api/live-games/${gameId}/publish-drive`, { method: 'POST' }),
   deleteLiveGame: (gameId: string) =>
     request<void>(`/api/live-games/${gameId}`, { method: 'DELETE' }),
+
+  createShareLink: (body: { kind: 'scout' | 'game'; target_id: string; expires_in_days?: number }) =>
+    request<ShareLinkCreated>('/api/share-links', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  listShareLinks: (kind?: 'scout' | 'game', targetId?: string) => {
+    const params = new URLSearchParams();
+    if (kind) params.set('kind', kind);
+    if (targetId) params.set('target_id', targetId);
+    const qs = params.toString();
+    return request<ShareLink[]>(`/api/share-links${qs ? `?${qs}` : ''}`);
+  },
+  revokeShareLink: (id: string) => request<void>(`/api/share-links/${id}`, { method: 'DELETE' }),
+  getSharedView: (token: string) => request<SharedView>(`/api/share/${encodeURIComponent(token)}`),
 };

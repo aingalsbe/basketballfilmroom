@@ -73,6 +73,16 @@ class Settings(BaseSettings):
     frontend_url: str = "http://localhost:8080"
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080"
 
+    # Cloudflare Access (app-side JWT validation). Fail closed unless AUTH_MODE=dev.
+    auth_mode: str = ""
+    cf_access_team_domain: str = ""
+    cf_access_aud: str = ""
+    courtiq_allowed_emails: str = ""
+    oauth_state_ttl_seconds: int = 600
+    youtube_cookies_max_bytes: int = 262144
+    share_rate_limit_per_minute: int = 30
+    enable_api_docs: bool = False
+
     # Swarm / Media Tuning
     practice_window_seconds: int = 150  # 2.5 min chunks for practice drills
     game_window_seconds: int = 135      # 2.25 min chunks for full-court games (smaller payload avoids 503 spikes)
@@ -90,6 +100,28 @@ class Settings(BaseSettings):
             if cleaned and cleaned not in ordered:
                 ordered.append(cleaned)
         return ordered
+
+    @property
+    def auth_dev_bypass(self) -> bool:
+        return self.auth_mode.strip().lower() == "dev"
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        return self.auth_dev_bypass or bool(self.enable_api_docs)
+
+    @property
+    def allowed_email_set(self) -> set[str]:
+        return {part.strip().lower() for part in self.courtiq_allowed_emails.split(",") if part.strip()}
+
+    @property
+    def cf_access_certs_url(self) -> str:
+        domain = self.cf_access_team_domain.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+        return f"https://{domain}/cdn-cgi/access/certs" if domain else ""
+
+    @property
+    def cf_access_issuer(self) -> str:
+        domain = self.cf_access_team_domain.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
+        return f"https://{domain}" if domain else ""
 
     @property
     def cors_origin_list(self) -> list[str]:

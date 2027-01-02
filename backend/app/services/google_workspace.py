@@ -290,7 +290,9 @@ class GoogleWorkspacePublisher:
                 )
             try:
                 creds.refresh(Request())
-                self.token_path.write_text(creds.to_json(), encoding="utf-8")
+                from app.secure_files import write_secret_text
+
+                write_secret_text(self.token_path, creds.to_json())
             except RefreshError as exc:
                 raise GoogleAuthExpiredError(
                     "Google OAuth session expired or was revoked (invalid_grant). Please reconnect Google Workspace in Settings and try again."

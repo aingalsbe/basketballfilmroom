@@ -594,7 +594,7 @@ def test_settings_youtube_cookies_endpoints(monkeypatch, tmp_path):
         # Valid Netscape cookies saved
         ok = client.post(
             "/api/settings/youtube-cookies",
-            json={"cookies_txt": ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"},
+            json={"cookies_txt": "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc123\n"},
         )
         assert ok.status_code == 200
         assert ok.json()["youtube_cookies_configured"] is True
