@@ -257,6 +257,8 @@ def _run_lightweight_migrations() -> None:
             ("gemini_file_name", "VARCHAR(200) DEFAULT ''"),
             ("gemini_file_uri", "TEXT DEFAULT ''"),
             ("gemini_file_expires_at", "DATETIME"),
+            ("cost_incomplete", "BOOLEAN DEFAULT 0"),
+            ("has_billed_cost", "BOOLEAN DEFAULT 0"),
         ],
         "opponent_scouts": [
             ("focus_target_team", "VARCHAR(16) DEFAULT 'both'"),
@@ -270,6 +272,7 @@ def _run_lightweight_migrations() -> None:
         ],
         "live_game_sessions": [
             ("scheduled_start_at", "DATETIME"),
+            ("cost_incomplete", "BOOLEAN DEFAULT 0"),
         ],
     }
 

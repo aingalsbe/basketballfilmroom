@@ -99,6 +99,7 @@ export function OpponentScoutView({
   const [pendingDeleteScout, setPendingDeleteScout] = useState<OpponentScoutListItem | null>(null);
   const [deletingScout, setDeletingScout] = useState(false);
   const [confirmDeleteVideo, setConfirmDeleteVideo] = useState(false);
+  const [confirmRetry, setConfirmRetry] = useState(false);
   const [deletingVideo, setDeletingVideo] = useState(false);
 
   // Reusable Scout Focus Library
@@ -254,11 +255,21 @@ export function OpponentScoutView({
     }
   }
 
+  function rerunConfirmMessage(): string {
+    if (!detail) return '';
+    const canResume = Boolean(detail.events_json && detail.events_json.length && !detail.report_json);
+    if (canResume) {
+      return 'Retry keeps the saved scout events and continues from that checkpoint. Remaining windows will be billed. Continue?';
+    }
+    return 'Retry will reprocess this opponent film from the start and bill again. The previous report stays until the new run finishes. Continue?';
+  }
+
   async function handleRerun() {
     if (!detail) return;
     setDetailError('');
     await api.runOpponentScout(detail.id);
-    pushToast('Re-running Opponent Scout…', 'info');
+    setConfirmRetry(false);
+    pushToast(detail.status === 'interrupted' ? 'Retrying Opponent Scout…' : 'Re-running Opponent Scout…', 'info');
     await refreshDetail(detail.id);
   }
 
@@ -527,6 +538,15 @@ export function OpponentScoutView({
     return (
       <div>
         <ConfirmDialog
+          open={confirmRetry}
+          title={detail?.status === 'interrupted' ? 'Retry Opponent Scout?' : 'Re-Run Opponent Scout?'}
+          message={rerunConfirmMessage()}
+          confirmLabel={detail?.status === 'interrupted' ? 'Retry' : 'Re-Run'}
+          danger={false}
+          onConfirm={() => void handleRerun()}
+          onCancel={() => setConfirmRetry(false)}
+        />
+        <ConfirmDialog
           open={confirmDeleteVideo}
           title="Delete Stored Video?"
           message="This removes the uploaded MP4 from server/GCS storage to save space. Your scouting report, stats, and Play-by-Play log stay intact."
@@ -594,7 +614,7 @@ export function OpponentScoutView({
               <button type="button" className="btn btn-secondary" onClick={openEditFocuses} disabled={isRunning}>
                 <SlidersHorizontal size={15} /> Edit Focuses
               </button>
-              <button type="button" className="btn btn-secondary" onClick={handleRerun} disabled={isRunning}>
+              <button type="button" className="btn btn-secondary" onClick={() => setConfirmRetry(true)} disabled={isRunning}>
                 <RefreshCw size={15} /> {isInterrupted ? 'Retry' : 'Re-Run'}
               </button>
               {exportMenuItems.length > 0 && (

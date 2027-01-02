@@ -305,6 +305,27 @@ export interface AppSettings {
   youtube_cookies_count?: number;
 }
 
+export interface PricingModelRate {
+  input_per_million: number;
+  output_per_million: number;
+  cached_read_per_million: number;
+  cache_write_per_million: number | null;
+}
+
+export interface PricingTable {
+  models: Record<string, PricingModelRate>;
+  aliases: Record<string, string>;
+  tokens_per_frame: Record<string, number>;
+  audio_tokens_per_sec: number;
+  video_tokens_per_sec: Record<string, number>;
+  scout_fixed_overhead_usd: number;
+  flash_model: string;
+  pro_model: string;
+  lite_model: string;
+  video_fps: number;
+  video_resolution: string;
+}
+
 export interface CostEstimate {
   active_minutes: number;
   estimated_flash_usd: number;

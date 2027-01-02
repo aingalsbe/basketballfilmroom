@@ -155,6 +155,7 @@ export function LiveGameView({
   const [overriding, setOverriding] = useState(false);
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [pendingDeleteGame, setPendingDeleteGame] = useState<LiveGameListItem | null>(null);
+  const [confirmRetry, setConfirmRetry] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   // Quick Add PbP Event State
@@ -397,12 +398,27 @@ export function LiveGameView({
     }
   }
 
+  function retryConfirmMessage(): string {
+    if (!detail) return '';
+    const savedPlays = (detail.events_json || []).length;
+    if (detail.is_live_stream) {
+      return savedPlays
+        ? `Retry keeps the ${savedPlays} saved ${savedPlays === 1 ? 'play' : 'plays'} and continues from the current broadcast moment. Plays during the outage may be missing. New chunks will be billed. Continue?`
+        : 'Retry reconnects to the live broadcast and bills for new chunks. Continue?';
+    }
+    if ((detail.chunks_processed || 0) > 0 || savedPlays) {
+      return `Retry resumes this recording from saved progress (${detail.chunks_processed} chunk(s) already processed) and bills only for the remaining video. Continue?`;
+    }
+    return 'Retry will reprocess this recording from the start and bill again. Continue?';
+  }
+
   async function handleRetryLiveGame() {
     if (!detail) return;
     setOverriding(true);
     try {
       const updated = await api.retryLiveGame(detail.id);
       setDetailState(updated);
+      setConfirmRetry(false);
       await onGamesUpdated();
       pushToast('Retrying Live Game Watcher…', 'info');
     } catch (e) {
@@ -501,7 +517,9 @@ export function LiveGameView({
       );
     }
 
-    const phaseInfo = PHASE_META[detail.phase] || { label: detail.phase, tone: '#64748B' };
+    const phaseInfo = detail.status === 'interrupted'
+      ? { label: 'Interrupted', tone: '#B45309' }
+      : (PHASE_META[detail.phase] || { label: detail.phase, tone: '#64748B' });
     const events = detail.events_json || [];
     const box = detail.box_score_json;
     const isRunning = ['queued', 'watching', 'finalizing'].includes(detail.status);
@@ -509,6 +527,16 @@ export function LiveGameView({
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <ConfirmDialog
+          open={confirmRetry}
+          title="Retry Live Game Watcher?"
+          message={retryConfirmMessage()}
+          confirmLabel="Retry"
+          danger={false}
+          busy={overriding}
+          onConfirm={() => void handleRetryLiveGame()}
+          onCancel={() => setConfirmRetry(false)}
+        />
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
           <button type="button" className="btn btn-secondary" onClick={() => onSelectGame(null)}>
             <ArrowLeft size={15} /> All Live Games
@@ -652,12 +680,12 @@ export function LiveGameView({
                   <Play size={14} /> Start Watching Now
                 </button>
               )}
-              {(isInterrupted || detail.status === 'failed' || detail.status === 'stopped') && (
+              {(isInterrupted || detail.status === 'failed') && (
                 <button
                   type="button"
                   className="btn btn-primary"
                   disabled={overriding}
-                  onClick={() => void handleRetryLiveGame()}
+                  onClick={() => setConfirmRetry(true)}
                 >
                   <RefreshCw size={14} /> Retry
                 </button>
@@ -1357,7 +1385,9 @@ export function LiveGameView({
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {games.map((g) => {
-              const meta = PHASE_META[g.phase] || { label: g.phase, tone: '#64748B' };
+              const meta = g.status === 'interrupted'
+                ? { label: 'Interrupted', tone: '#B45309' }
+                : (PHASE_META[g.phase] || { label: g.phase, tone: '#64748B' });
               return (
                 <div
                   key={g.id}

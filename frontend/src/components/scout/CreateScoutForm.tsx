@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Crosshair, Link2, Search, Upload } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   AppSettings,
   FocusTargetTeam,
   HudlStreamInspectResponse,
+  PricingTable,
   ScoutFocusTemplate,
 } from '../../types';
 import { FocusPicker } from './FocusPicker';
@@ -60,6 +61,21 @@ export function CreateScoutForm({
   const [uploadStatus, setUploadStatus] = useState('');
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [formError, setFormError] = useState('');
+  const [pricing, setPricing] = useState<PricingTable | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getPricing()
+      .then((table) => {
+        if (!cancelled) setPricing(table);
+      })
+      .catch(() => {
+        if (!cancelled) setPricing(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const costEstimate = useMemo(() => {
     const startSec = startTs.trim() ? parseTsToSec(startTs) : 0;
@@ -70,8 +86,8 @@ export function CreateScoutForm({
     } else if (startSec > 0 && spanSec > startSec) {
       spanSec = spanSec - startSec;
     }
-    return estimateScoutCostUsd(spanSec);
-  }, [streamInfo?.duration_sec, startTs, endTs]);
+    return estimateScoutCostUsd(spanSec, pricing);
+  }, [streamInfo?.duration_sec, startTs, endTs, pricing]);
 
   async function handleInspectStream() {
     if (!hudlUrl.trim()) {

@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   CostEstimate,
+  PricingTable,
   CourtZone,
   DrillEnhancementResult,
   DrillReference,
@@ -202,6 +203,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
+  getPricing: () => request<PricingTable>('/api/settings/pricing'),
   estimateCost: (session_type: SessionType, total_active_minutes: number, active_player_count: number) =>
     request<CostEstimate>('/api/settings/estimate-cost', {
       method: 'POST',

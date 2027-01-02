@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from app.config import settings
-from app.services.pricing import cost_from_usage_metadata, extract_usage_metadata
+from app.services.pricing import cost_from_usage_metadata, extract_usage_metadata, price_for_model
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -175,42 +176,59 @@ class GeminiClient:
         self._use_vertex_override = use_vertex_ai
         self._client = None
         self.usage_calls = 0
+        self.unmetered_calls = 0
+        self.unknown_model_calls = 0
         self.total_prompt_tokens = 0
         self.total_output_tokens = 0
         self.total_thinking_tokens = 0
         self.total_cost_usd = 0.0
         self.last_call_cost_usd = 0.0
         self.last_call_had_usage = False
+        self._usage_lock = threading.Lock()
+
+    @property
+    def cost_incomplete(self) -> bool:
+        return self.unmetered_calls > 0 or self.unknown_model_calls > 0
 
     def _record_usage(self, response, model: str) -> None:
         usage = extract_usage_metadata(response)
-        self.last_call_had_usage = bool(usage)
-        if not usage:
-            self.last_call_cost_usd = 0.0
-            return
-        prompt = int(usage.get("prompt_token_count") or 0)
-        output = int(usage.get("candidates_token_count") or 0)
-        thinking = int(usage.get("thoughts_token_count") or 0)
-        cost = cost_from_usage_metadata(model, usage)
-        self.usage_calls += 1
-        self.total_prompt_tokens += prompt
-        self.total_output_tokens += output
-        self.total_thinking_tokens += thinking
-        self.last_call_cost_usd = cost
-        self.total_cost_usd += cost
+        unknown = price_for_model(model) is None
+        with self._usage_lock:
+            self.last_call_had_usage = bool(usage)
+            if unknown:
+                self.unknown_model_calls += 1
+            if not usage:
+                self.unmetered_calls += 1
+                self.last_call_cost_usd = 0.0
+                logger.warning(
+                    "Gemini call model=%s returned no usage_metadata — job cost will be marked incomplete",
+                    model,
+                )
+                return
+            prompt = int(usage.get("prompt_token_count") or 0)
+            output = int(usage.get("candidates_token_count") or 0)
+            thinking = int(usage.get("thoughts_token_count") or 0)
+            cost = 0.0 if unknown else cost_from_usage_metadata(model, usage)
+            self.usage_calls += 1
+            self.total_prompt_tokens += prompt
+            self.total_output_tokens += output
+            self.total_thinking_tokens += thinking
+            self.last_call_cost_usd = cost
+            self.total_cost_usd += cost
         logger.info(
-            "Gemini usage model=%s prompt_tokens=%d output_tokens=%d thinking_tokens=%d cost_usd=%.6f",
+            "Gemini usage model=%s prompt_tokens=%d output_tokens=%d thinking_tokens=%d cost_usd=%.6f incomplete=%s",
             model,
             prompt,
             output,
             thinking,
             cost,
+            unknown or not usage,
         )
 
     def log_job_usage(self, job_kind: str, job_id: str) -> None:
         logger.info(
-            "Job %s %s Gemini cost $%.4f across %d call(s) "
-            "(prompt_tokens=%d output_tokens=%d thinking_tokens=%d)",
+            "Job %s %s Gemini cost $%.4f across %d metered call(s) "
+            "(prompt_tokens=%d output_tokens=%d thinking_tokens=%d unmetered=%d unknown_model=%d incomplete=%s)",
             job_kind,
             job_id,
             self.total_cost_usd,
@@ -218,6 +236,9 @@ class GeminiClient:
             self.total_prompt_tokens,
             self.total_output_tokens,
             self.total_thinking_tokens,
+            self.unmetered_calls,
+            self.unknown_model_calls,
+            self.cost_incomplete,
         )
 
     @property

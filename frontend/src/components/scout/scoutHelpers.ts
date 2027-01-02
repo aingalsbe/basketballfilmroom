@@ -88,7 +88,18 @@ export function formatPlayerLabel(jersey: string, playerName?: string): string {
   return name ? `${j} ${name}` : j;
 }
 
-export function estimateScoutCostUsd(durationSec: number): {
+export function estimateScoutCostUsd(
+  durationSec: number,
+  pricing?: {
+    flash_model?: string;
+    video_fps?: number;
+    video_resolution?: string;
+    models?: Record<string, { input_per_million: number; output_per_million: number }>;
+    tokens_per_frame?: Record<string, number>;
+    audio_tokens_per_sec?: number;
+    scout_fixed_overhead_usd?: number;
+  } | null,
+): {
   activeMinutes: number;
   windows: number;
   estUsd: number;
@@ -97,11 +108,19 @@ export function estimateScoutCostUsd(durationSec: number): {
   const effectiveMin = Math.max(2, rawMin * 0.68);
   const seconds = effectiveMin * 60;
   const windows = Math.max(1, Math.ceil(seconds / 127));
-  // Official Gemini HIGH @ 2 FPS = 585 tok/s; gemini-3.8-flash is $1.50 / $7.50 per 1M as of Jan 2027.
-  const inputTokens = seconds * 585 + windows * 1500;
+  const flashModel = pricing?.flash_model || 'gemini-3.8-flash';
+  const rates = pricing?.models?.[flashModel] || pricing?.models?.['gemini-3.8-flash'];
+  const resolution = (pricing?.video_resolution || 'HIGH').toUpperCase();
+  const fps = pricing?.video_fps && pricing.video_fps > 0 ? pricing.video_fps : 2;
+  const perFrame = pricing?.tokens_per_frame?.[resolution] ?? (resolution === 'HIGH' ? 280 : 70);
+  const audio = pricing?.audio_tokens_per_sec ?? 25;
+  const tokensPerSec = fps * perFrame + audio;
+  const inputRate = rates?.input_per_million ?? 1.5;
+  const outputRate = rates?.output_per_million ?? 7.5;
+  const overhead = pricing?.scout_fixed_overhead_usd ?? 0.18;
+  const inputTokens = seconds * tokensPerSec + windows * 1500;
   const outputTokens = windows * 1300;
-  // Pass 0 + Stage 1 Watchers + ~2 Stage 1.5 3.0 FPS re-watches + Stage 3 Brief
-  const usd = (inputTokens / 1_000_000) * 1.5 + (outputTokens / 1_000_000) * 7.5 + 0.18;
+  const usd = (inputTokens / 1_000_000) * inputRate + (outputTokens / 1_000_000) * outputRate + overhead;
   return {
     activeMinutes: Math.round(effectiveMin),
     windows,

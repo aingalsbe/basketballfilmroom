@@ -138,6 +138,8 @@ class FilmSession(Base):
     error_message: Mapped[str] = mapped_column(Text, default="")
     execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
     estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_incomplete: Mapped[bool] = mapped_column(Boolean, default=False)
+    has_billed_cost: Mapped[bool] = mapped_column(Boolean, default=False)
 
     # Stage 2/4 artifacts
     verified_events_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
@@ -327,6 +329,7 @@ class LiveGameSession(Base):
     live_chunks_charted: Mapped[int] = mapped_column(Integer, default=0)
     ignored_warmup_chunks: Mapped[int] = mapped_column(Integer, default=0)
     estimated_cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    cost_incomplete: Mapped[bool] = mapped_column(Boolean, default=False)
     execution_mode: Mapped[str] = mapped_column(String(24), default="live")  # live | demo
 
     # Wall-clock Scheduled Tip-Off, actual Tip-Off, and Final Buzzer timestamps (UTC stored, formatted in timezone_name)

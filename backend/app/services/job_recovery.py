@@ -71,7 +71,7 @@ def recover_interrupted_jobs(db: Session) -> dict[str, int]:
     for game in db.query(LiveGameSession).all():
         if _normalized(game.status) in LIVE_GAME_IN_FLIGHT:
             game.status = INTERRUPTED_STATUS
-            game.phase = "INTERRUPTED"
+            # Keep the last live phase so Retry can resume the state machine.
             game.status_message = INTERRUPTED_MESSAGE
             game.error_message = INTERRUPTED_MESSAGE
             counts["live_games"] += 1
@@ -79,7 +79,8 @@ def recover_interrupted_jobs(db: Session) -> dict[str, int]:
     if any(counts.values()):
         db.commit()
         logger.warning(
-            "Startup recovery marked interrupted jobs: sessions=%d scouts=%d live_games=%d",
+            "Startup recovery marked interrupted jobs: sessions=%d scouts=%d live_games=%d. "
+            "Safe for the current single-worker uvicorn deployment; leases are required before adding workers or replicas.",
             counts["sessions"],
             counts["scouts"],
             counts["live_games"],
